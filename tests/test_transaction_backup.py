@@ -68,6 +68,30 @@ def test_backup_create_list_dedupe_and_prune(tmp_path: Path) -> None:
         assert stat.S_IMODE(backups[0].path.stat().st_mode) == 0o600
 
 
+def test_backup_manager_filters_by_target_in_shared_directory(tmp_path: Path) -> None:
+    shared = tmp_path / "shared-backups"
+    target_a = "/configs/a/opencode.jsonc"
+    target_b = "/configs/b/opencode.jsonc"
+    now = [datetime(2026, 12, 16, 8, 0, 0, tzinfo=timezone.utc)]
+    manager_a = BackupManager(shared, keep=2, now_fn=lambda: now[0], target_path=target_a)
+    manager_b = BackupManager(shared, keep=1, now_fn=lambda: now[0], target_path=target_b)
+    info_a, _ = manager_a.create(b'{"a": 1}\n', target_path=target_a, reason="manual")
+    info_b, _ = manager_b.create(b'{"b": 1}\n', target_path=target_b, reason="manual")
+    assert [i.name for i in manager_a.list_backups()] == [info_a.name]
+    assert [i.name for i in manager_b.list_backups()] == [info_b.name]
+    with pytest.raises(BackupError):
+        manager_a.resolve(info_b.name)
+    with pytest.raises(BackupError):
+        manager_b.resolve(info_a.name)
+    # Pruning for target B must not delete target A's backups.
+    now[0] += timedelta(seconds=1)
+    info_b2, _ = manager_b.create(b'{"b": 2}\n', target_path=target_b, reason="manual")
+    assert [i.name for i in manager_b.list_backups()] == [info_b2.name]
+    assert [i.name for i in manager_a.list_backups()] == [info_a.name]
+    assert info_a.path.is_file()
+    assert not info_b.path.exists()
+
+
 def test_backup_resolve_and_traversal_rejection(tmp_path: Path) -> None:
     manager = BackupManager(tmp_path / "b", keep=5)
     data = b'{"x": 1}'

@@ -61,8 +61,17 @@ function Find-Python {
             $prefix = $candidate[1..($candidate.Length - 1)]
         }
         try {
-            $versionText = & $exe @prefix -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-            if ($LASTEXITCODE -ne 0) { continue }
+            # A candidate may write to stderr (for example py -3 without Python 3);
+            # keep that non-fatal while probing candidates.
+            $previousErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $versionText = & $exe @prefix -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+                $probeExitCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previousErrorAction
+            }
+            if ($probeExitCode -ne 0) { continue }
             $version = [version]($versionText | Select-Object -First 1).ToString().Trim()
             if ($version -ge [version]"3.10") {
                 return @{ Exe = $exe; Prefix = $prefix; Version = $version }

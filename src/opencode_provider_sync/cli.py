@@ -309,7 +309,7 @@ def _select_target(
 
 def _backup_manager(settings: Settings, paths: AppPaths, target: Path) -> BackupManager:
     backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
-    return BackupManager(backup_dir, keep=settings.backups.keep)
+    return BackupManager(backup_dir, keep=settings.backups.keep, target_path=str(target))
 
 
 def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
@@ -730,6 +730,22 @@ def cmd_backup(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"error: cannot read configuration {target}: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "dry_run", False):
+        existing = manager.list_backups()
+        identical = False
+        if existing:
+            try:
+                identical = existing[0].path.read_bytes() == data
+            except OSError:
+                identical = False
+        if identical:
+            print(
+                "Dry run: no new backup copy would be created: latest backup already matches "
+                f"current configuration ({existing[0].name})"
+            )
+        else:
+            print(f"Dry run: would create backup of {target} (no files were written).")
+        return 0
     store = StateStore(paths, target)
     try:
         state_bytes = store.path.read_bytes() if store.path.is_file() else None

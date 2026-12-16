@@ -621,6 +621,99 @@ def test_backup_and_restore_commands(
     assert "not found" in capsys.readouterr().err.lower()
 
 
+def test_backup_dry_run_writes_nothing(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    backup_dir = env.paths.backups_dir_for_target(target)
+
+    assert cli.main(["backup", "--config", str(target), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Dry run" in out and "would create backup" in out
+    assert not backup_dir.exists()
+    assert _read(target) == original
+
+    assert cli.main(["backup", "--config", str(target)]) == 0
+    capsys.readouterr()
+    files_before = sorted(p.name for p in backup_dir.iterdir())
+    assert len(files_before) == 2  # backup + manifest
+
+    assert cli.main(["backup", "--config", str(target), "--dry-run"]) == 0
+    out2 = capsys.readouterr().out
+    assert "Dry run" in out2 and "no new backup copy would be created" in out2
+    assert sorted(p.name for p in backup_dir.iterdir()) == files_before
+    assert _read(target) == original
+
+
+def test_shared_custom_backup_directory_is_isolated_per_target(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target_a = env.project / "a" / "opencode.jsonc"
+    target_b = env.project / "b" / "opencode.jsonc"
+    original_a = _config(extra='  "instance": "A",\n').encode("utf-8")
+    original_b = _config(extra='  "instance": "B",\n').encode("utf-8")
+    target_a.parent.mkdir(parents=True, exist_ok=True)
+    target_b.parent.mkdir(parents=True, exist_ok=True)
+    target_a.write_bytes(original_a)
+    target_b.write_bytes(original_b)
+    shared_dir = env.root / "shared-backups"
+    settings_file = env.root / "shared.toml"
+    settings_file.write_text(
+        f'[backups]\nkeep = 10\ndir = "{shared_dir.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert (
+        cli.main(["update", "--config", str(target_a), "--settings", str(settings_file), "--yes"])
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        cli.main(["update", "--config", str(target_b), "--settings", str(settings_file), "--yes"])
+        == 0
+    )
+    capsys.readouterr()
+
+    manager_a = BackupManager(shared_dir, target_path=str(target_a))
+    manager_b = BackupManager(shared_dir, target_path=str(target_b))
+    backups_a = manager_a.list_backups()
+    backups_b = manager_b.list_backups()
+    assert len(backups_a) == 1 and len(backups_b) == 1
+    assert backups_a[0].name != backups_b[0].name
+    assert manager_a.verify(backups_a[0]) == original_a
+    assert manager_b.verify(backups_b[0]) == original_b
+    assert Path(backups_a[0].target) == target_a.absolute()
+    assert Path(backups_b[0].target) == target_b.absolute()
+
+    assert (
+        cli.main(["backup", "--config", str(target_a), "--settings", str(settings_file), "--list"])
+        == 0
+    )
+    out_a = capsys.readouterr().out
+    assert backups_a[0].name in out_a
+    assert backups_b[0].name not in out_a
+
+    # Backup belonging to B cannot be restored into A.
+    assert (
+        cli.main(
+            [
+                "restore",
+                "--config",
+                str(target_a),
+                "--settings",
+                str(settings_file),
+                backups_b[0].name,
+                "--yes",
+            ]
+        )
+        == 1
+    )
+    assert "not found" in capsys.readouterr().err.lower()
+    assert _read(target_a).startswith("{")
+
+
 def test_restore_with_invalid_backup_content_and_no_backups(
     env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -651,6 +744,123 @@ def test_global_flags_accepted_before_subcommand(
     assert cli.main(["--config", str(target), "--yes", "--quiet", "update"]) == 0
     assert _variants(target)
     assert capsys.readouterr().out == ""
+
+
+def test_restore_restores_matching_ownership_state(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(
+        target,
+        f'{{\n  "providers": {{"openrouter": {{"models": {{\n    "{MODEL}": {{}}\n  }}}}}}\n}}\n',
+    )
+    first_endpoints = make_endpoints(
+        MODEL,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+        make_endpoint("together/fp8", "Together", prompt="0.000002", completion="0.000001"),
+    )
+    _patch_fake(monkeypatch, FakeClient({MODEL: first_endpoints}))
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+    capsys.readouterr()
+    assert cli.main(["backup", "--config", str(target)]) == 0
+    capsys.readouterr()
+    manager = BackupManager(env.paths.backups_dir_for_target(target))
+    backup_v1 = manager.list_backups()[0]
+    assert backup_v1.reason == "manual"
+    v1_variants = [v["id"] for v in _variants(target)]
+    assert v1_variants == ["Provider: Venice", "Provider: Together", "Provider: Auto (OpenRouter)"]
+    state_v1 = _state(env, target)
+    assert set(state_v1.models[MODEL].variants) == set(v1_variants)
+
+    second_endpoints = make_endpoints(
+        MODEL,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+        make_endpoint("morph/fp8", "Morph", prompt="0.000003", completion="0.000003"),
+    )
+    _patch_fake(monkeypatch, FakeClient({MODEL: second_endpoints}))
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+    capsys.readouterr()
+    v2_variants = [v["id"] for v in _variants(target)]
+    assert v2_variants == ["Provider: Venice", "Provider: Morph", "Provider: Auto (OpenRouter)"]
+    assert cli.main(["backup", "--config", str(target)]) == 0
+    capsys.readouterr()
+    backup_v2 = manager.list_backups()[0]
+    assert backup_v2.name != backup_v1.name
+    state_v2 = _state(env, target)
+    assert set(state_v2.models[MODEL].variants) == set(v2_variants)
+
+    # Restoring an older backup restores both configuration and ownership state.
+    assert cli.main(["restore", "--config", str(target), backup_v1.name, "--yes"]) == 0
+    capsys.readouterr()
+    assert [v["id"] for v in _variants(target)] == v1_variants
+    restored_v1_state = _state(env, target)
+    assert set(restored_v1_state.models[MODEL].variants) == set(v1_variants)
+
+    # Restoring the newer backup restores v2 configuration and v2 ownership state.
+    assert cli.main(["restore", "--config", str(target), backup_v2.name, "--yes"]) == 0
+    capsys.readouterr()
+    assert [v["id"] for v in _variants(target)] == v2_variants
+    restored_v2_state = _state(env, target)
+    assert set(restored_v2_state.models[MODEL].variants) == set(v2_variants)
+
+
+def test_update_with_invalid_config_fails_without_changes(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = '{\n  "providers": {\n'
+    _write(target, original)
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "error:" in captured.err
+    assert _read(target) == original
+    assert not env.paths.backup_dir.exists()
+    assert not StateStore(env.paths, target).path.exists()
+
+
+def test_backup_missing_config_fails_cleanly(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = env.project / "missing.jsonc"
+    assert cli.main(["backup", "--config", str(missing)]) == 1
+    assert "not found" in capsys.readouterr().err.lower()
+
+
+def test_update_offline_with_fresh_cache_succeeds_without_network(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    cache_dir = env.paths.cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    normalized = normalize_endpoints_payload(
+        {
+            "data": {
+                "id": MODEL,
+                "endpoints": [
+                    make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+                    make_endpoint(
+                        "together/fp8", "Together", prompt="0.000002", completion="0.000001"
+                    ),
+                ],
+            }
+        },
+        MODEL,
+    )
+    key = f"endpoints:{MODEL}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    (cache_dir / f"{digest}.json").write_text(
+        json.dumps({"schema": 1, "key": key, "fetched_at": time.time(), "data": normalized}),
+        encoding="utf-8",
+    )
+    assert cli.main(["update", "--config", str(target), "--yes", "--offline"]) == 0
+    capsys.readouterr()
+    assert [v["id"] for v in _variants(target)] == [
+        "Provider: Venice",
+        "Provider: Together",
+        "Provider: Auto (OpenRouter)",
+    ]
 
 
 def test_cli_offline_without_cache_fails_cleanly(

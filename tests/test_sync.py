@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import codecs
 import json
+import logging
 from dataclasses import replace
 from pathlib import Path
 
@@ -171,9 +173,13 @@ def test_second_run_is_idempotent_no_new_backup_or_state_change(env: IsolatedEnv
     first = _run(env, target, client)
     assert first.applied
     config_after = target.read_bytes()
+    config_mtime = target.stat().st_mtime_ns
     state_file = StateStore(env.paths, target).path
     state_after = state_file.read_bytes()
+    state_mtime = state_file.stat().st_mtime_ns
     backups_after = _backups(env, target)
+    backup_dir = env.paths.backups_dir_for_target(target)
+    backup_files_after = sorted(p.name for p in backup_dir.iterdir())
 
     second = _run(env, target, client)
     assert second.exit_code == 0
@@ -181,8 +187,11 @@ def test_second_run_is_idempotent_no_new_backup_or_state_change(env: IsolatedEnv
     assert second.state_changed is False
     assert second.applied is False
     assert target.read_bytes() == config_after
+    assert target.stat().st_mtime_ns == config_mtime
     assert state_file.read_bytes() == state_after
+    assert state_file.stat().st_mtime_ns == state_mtime
     assert _backups(env, target) == backups_after
+    assert sorted(p.name for p in backup_dir.iterdir()) == backup_files_after
 
 
 def test_dry_run_without_diff_does_not_print_diff(env: IsolatedEnv) -> None:
@@ -778,6 +787,23 @@ def test_state_save_failure_rolls_back_config(
     assert len(_backups(env, target)) == 1
 
 
+def test_state_save_failure_on_new_file_removes_created_config(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "new" / "opencode.jsonc"
+    from opencode_provider_sync.state import StateStore as StoreClass
+
+    def failing_save(self, _state):
+        raise StateError("simulated state failure")
+
+    monkeypatch.setattr(StoreClass, "save", failing_save)
+    options = UpdateOptions(cli_models=[MODEL], add_missing=True)
+    with pytest.raises(StateError):
+        _run(env, target, FakeClient({MODEL: _two_providers()}), options=options)
+    assert not target.exists()
+    assert not env.paths.backup_dir.exists()
+
+
 def test_concurrent_lock_blocks_second_update(env: IsolatedEnv) -> None:
     target = env.project / "opencode.jsonc"
     original = _config_text()
@@ -800,6 +826,135 @@ def test_update_missing_config_without_configured_models_creates_nothing(env: Is
     assert not target.exists()
     assert not env.paths.backup_dir.exists()
     assert not StateStore(env.paths, target).path.exists()
+
+
+def test_removed_model_entry_is_not_recreated_from_state(env: IsolatedEnv) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config_text())
+    client = FakeClient({MODEL: _two_providers()})
+    first = _run(env, target, client)
+    assert first.applied is True
+    assert _variants(target)
+    # User removes the model entry and its model selector from OpenCode config.
+    _write(target, '{\n  "theme": "my-theme"\n}\n')
+    before = target.read_bytes()
+    state_file = StateStore(env.paths, target).path
+    state_before = state_file.read_bytes()
+
+    second = _run(env, target, client)
+    assert second.exit_code == 0
+    assert second.config_changed is False
+    assert target.read_bytes() == before
+    assert state_file.read_bytes() == state_before
+    # The tool must not silently add a model that is no longer configured in OpenCode.
+    assert '"openrouter"' not in target.read_text(encoding="utf-8")
+
+
+def test_full_update_preserves_utf8_bom_crlf_comments_and_env_refs(env: IsolatedEnv) -> None:
+    target = env.project / "opencode.jsonc"
+    body = (
+        "{\r\n"
+        "  // top comment\r\n"
+        '  "$schema": "https://opencode.ai/config.json",\r\n'
+        f'  "model": "openrouter/{MODEL}",\r\n'
+        '  "providers": {\r\n'
+        '    "acme": {\r\n'
+        '      "settings": {"apiKey": "{env:ACME_API_KEY}"},\r\n'
+        '      "headers": {"Authorization": "Bearer {env:ACME_TOKEN}"},\r\n'
+        '      "extra": {"keep": true,},\r\n'
+        "    },\r\n"
+        '    "openrouter": {\r\n'
+        '      "settings": {"apiKey": "{env:OPENROUTER_API_KEY}"},\r\n'
+        '      "models": {\r\n'
+        f'        "{MODEL}": {{\r\n'
+        '          "variants": [\r\n'
+        "            // user reasoning variant\r\n"
+        '            { "id": "high", "settings": {"reasoningEffort": "high"} },\r\n'
+        "          ]\r\n"
+        "        }\r\n"
+        "      }\r\n"
+        "    }\r\n"
+        "  }\r\n"
+        "}\r\n"
+    )
+    raw = codecs.BOM_UTF8 + body.encode("utf-8")
+    target.write_bytes(raw)
+    client = FakeClient({MODEL: _two_providers()})
+    first = _run(env, target, client)
+    assert first.applied is True
+    updated = target.read_bytes()
+    assert updated.startswith(codecs.BOM_UTF8)
+    assert b"\r\n" in updated
+    assert b"\n" not in updated.replace(b"\r\n", b"")
+    text = updated.decode("utf-8-sig")
+    assert "// top comment" in text
+    assert "// user reasoning variant" in text
+    assert "{env:ACME_API_KEY}" in text
+    assert "Bearer {env:ACME_TOKEN}" in text
+    assert "{env:OPENROUTER_API_KEY}" in text
+    assert '"keep": true,' in text
+    assert "Provider: Venice" in text
+    backups = _backups(env, target)
+    assert len(backups) == 1
+    assert backups[0].path.read_bytes() == raw
+
+    # Second run with identical data is fully idempotent, including mtime/bytes.
+    mtime = target.stat().st_mtime_ns
+    second = _run(env, target, client)
+    assert second.config_changed is False
+    assert target.read_bytes() == updated
+    assert target.stat().st_mtime_ns == mtime
+    assert len(_backups(env, target)) == 1
+
+
+def test_corrupt_state_file_never_causes_overwrite(env: IsolatedEnv) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config_text())
+    client = FakeClient({MODEL: _two_providers()})
+    _run(env, target, client)
+    state_file = StateStore(env.paths, target).path
+    state_file.write_text("{corrupted state", encoding="utf-8")
+    before = target.read_bytes()
+    logged: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            logged.append(record.getMessage())
+
+    handler = Capture()
+    logging.getLogger("opencode_provider_sync.sync").addHandler(handler)
+    try:
+        result = _run(env, target, client)
+    finally:
+        logging.getLogger("opencode_provider_sync.sync").removeHandler(handler)
+    assert result.exit_code == 0
+    assert result.config_changed is False
+    assert target.read_bytes() == before
+    # Existing variants are treated as user-owned conflicts because ownership is unknown.
+    assert any("conflict" in line for line in result.conflicts)
+    assert state_file.read_text(encoding="utf-8") == "{corrupted state"
+
+
+def test_backup_failure_aborts_before_any_config_change(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config_text()
+    _write(target, original)
+    from opencode_provider_sync.backup import BackupManager as ManagerClass
+    from opencode_provider_sync.errors import BackupError
+
+    def failing_create(self, *args, **kwargs):
+        raise BackupError("simulated backup failure")
+
+    monkeypatch.setattr(ManagerClass, "create", failing_create)
+    with pytest.raises(BackupError):
+        _run(env, target, FakeClient({MODEL: _two_providers()}))
+    assert target.read_bytes() == original.encode("utf-8")
+    state, _ = StateStore(env.paths, target).load()
+    assert state.models == {}
+    # No temporary files leaked into the config directory.
+    assert [p.name for p in target.parent.iterdir()] == [target.name]
 
 
 def test_cyrillic_and_space_paths(env: IsolatedEnv) -> None:

@@ -211,7 +211,6 @@ def _fetch_all_endpoints(
 
 def _select_models(
     doc: ConfigDocument,
-    state: TargetState,
     settings: Settings,
     options: UpdateOptions,
     client: Any,
@@ -222,9 +221,6 @@ def _select_models(
     configured_map, legacy_warnings = openrouter_model_map(doc)
     warnings.extend(legacy_warnings)
     all_map = dict(configured_map)
-    for model_key, record in state.models.items():
-        if model_key not in all_map and record.api_model_id:
-            all_map[model_key] = record.api_model_id
     known_api_ids = set(all_map.values())
     for api_id in doc.openrouter_model_references():
         if api_id not in known_api_ids:
@@ -527,7 +523,6 @@ def _run_update_locked(
     selection_warnings: list[str] = []
     selected = _select_models(
         doc,
-        state,
         settings,
         options,
         api_client,
@@ -718,7 +713,7 @@ def _run_update_locked(
         ensure_unchanged(target, snapshot)
         new_bytes = work_doc.encode_text(new_text)
         backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
-        backup_mgr = BackupManager(backup_dir, keep=settings.backups.keep)
+        backup_mgr = BackupManager(backup_dir, keep=settings.backups.keep, target_path=str(target))
         backup_info = None
         if snapshot.exists:
             try:

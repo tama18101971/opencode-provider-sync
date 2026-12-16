@@ -20,6 +20,10 @@ _TOKEN_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{6,}"),
 )
+_PLAIN_SECRET_PAIR_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|token|secret|password|passwd|authorization|credential)\b"
+    r"\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;{}\[\]]+)"
+)
 _SAFE_DIFF_KEYS = {
     "$schema",
     "id",
@@ -93,6 +97,7 @@ def redact_secrets_text(
     )
     for pattern in _TOKEN_PATTERNS:
         result = pattern.sub("***", result)
+    result = _PLAIN_SECRET_PAIR_RE.sub(lambda m: f"{m.group(1)}***", result)
     return result
 
 

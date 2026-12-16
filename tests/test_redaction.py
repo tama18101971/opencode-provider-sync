@@ -28,6 +28,10 @@ def test_redact_secret_keys_and_token_patterns() -> None:
     assert "***" in redact_secrets_text(
         "secret=supersecretvalue", extra_secrets=["supersecretvalue"]
     )
+    # Plain-text/comment-style secret assignments are redacted too.
+    assert "hunter2" not in redact_secrets_text("// password: hunter2")
+    assert "hunter2" not in redact_secrets_text("token=abc123 other=ok")
+    assert "other=ok" in redact_secrets_text("token=abc123 other=ok")
 
 
 def test_conservative_diff_redaction_hides_unknown_values() -> None:
@@ -39,10 +43,11 @@ def test_conservative_diff_redaction_hides_unknown_values() -> None:
         '-    "allow_fallbacks": "false",',
         '+    "id": "Provider: Venice",',
         '     "environment": {"SOME_VAR": "plain-secret"},',
+        " // note: password: comment-secret",
     ]
     redacted = [redact_diff_line(line) for line in lines]
     joined = "\n".join(redacted)
-    for secret in ("sk-secret-value", "my-theme", "plain-secret"):
+    for secret in ("sk-secret-value", "my-theme", "plain-secret", "comment-secret"):
         assert secret not in joined
     assert "Provider: Venice" in joined
     assert "openrouter/deepseek/test-model" in joined

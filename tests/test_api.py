@@ -377,6 +377,36 @@ def test_http_429_retry_after_capped(tmp_path: Path) -> None:
     assert sleeps == [10.0]  # backoff_max_seconds
 
 
+def test_http_408_retries_then_success() -> None:
+    sleeps: list[float] = []
+    payload = make_models_payload([make_model_entry("deepseek/a")])
+    opener = FakeOpener([http_error(408), FakeResponse(payload)])
+    client = OpenRouterClient(
+        _settings(retries=1, base=0.0), None, sleep=sleeps.append, opener=opener
+    )
+    assert client.get_models().source == "network"
+    assert len(opener.requests) == 2
+    assert sleeps == [0.0]
+
+
+def test_parse_retry_after_formats() -> None:
+    import email.utils
+    from datetime import datetime, timedelta, timezone
+
+    from opencode_provider_sync.api import _parse_retry_after
+
+    assert _parse_retry_after("3") == 3.0
+    assert _parse_retry_after("0") == 0.0
+    assert _parse_retry_after("-5") is None
+    assert _parse_retry_after("garbage") is None
+    assert _parse_retry_after(None) is None
+    future = datetime.now(timezone.utc) + timedelta(seconds=5)
+    parsed = _parse_retry_after(email.utils.format_datetime(future, usegmt=True))
+    assert parsed is not None and 0.0 <= parsed <= 6.0
+    past = datetime.now(timezone.utc) - timedelta(seconds=5)
+    assert _parse_retry_after(email.utils.format_datetime(past, usegmt=True)) == 0.0
+
+
 def test_http_500_exponential_backoff_then_success() -> None:
     sleeps: list[float] = []
     payload = make_models_payload([make_model_entry("deepseek/a")])
@@ -600,6 +630,33 @@ def test_cache_stats(tmp_path: Path) -> None:
     clock[0] += 5000
     cache._now = lambda: clock[0]  # type: ignore[method-assign]
     assert cache.stats() == {"entries": 1, "fresh": 0, "stale": 1}
+
+
+def test_cache_entry_for_another_model_is_rejected(tmp_path: Path) -> None:
+    cache, clock = _cache(tmp_path)
+    key = "endpoints:a/b"
+    other = normalize_endpoints_payload(
+        {"data": {"id": "other/model", "endpoints": [make_endpoint("other/fp8", "Other")]}},
+        "other/model",
+    )
+    assert cache.set(key, other) is True
+    correct_payload = _endpoints_payload("a/b", make_endpoint("right/fp8", "Right"))
+
+    # Online: mismatched fresh cache is ignored and refetched.
+    opener = FakeOpener([FakeResponse(correct_payload)])
+    client = OpenRouterClient(_settings(), cache, now=lambda: clock[0], opener=opener)
+    result = client.get_endpoints("a/b")
+    assert result.source == "network"
+    assert [ep.tag for ep in result.data] == ["right/fp8"]
+    assert len(opener.requests) == 1
+
+    # Offline: a mismatched cache entry is treated as missing/invalid, never used silently.
+    assert cache.set(key, other) is True
+    offline = OpenRouterClient(
+        _settings(), cache, offline=True, now=lambda: clock[0], opener=FakeOpener([])
+    )
+    with pytest.raises(OfflineCacheMiss):
+        offline.get_endpoints("a/b")
 
 
 def test_offline_invalid_cached_payload_raises_offline_miss(tmp_path: Path) -> None:

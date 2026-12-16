@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -119,3 +122,49 @@ def test_file_lock_blocks_second_holder(tmp_path: Path) -> None:
     third = FileLock(lock_path, timeout=0.5)
     third.acquire()
     third.release()
+
+
+def test_file_lock_blocks_another_process(tmp_path: Path) -> None:
+    lock_path = tmp_path / "cross-process.lock"
+    ready = tmp_path / "ready.flag"
+    stop = tmp_path / "stop.flag"
+    script = (
+        "import pathlib, sys, time\n"
+        "from opencode_provider_sync.state import FileLock\n"
+        "lock = FileLock(pathlib.Path(sys.argv[1]), timeout=5)\n"
+        "lock.acquire()\n"
+        "pathlib.Path(sys.argv[2]).write_text('ready', encoding='utf-8')\n"
+        "deadline = time.monotonic() + 10\n"
+        "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "lock.release()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path), str(ready), str(stop)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not ready.exists():
+            stderr = ""
+            if proc.poll() is not None and proc.stderr is not None:
+                stderr = proc.stderr.read()
+            pytest.fail(f"child process did not acquire the lock: {stderr}")
+        contender = FileLock(lock_path, timeout=0.05, poll_interval=0.01)
+        with pytest.raises(LockError):
+            contender.acquire()
+    finally:
+        stop.write_text("stop", encoding="utf-8")
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert proc.returncode == 0
+    after = FileLock(lock_path, timeout=1.0)
+    after.acquire()
+    after.release()

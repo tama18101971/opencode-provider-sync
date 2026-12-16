@@ -505,15 +505,23 @@ class OpenRouterClient:
         validate_model_id(model_id)
         key = f"endpoints:{model_id}"
         entry = self._cache_lookup(key)
+
+        def load_endpoints(raw_normalized: Any) -> list[ProviderEndpoint]:
+            if not isinstance(raw_normalized, dict) or raw_normalized.get("model_id") != model_id:
+                raise IncompleteResponseError(
+                    f"Cached endpoints for {model_id} belong to a different model or are malformed"
+                )
+            return endpoints_from_normalized(raw_normalized)
+
         if self.offline:
             if entry is None:
                 raise OfflineCacheMiss(f"No cached endpoints for {model_id} in offline mode")
-            data = self._cached_or_none(lambda: endpoints_from_normalized(entry.data))
+            data = self._cached_or_none(lambda: load_endpoints(entry.data))
             if data is None:
                 raise OfflineCacheMiss(f"Cached endpoints for {model_id} are invalid")
             return self._from_entry(entry, data, allow_stale=allow_stale)
         if entry is not None and entry.fresh:
-            data = self._cached_or_none(lambda: endpoints_from_normalized(entry.data))
+            data = self._cached_or_none(lambda: load_endpoints(entry.data))
             if data is not None:
                 return FetchResult(data, "cache-fresh", entry.fetched_at, None)
         try:
@@ -525,7 +533,7 @@ class OpenRouterClient:
         except ModelNotFoundError:
             raise
         except ApiError as exc:
-            return self._stale_fallback(entry, allow_stale, exc, endpoints_from_normalized)
+            return self._stale_fallback(entry, allow_stale, exc, load_endpoints)
 
     # --------------------------------------------------------------- helpers
     def _cache_lookup(self, key: str) -> CacheEntry | None:

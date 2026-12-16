@@ -16,6 +16,7 @@ from typing import Any
 
 from . import __version__
 from .errors import BackupError
+from .paths import normalize_target_path
 from .transaction import sha256_bytes
 
 BACKUP_SCHEMA = 1
@@ -55,10 +56,12 @@ class BackupManager:
         *,
         keep: int = 10,
         now_fn: Callable[[], datetime] | None = None,
+        target_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self.directory = directory
         self.keep = max(1, int(keep))
         self._now = now_fn or (lambda: datetime.now().astimezone())
+        self.target_path = normalize_target_path(target_path) if target_path is not None else None
 
     def _meta_path(self, backup_path: Path) -> Path:
         return backup_path.with_name(backup_path.name + _META_SUFFIX)
@@ -129,6 +132,10 @@ class BackupManager:
                 and isinstance(reason, str)
                 and isinstance(target, str)
             ):
+                continue
+            # A custom backups.dir may be shared by several configuration targets.
+            # Never list, resolve, restore or prune another target's backups.
+            if self.target_path is not None and normalize_target_path(target) != self.target_path:
                 continue
             infos.append(
                 BackupInfo(

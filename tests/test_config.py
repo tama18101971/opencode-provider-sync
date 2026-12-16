@@ -291,6 +291,52 @@ def test_insert_variants_when_model_exists_without_variants() -> None:
         assert "// keep" in new_text
 
 
+def test_insert_variants_into_empty_array_preserves_comments() -> None:
+    import tempfile
+
+    text = """{
+  "providers": {
+    "openrouter": {
+      "models": {
+        "a/b": {
+          "variants": [
+            // intentionally empty before first sync
+          ]
+        }
+      }
+    }
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "opencode.jsonc"
+        path.write_text(text, encoding="utf-8", newline="")
+        doc = ConfigDocument.load(path)
+        assert doc.get_variant_info("a/b").variants_is_array is True
+        new_text = doc.build_model_variants_update("a/b", set(), _desired(), keep_items=[])
+        new_doc = doc.with_text(new_text)
+        assert [
+            v["id"] for v in new_doc.data["providers"]["openrouter"]["models"]["a/b"]["variants"]
+        ] == ["Provider: Venice"]
+        assert "// intentionally empty before first sync" in new_text
+
+
+def test_insert_variants_into_single_line_model_object_with_existing_member() -> None:
+    import tempfile
+
+    text = '{"providers": {"openrouter": {"models": {"a/b": {"name": "Single", "limit": {"context": 1000}}}}}}'
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "opencode.jsonc"
+        path.write_text(text, encoding="utf-8", newline="")
+        doc = ConfigDocument.load(path)
+        new_text = doc.build_model_variants_update("a/b", set(), _desired(), keep_items=[])
+        new_doc = doc.with_text(new_text)
+        entry = new_doc.data["providers"]["openrouter"]["models"]["a/b"]
+        assert entry["name"] == "Single"
+        assert entry["limit"] == {"context": 1000}
+        assert [v["id"] for v in entry["variants"]] == ["Provider: Venice"]
+
+
 def test_insert_missing_model_and_missing_containers() -> None:
     import tempfile
 
