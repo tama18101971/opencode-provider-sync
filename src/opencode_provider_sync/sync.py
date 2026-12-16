@@ -12,7 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .api import FetchResult, OpenRouterClient, validate_model_id
+from .api import (
+    FetchResult,
+    MetadataIssue,
+    OpenRouterClient,
+    failure_reason_code,
+    validate_model_id,
+)
 from .backup import BackupManager
 from .cache import ApiCache
 from .config import SCHEMA_URL, ConfigDocument, VariantItemInfo, openrouter_model_map
@@ -35,7 +41,7 @@ from .transaction import (
     ensure_unchanged,
     take_snapshot,
 )
-from .variants import VariantSpec
+from .variants import AUTO_VARIANT_ID, VariantSpec
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +113,15 @@ class _ModelPlan:
     reasoning_variants: int = 0
     auto_variants: int = 0
     explain_lines: list[str] = field(default_factory=list)
+    reason_code: str | None = None
+    decision_reasons: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _FetchOutcome:
+    status: str
+    payload: Any
+    reason_code: str | None = None
 
 
 def _model_matches(pattern: str, model_key: str, api_model_id: str) -> bool:
@@ -193,26 +208,26 @@ def _fetch_all_endpoints(
     *,
     allow_stale: bool,
     max_concurrency: int = 4,
-) -> dict[str, tuple[str, Any]]:
-    """Fetch endpoints for all selected models; returns key -> (status, payload)."""
+) -> dict[str, _FetchOutcome]:
+    """Fetch endpoints for all selected models; returns key -> outcome."""
 
-    def fetch_one(key: str, api_id: str) -> tuple[str, tuple[str, Any]]:
+    def fetch_one(key: str, api_id: str) -> tuple[str, _FetchOutcome]:
         try:
             result: FetchResult[list[ProviderEndpoint]] = client.get_endpoints(
                 api_id, allow_stale=allow_stale
             )
-            return key, ("ok", result)
+            return key, _FetchOutcome("ok", result)
         except ModelNotFoundError as exc:
-            return key, ("not_found", str(exc))
+            return key, _FetchOutcome("not_found", str(exc), "model_not_found")
         except EmptyEndpointsError as exc:
-            return key, ("empty", str(exc))
+            return key, _FetchOutcome("empty", str(exc), "empty")
         except ToolError as exc:
-            return key, ("failed", str(exc))
+            return key, _FetchOutcome("failed", str(exc), failure_reason_code(exc))
 
     if not selected:
         return {}
     workers = max(1, min(len(selected), max(1, max_concurrency)))
-    results: dict[str, tuple[str, Any]] = {}
+    results: dict[str, _FetchOutcome] = {}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openrouter") as executor:
         futures = [executor.submit(fetch_one, key, api_id) for key, api_id in selected.items()]
         for future in futures:
@@ -301,6 +316,68 @@ def _select_models(
     return selected
 
 
+def _is_auto_variant_id(variant_id: str) -> bool:
+    return variant_id == AUTO_VARIANT_ID or variant_id.startswith(AUTO_VARIANT_ID + " | ")
+
+
+def _relevant_metadata_issues(
+    issues: tuple[MetadataIssue, ...],
+    settings: Settings,
+    options: UpdateOptions,
+) -> tuple[MetadataIssue, ...]:
+    sort_mode = options.sort or settings.sort
+    relevant: list[MetadataIssue] = []
+    for issue in issues:
+        field = issue.field
+        if field == "reasoning":
+            is_relevant = settings.reasoning.mode != "disabled"
+        elif field == "supported_parameters":
+            is_relevant = (
+                settings.filters.require_tools
+                or settings.filters.require_reasoning
+                or bool(settings.filters.require_parameters)
+                or settings.reasoning.mode != "disabled"
+            )
+        elif field == "context_length":
+            is_relevant = settings.filters.min_context is not None
+        elif field == "quantization":
+            is_relevant = bool(settings.filters.quantizations)
+        elif field == "status":
+            is_relevant = not settings.filters.include_unavailable
+        elif field == "discount":
+            is_relevant = (
+                settings.filters.max_input_price_per_million is not None
+                or settings.filters.max_output_price_per_million is not None
+                or sort_mode in ("input", "output", "request_cost", "priority")
+            )
+        elif field == "request_price":
+            is_relevant = sort_mode in ("request_cost", "priority")
+        elif field in ("cache_read_price", "cache_write_price", "cache_write_1h_price"):
+            is_relevant = False
+        else:
+            is_relevant = False
+        if is_relevant:
+            relevant.append(issue)
+    return tuple(relevant)
+
+
+def _issue_summary(issues: tuple[MetadataIssue, ...], model_key: str) -> str:
+    parts: list[str] = []
+    for issue in issues:
+        where = issue.tag or issue.model_id or model_key
+        detail = f"{issue.field}@{where}"
+        if issue.reason:
+            detail += f" ({issue.reason})"
+        parts.append(detail)
+    return ", ".join(sorted(set(parts)))
+
+
+def _preserved_decision_reasons(
+    existing_items: list[VariantItemInfo], reason: str
+) -> dict[str, str]:
+    return {item.id: reason for item in existing_items if item.id is not None}
+
+
 def _plan_model(
     model_key: str,
     api_id: str,
@@ -314,11 +391,18 @@ def _plan_model(
     logger: logging.Logger,
     model_reasoning: ModelReasoning | None = None,
     metadata_error: str | None = None,
+    reason_code: str | None = None,
+    metadata_reason_code: str | None = None,
+    model_metadata_issues: tuple[MetadataIssue, ...] = (),
 ) -> _ModelPlan:
     if outcome_status == "empty":
         # Preserve everything, including ownership, when OpenRouter advertises no endpoints.
         return _ModelPlan(
-            model_key=model_key, api_model_id=api_id, status="empty", error=str(outcome_payload)
+            model_key=model_key,
+            api_model_id=api_id,
+            status="empty",
+            error=str(outcome_payload),
+            reason_code=reason_code or "empty",
         )
     st_model = state.models.get(model_key)
     conflict_lines: list[str] = []
@@ -340,6 +424,7 @@ def _plan_model(
             status="conflict",
             error=f"Model {model_key}: existing variants value is not an array (user-owned); skipped",
             conflict_lines=conflict_lines,
+            reason_code="conflict",
         )
 
     existing_items = info.items
@@ -385,13 +470,20 @@ def _plan_model(
             existing_items=existing_items,
             user_items=user_items,
             conflict_lines=conflict_lines,
+            reason_code=reason_code,
+            decision_reasons=_preserved_decision_reasons(
+                existing_items, reason_code or outcome_status
+            ),
         )
         return plan
 
     specs: list[VariantSpec] = []
     selection: SelectionPlan | None = None
+    fetch_result: FetchResult[list[ProviderEndpoint]] | None = None
+    endpoints: list[ProviderEndpoint] = []
+    response_tags: set[str] = set()
     if outcome_status == "ok":
-        fetch_result: FetchResult[list[ProviderEndpoint]] = outcome_payload
+        fetch_result = outcome_payload
         endpoints = fetch_result.data
         if not endpoints:
             return _ModelPlan(
@@ -403,8 +495,29 @@ def _plan_model(
                 existing_items=existing_items,
                 user_items=user_items,
                 conflict_lines=conflict_lines,
+                reason_code="empty",
+                decision_reasons=_preserved_decision_reasons(existing_items, "empty"),
+            )
+        response_tags = {endpoint.tag for endpoint in endpoints}
+        if fetch_result.fallback_reason is not None:
+            code = fetch_result.fallback_reason
+            return _ModelPlan(
+                model_key=model_key,
+                api_model_id=api_id,
+                status="failed",
+                error=(
+                    f"OpenRouter request failed ({code}); using stale cache is not safe for "
+                    "updates; existing variants kept"
+                ),
+                owned_ids=owned_ids,
+                existing_items=existing_items,
+                user_items=user_items,
+                conflict_lines=conflict_lines,
+                reason_code=code,
+                decision_reasons=_preserved_decision_reasons(existing_items, code),
             )
         if settings.reasoning.mode != "disabled" and metadata_error is not None:
+            code = metadata_reason_code or "incomplete_response"
             return _ModelPlan(
                 model_key=model_key,
                 api_model_id=api_id,
@@ -417,6 +530,8 @@ def _plan_model(
                 existing_items=existing_items,
                 user_items=user_items,
                 conflict_lines=conflict_lines,
+                reason_code=code,
+                decision_reasons=_preserved_decision_reasons(existing_items, code),
             )
         selection = plan_selection(
             endpoints,
@@ -438,16 +553,23 @@ def _plan_model(
                 conflict_lines=conflict_lines,
                 warnings=list(selection.favorite_warnings) + list(selection.warnings),
                 selected_endpoints=selection.selected_endpoint_count,
+                reason_code="conflict",
+                decision_reasons=_preserved_decision_reasons(existing_items, "conflict"),
             )
         specs = selection.specs
 
     user_ids = {item.id for item in user_items if item.id is not None}
+    decision_reasons: dict[str, str] = {}
+    for item in user_items:
+        if item.id is not None:
+            decision_reasons.setdefault(item.id, "user_owned")
     accepted: list[VariantSpec] = []
     for spec in specs:
         if spec.id in user_ids:
             conflict_lines.append(
                 f"Model {model_key}: variant name conflict {spec.id!r} already exists as a user variant; skipped"
             )
+            decision_reasons.setdefault(spec.id, "skip_user_owned_conflict")
             continue
         accepted.append(spec)
 
@@ -503,22 +625,117 @@ def _plan_model(
         if item.id is not None and item.id in owned_ids and id_counts.get(item.id, 0) == 1
     }
     desired_ids = {spec.id for spec in accepted}
-    added = sum(1 for spec in accepted if spec.id not in old_owned_data)
-    updated = sum(
-        1
+    updated_ids = {
+        spec.id
         for spec in accepted
         if spec.id in old_owned_data
         and not _semantic_equal(old_owned_data[spec.id], spec.to_config())
-    )
+    }
+    added = sum(1 for spec in accepted if spec.id not in old_owned_data)
+    updated = len(updated_ids)
     removed = sum(1 for vid in old_owned_data if vid not in desired_ids)
+
+    for spec in accepted:
+        if spec.id not in old_owned_data:
+            decision_reasons[spec.id] = "add"
+            continue
+        if spec.id not in updated_ids:
+            decision_reasons[spec.id] = "keep"
+            continue
+        old_record = owned_records.get(spec.id)
+        if (
+            old_record is not None
+            and old_record.tag is not None
+            and spec.tag is not None
+            and old_record.tag != spec.tag
+        ):
+            decision_reasons[spec.id] = "endpoint_tag_changed"
+            explain_lines.append(
+                f"  {spec.id}: endpoint tag changed {old_record.tag!r} -> {spec.tag!r}"
+            )
+        else:
+            decision_reasons[spec.id] = "update"
+    for vid in old_owned_data:
+        if vid in desired_ids:
+            continue
+        record = owned_records.get(vid)
+        if outcome_status == "not_found":
+            decision_reasons[vid] = "model_not_found"
+        elif (
+            outcome_status == "ok"
+            and record is not None
+            and record.tag is not None
+            and record.tag not in response_tags
+        ):
+            decision_reasons[vid] = "endpoint_absent"
+            explain_lines.append(
+                f"  {vid}: endpoint tag {record.tag!r} is absent from OpenRouter response"
+            )
+        else:
+            decision_reasons[vid] = "remove"
+
+    if outcome_status == "ok":
+        assert fetch_result is not None
+        relevant_issues = _relevant_metadata_issues(
+            tuple(fetch_result.metadata_issues) + tuple(model_metadata_issues),
+            settings,
+            options,
+        )
+        if relevant_issues and (config_changed or added or updated or removed):
+            summary = _issue_summary(relevant_issues, model_key)
+            return _ModelPlan(
+                model_key=model_key,
+                api_model_id=api_id,
+                status="failed",
+                error=(
+                    f"OpenRouter metadata is incomplete ({summary}); destructive changes "
+                    "skipped (incomplete_response); existing variants kept"
+                ),
+                owned_ids=owned_ids,
+                existing_items=existing_items,
+                user_items=user_items,
+                conflict_lines=conflict_lines,
+                warnings=warnings,
+                selected_endpoints=selected_endpoints,
+                reason_code="incomplete_response",
+                decision_reasons=_preserved_decision_reasons(
+                    existing_items, "skipped_incomplete_metadata"
+                ),
+            )
+        for vid, old_record in owned_records.items():
+            if vid not in old_owned_data or _is_auto_variant_id(vid):
+                continue
+            if old_record.tag is not None:
+                continue
+            if vid not in desired_ids or vid in updated_ids:
+                return _ModelPlan(
+                    model_key=model_key,
+                    api_model_id=api_id,
+                    status="failed",
+                    error=(
+                        f"Saved endpoint tag for variant {vid!r} is missing; cannot confirm "
+                        "disappearance or replacement; existing variants kept"
+                    ),
+                    owned_ids=owned_ids,
+                    existing_items=existing_items,
+                    user_items=user_items,
+                    conflict_lines=conflict_lines,
+                    warnings=warnings,
+                    selected_endpoints=selected_endpoints,
+                    reason_code="incomplete_response",
+                    decision_reasons=_preserved_decision_reasons(
+                        existing_items, "skipped_unconfirmed_endpoint"
+                    ),
+                )
 
     source = None
     cache_source = None
     if outcome_status == "ok":
-        cache_source = outcome_payload.source
-        if outcome_payload.source == "cache-stale":
+        assert fetch_result is not None
+        cache_source = fetch_result.source
+        if fetch_result.source == "cache-stale":
             conflict_lines.append(
-                f"Model {model_key}: {outcome_payload.warning or 'using stale cache (explicitly allowed)'}"
+                f"Model {model_key}: {fetch_result.warning or 'using stale cache (explicitly allowed)'}"
             )
     plan = _ModelPlan(
         model_key=model_key,
@@ -542,6 +759,8 @@ def _plan_model(
         reasoning_variants=reasoning_variants,
         auto_variants=auto_variants,
         explain_lines=explain_lines,
+        reason_code=reason_code or ("model_not_found" if outcome_status == "not_found" else None),
+        decision_reasons=decision_reasons,
     )
     return plan
 
@@ -649,14 +868,39 @@ def _run_update_locked(
 
     models_by_id: dict[str, Any] = {}
     metadata_error: str | None = None
+    metadata_reason_code: str | None = None
+    model_issues_by_id: dict[str, tuple[MetadataIssue, ...]] = {}
+    catalog_entries = 0
     cache_sources: dict[str, int] = {}
     if needs_model_metadata:
         try:
             models_result = api_client.get_models(allow_stale=allow_stale)
         except ToolError as exc:
             metadata_error = redact_secrets_text(str(exc))
+            metadata_reason_code = (
+                "incomplete_response"
+                if isinstance(exc, ModelNotFoundError)
+                else failure_reason_code(exc)
+            )
         else:
-            models_by_id = {model.id: model for model in models_result.data}
+            raw_models = list(models_result.data)
+            catalog_entries = len(raw_models)
+            models_by_id = {
+                model.id: model
+                for model in raw_models
+                if isinstance(getattr(model, "id", None), str)
+            }
+            if models_result.fallback_reason is not None:
+                metadata_error = (
+                    f"OpenRouter model metadata request failed "
+                    f"({models_result.fallback_reason}); stale fallback is not safe"
+                )
+                metadata_reason_code = models_result.fallback_reason
+            grouped: dict[str, list[MetadataIssue]] = {}
+            for issue in models_result.metadata_issues:
+                if issue.model_id:
+                    grouped.setdefault(issue.model_id, []).append(issue)
+            model_issues_by_id = {key: tuple(value) for key, value in grouped.items()}
             metadata_key = f"models:{models_result.source}"
             cache_sources[metadata_key] = cache_sources.get(metadata_key, 0) + 1
             if models_result.source == "cache-stale":
@@ -673,22 +917,37 @@ def _run_update_locked(
 
     plans: list[_ModelPlan] = []
     for model_key, api_id in selected.items():
-        status, payload = outcomes[model_key]
+        outcome = outcomes[model_key]
         effective = effective_settings[model_key]
         model_info = models_by_id.get(api_id)
         model_reasoning = model_info.reasoning if model_info is not None else None
+        model_metadata_error = metadata_error
+        model_metadata_reason = metadata_reason_code
+        catalog_usable = catalog_entries == 0 or bool(models_by_id)
+        if (
+            effective.reasoning.mode != "disabled"
+            and model_metadata_error is None
+            and needs_model_metadata
+            and catalog_usable
+            and api_id not in models_by_id
+        ):
+            model_metadata_error = f"model {api_id!r} is not present in OpenRouter model metadata"
+            model_metadata_reason = "incomplete_response"
         plan = _plan_model(
             model_key,
             api_id,
-            status,
-            payload,
+            outcome.status,
+            outcome.payload,
             doc=doc,
             state=state,
             settings=effective,
             options=options,
             logger=log,
             model_reasoning=model_reasoning,
-            metadata_error=metadata_error,
+            metadata_error=model_metadata_error,
+            reason_code=outcome.reason_code,
+            metadata_reason_code=model_metadata_reason,
+            model_metadata_issues=model_issues_by_id.get(api_id, ()),
         )
         plans.append(plan)
 

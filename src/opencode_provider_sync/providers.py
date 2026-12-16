@@ -84,6 +84,8 @@ class ProviderEndpoint:
     status: int | None
     service_tier: str | None
     uptime_last_1d: float | None
+    cache_write_price: Decimal | None = None  # effective USD per cached-write token
+    cache_write_1h_price: Decimal | None = None  # effective USD per 1h cached-write token
 
     @property
     def supports_tools(self) -> bool:

@@ -8,6 +8,23 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Metadata reliability (V2): endpoint responses must identify the requested model, match a
+  declared `Content-Length` before decoding, and reject duplicate tags, broken rows, foreign or
+  missing IDs; malformed/partial responses are never cached as fresh and stale fallback after a
+  network error carries a `fallback_reason` code (`network_error`, `timeout`, `rate_limited`,
+  `http_error`, `invalid_response`, `incomplete_response`) and cannot remove or replace existing
+  variants. Missing or damaged optional endpoint/model metadata is recorded as incompleteness
+  markers in the normalized cache; destructive selection changes that depend on such fields are
+  skipped for the affected model with its state preserved, while reliable models continue.
+  Confirmed endpoint disappearance (including tag reuse for the same id) remains allowed, and
+  managed variants without a saved endpoint tag are never treated as confirmed removals.
+- Endpoint normalization now preserves cache-write tariffs: `input_cache_read`,
+  `input_cache_write` and `input_cache_write_1h` become effective `cache_read_price`,
+  `cache_write_price` and `cache_write_1h_price` (discount applied once; missing/invalid values
+  are `None`, explicit zero and fully discounted known rates are kept); old cache entries without
+  write tariffs still read with `None` and no schema change.
+- Long provider labels that collide at the 80-character limit now reserve room for the numeric
+  suffix, making variant id generation finite.
 - Ownership state loading now rejects boolean/non-integer schemas, missing or invalid target paths,
   empty model keys or API model IDs, and variant records whose `spec.id` does not match the variant
   key; invalid records are ignored with a warning and existing variants remain user-owned.

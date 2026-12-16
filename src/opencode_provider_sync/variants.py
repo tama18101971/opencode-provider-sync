@@ -98,18 +98,26 @@ def _select_endpoint_label(
     base_name = sanitize_label(
         endpoint.provider_name, fallback=endpoint.tag, max_length=max_length_base
     )
+
+    def with_suffix(suffix: int | None) -> str:
+        suffix_text = "" if suffix is None else f" {suffix}"
+        max_length = 80
+        # Reserve room for the numeric suffix so truncating a long tag can never
+        # collapse every suffix attempt to the same 80-character label.
+        available = max(1, max_length - len(suffix_text))
+        prefix = sanitize_label(
+            f"{base_name} ({endpoint.tag})", fallback=endpoint.tag, max_length=available
+        )
+        return f"{prefix}{suffix_text}"
+
     candidate = base_name
     if duplicate_name or any(
         item.casefold() in used_ids for item in _variant_ids_for_label(candidate, efforts)
     ):
-        candidate = sanitize_label(
-            f"{base_name} ({endpoint.tag})", fallback=endpoint.tag, max_length=80
-        )
+        candidate = with_suffix(None)
     suffix = 2
     while any(item.casefold() in used_ids for item in _variant_ids_for_label(candidate, efforts)):
-        candidate = sanitize_label(
-            f"{base_name} ({endpoint.tag}) {suffix}", fallback=endpoint.tag, max_length=80
-        )
+        candidate = with_suffix(suffix)
         suffix += 1
     return candidate
 

@@ -54,11 +54,33 @@ _T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
+class MetadataIssue:
+    """A damaged or missing optional metadata field that affected normalization.
+
+    The list itself remains usable, but destructive decisions that depend on the
+    affected field must not be made from this response.
+    """
+
+    field: str
+    tag: str | None = None
+    model_id: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class FetchResult(Generic[_T]):
     data: _T
     source: str  # network | cache-fresh | cache-stale
     fetched_at: float | None = None
     warning: str | None = None
+    fallback_reason: str | None = None
+    metadata_issues: tuple[MetadataIssue, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Loaded(Generic[_T]):
+    data: _T
+    issues: tuple[MetadataIssue, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -67,6 +89,39 @@ class _HttpResponse:
     content_type: str
     content_length: int | None
     body: bytes
+
+
+class _TimeoutNetworkError(NetworkError):
+    """Transport timeout; carries the timeout reason code without message parsing."""
+
+
+class _InvalidResponseError(IncompleteResponseError):
+    """Malformed response body (JSON/encoding/content type), not a structural list issue."""
+
+
+def failure_reason_code(error: BaseException) -> str:
+    """Map an API failure to the stable reason code used by V2 protection."""
+    if isinstance(error, EmptyEndpointsError):
+        return "empty"
+    if isinstance(error, ModelNotFoundError):
+        return "model_not_found"
+    if isinstance(error, _TimeoutNetworkError):
+        return "timeout"
+    if isinstance(error, NetworkError):
+        return "network_error"
+    if isinstance(error, _InvalidResponseError):
+        return "invalid_response"
+    if isinstance(error, IncompleteResponseError):
+        return "incomplete_response"
+    if isinstance(error, ApiError):
+        if error.status == 429:
+            return "rate_limited"
+        if error.status == 408:
+            return "timeout"
+        if error.status is not None:
+            return "http_error"
+        return "http_error"
+    return "error"
 
 
 class _RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -234,6 +289,17 @@ def _normalize_reasoning_raw(value: Any) -> dict[str, Any] | None:
         else:
             return None
     default_effort_raw = value.get("default_effort")
+    if default_effort_raw is not None and not isinstance(default_effort_raw, str):
+        return None
+    for key in ("mandatory", "supports_max_tokens", "persistent"):
+        if key in value and not isinstance(value[key], bool):
+            return None
+    if (
+        "default_enabled" in value
+        and value["default_enabled"] is not None
+        and not isinstance(value["default_enabled"], bool)
+    ):
+        return None
     default_effort = (
         default_effort_raw.strip().casefold()
         if isinstance(default_effort_raw, str) and default_effort_raw.strip()
@@ -248,6 +314,35 @@ def _normalize_reasoning_raw(value: Any) -> dict[str, Any] | None:
         "supports_max_tokens": value.get("supports_max_tokens") is True,
         "persistent": value.get("persistent") is True,
     }
+
+
+def metadata_issues_from_normalized(normalized: Any) -> tuple[MetadataIssue, ...]:
+    """Read and validate incompleteness markers stored with normalized cache data."""
+    if not isinstance(normalized, dict):
+        raise IncompleteResponseError("Normalized metadata payload is malformed")
+    raw_issues = normalized.get("incomplete_fields")
+    if raw_issues is None:
+        return ()
+    if not isinstance(raw_issues, list):
+        raise IncompleteResponseError("Normalized metadata issues are malformed")
+    issues: list[MetadataIssue] = []
+    for item in raw_issues:
+        if not isinstance(item, dict):
+            raise IncompleteResponseError("Normalized metadata issue entry is malformed")
+        field = item.get("field")
+        if not isinstance(field, str) or not field.strip():
+            raise IncompleteResponseError("Normalized metadata issue lacks a valid field")
+        tag = item.get("tag")
+        model_id = item.get("model_id")
+        reason = item.get("reason")
+        if tag is not None and not isinstance(tag, str):
+            raise IncompleteResponseError("Normalized metadata issue has invalid tag")
+        if model_id is not None and not isinstance(model_id, str):
+            raise IncompleteResponseError("Normalized metadata issue has invalid model_id")
+        if reason is not None and not isinstance(reason, str):
+            raise IncompleteResponseError("Normalized metadata issue has invalid reason")
+        issues.append(MetadataIssue(field=field, tag=tag, model_id=model_id, reason=reason))
+    return tuple(issues)
 
 
 def _reasoning_from_normalized(value: Any) -> ModelReasoning | None:
@@ -304,6 +399,11 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
         raise IncompleteResponseError("OpenRouter model list response is unreasonably large")
     models: list[dict[str, Any]] = []
     seen: set[str] = set()
+    issues: list[dict[str, Any]] = []
+
+    def add_issue(model_id: str, field: str, reason: str) -> None:
+        issues.append({"field": field, "tag": None, "model_id": model_id, "reason": reason})
+
     for index, item in enumerate(data):
         if not isinstance(item, dict):
             raise IncompleteResponseError(f"Model list entry #{index} is not an object")
@@ -323,13 +423,27 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
         completion_valid, completion = _parse_model_list_price(pricing.get("completion"))
         if not prompt_valid or not completion_valid:
             raise IncompleteResponseError(f"Model {model_id!r} has invalid pricing")
-        context = _int_or_none(item.get("context_length"))
-        supported_raw = item.get("supported_parameters")
-        supported = (
-            [param for param in supported_raw if isinstance(param, str)]
-            if isinstance(supported_raw, list)
-            else []
-        )
+        raw_context = item.get("context_length")
+        context = _int_or_none(raw_context)
+        if raw_context is not None and context is None:
+            add_issue(model_id, "context_length", "invalid")
+        raw_supported = item.get("supported_parameters")
+        if raw_supported is None:
+            supported: list[str] = []
+            add_issue(model_id, "supported_parameters", "missing")
+        elif not isinstance(raw_supported, list):
+            supported = []
+            add_issue(model_id, "supported_parameters", "invalid")
+        else:
+            supported = [param for param in raw_supported if isinstance(param, str)]
+            if len(supported) != len(raw_supported):
+                add_issue(model_id, "supported_parameters", "invalid")
+        raw_reasoning = item.get("reasoning")
+        reasoning = _normalize_reasoning_raw(raw_reasoning)
+        if raw_reasoning is None:
+            add_issue(model_id, "reasoning", "missing")
+        elif reasoning is None:
+            add_issue(model_id, "reasoning", "invalid")
         models.append(
             {
                 "id": model_id,
@@ -338,16 +452,18 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
                 "prompt_price": None if prompt is None else str(prompt),
                 "completion_price": None if completion is None else str(completion),
                 "supported_parameters": supported,
-                "reasoning": _normalize_reasoning_raw(item.get("reasoning")),
+                "reasoning": reasoning,
             }
         )
-    return {"models": models}
+    return {"models": models, "incomplete_fields": issues}
 
 
 def models_from_normalized(normalized: Any) -> list[ModelInfo]:
     if not isinstance(normalized, dict) or not isinstance(normalized.get("models"), list):
         raise IncompleteResponseError("Cached/normalized model list is malformed")
+    metadata_issues_from_normalized(normalized)
     result: list[ModelInfo] = []
+    seen_ids: set[str] = set()
     for item in normalized["models"]:
         if not isinstance(item, dict):
             raise IncompleteResponseError("Normalized model entry is malformed")
@@ -355,6 +471,11 @@ def models_from_normalized(normalized: Any) -> list[ModelInfo]:
         name = item.get("name")
         if not isinstance(model_id, str) or not model_id or not isinstance(name, str):
             raise IncompleteResponseError("Normalized model entry lacks id/name")
+        if model_id in seen_ids:
+            raise IncompleteResponseError(
+                f"Normalized model list contains duplicate id {model_id!r}"
+            )
+        seen_ids.add(model_id)
 
         raw_prompt = item.get("prompt_price")
         raw_completion = item.get("completion_price")
@@ -394,7 +515,7 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
     if not isinstance(data, dict):
         raise IncompleteResponseError("Endpoints response has no 'data' object")
     response_id = data.get("id")
-    if response_id is not None and response_id != expected_model_id:
+    if not isinstance(response_id, str) or response_id != expected_model_id:
         raise IncompleteResponseError(
             f"Endpoints response is for a different model ({response_id!r} != {expected_model_id!r})"
         )
@@ -408,7 +529,27 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
     if len(endpoints_raw) > MAX_ENDPOINTS:
         raise IncompleteResponseError("Endpoints response is unreasonably large")
     endpoints: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
     seen_tags: set[str] = set()
+
+    def add_issue(tag: str, field: str, reason: str) -> None:
+        issues.append(
+            {
+                "field": field,
+                "tag": tag,
+                "model_id": expected_model_id,
+                "reason": reason,
+            }
+        )
+
+    def optional_price(pricing: dict[str, Any], key: str, field: str, tag: str) -> Decimal | None:
+        if key not in pricing or pricing.get(key) is None:
+            return None
+        parsed = _parse_decimal(pricing.get(key))
+        if parsed is None:
+            add_issue(tag, field, "invalid")
+        return parsed
+
     for index, item in enumerate(endpoints_raw):
         if not isinstance(item, dict):
             raise IncompleteResponseError(f"Endpoint #{index} is not an object")
@@ -430,21 +571,48 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
         completion = _parse_decimal(pricing.get("completion"))
         if prompt is None or completion is None:
             raise IncompleteResponseError(f"Endpoint {tag} has invalid prompt/completion pricing")
-        discount = _parse_discount(pricing.get("discount"))
+        raw_discount = pricing.get("discount")
+        discount = _parse_discount(raw_discount)
+        if "discount" in pricing and raw_discount is not None:
+            parsed_discount = _parse_decimal(raw_discount)
+            if parsed_discount is None or parsed_discount > 1:
+                add_issue(tag, "discount", "invalid")
         factor = Decimal(1) - discount
-        request_price = _parse_decimal(pricing.get("request"))
-        cache_read_price = _parse_decimal(pricing.get("input_cache_read"))
-        supported_raw = item.get("supported_parameters")
-        if supported_raw is not None and not isinstance(supported_raw, list):
-            raise IncompleteResponseError(f"Endpoint {tag} has invalid supported_parameters")
-        supported = (
-            [param for param in supported_raw if isinstance(param, str)]
-            if isinstance(supported_raw, list)
-            else []
+        request_price = optional_price(pricing, "request", "request_price", tag)
+        cache_read_price = optional_price(pricing, "input_cache_read", "cache_read_price", tag)
+        cache_write_price = optional_price(pricing, "input_cache_write", "cache_write_price", tag)
+        cache_write_1h_price = optional_price(
+            pricing, "input_cache_write_1h", "cache_write_1h_price", tag
         )
-        quantization = item.get("quantization")
-        if not isinstance(quantization, str) or not quantization.strip():
+        if "supported_parameters" not in item or item.get("supported_parameters") is None:
+            supported: list[str] = []
+            add_issue(tag, "supported_parameters", "missing")
+        else:
+            supported_raw = item.get("supported_parameters")
+            if not isinstance(supported_raw, list):
+                raise IncompleteResponseError(f"Endpoint {tag} has invalid supported_parameters")
+            if any(not isinstance(param, str) for param in supported_raw):
+                raise IncompleteResponseError(f"Endpoint {tag} has invalid supported_parameters")
+            supported = list(supported_raw)
+        raw_context = item.get("context_length")
+        context_length = _int_or_none(raw_context)
+        if raw_context is None:
+            add_issue(tag, "context_length", "missing")
+        elif context_length is None:
+            add_issue(tag, "context_length", "invalid")
+        raw_quantization = item.get("quantization")
+        if raw_quantization is None:
             quantization = None
+            add_issue(tag, "quantization", "missing")
+        elif not isinstance(raw_quantization, str) or not raw_quantization.strip():
+            quantization = None
+            add_issue(tag, "quantization", "invalid")
+        else:
+            quantization = raw_quantization
+        raw_status = item.get("status")
+        status = _int_or_none(raw_status, minimum=-(10**9))
+        if raw_status is not None and status is None:
+            add_issue(tag, "status", "invalid")
         service_tier = item.get("service_tier")
         if not isinstance(service_tier, str) or not service_tier.strip():
             service_tier = None
@@ -458,24 +626,45 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
                 "cache_read_price": None
                 if cache_read_price is None
                 else str(cache_read_price * factor),
+                "cache_write_price": None
+                if cache_write_price is None
+                else str(cache_write_price * factor),
+                "cache_write_1h_price": None
+                if cache_write_1h_price is None
+                else str(cache_write_1h_price * factor),
                 "discount": str(discount),
-                "context_length": _int_or_none(item.get("context_length")),
+                "context_length": context_length,
                 "max_completion_tokens": _int_or_none(item.get("max_completion_tokens")),
                 "quantization": quantization,
                 "supported_parameters": supported,
-                "status": _int_or_none(item.get("status"), minimum=-(10**9)),
+                "status": status,
                 "service_tier": service_tier,
                 "uptime_last_1d": _uptime_or_none(item.get("uptime_last_1d")),
             }
         )
-    return {"model_id": expected_model_id, "endpoints": endpoints}
+    return {
+        "model_id": expected_model_id,
+        "endpoints": endpoints,
+        "incomplete_fields": issues,
+    }
 
 
 def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
     if not isinstance(normalized, dict) or not isinstance(normalized.get("endpoints"), list):
         raise IncompleteResponseError("Cached/normalized endpoints list is malformed")
+    metadata_issues_from_normalized(normalized)
     result: list[ProviderEndpoint] = []
     seen: set[str] = set()
+
+    def optional_cached_price(item: dict[str, Any], key: str, tag: str) -> Decimal | None:
+        raw = item.get(key)
+        if raw is None:
+            return None
+        parsed = _parse_decimal(raw)
+        if parsed is None:
+            raise IncompleteResponseError(f"Normalized endpoint {tag} has invalid {key}")
+        return parsed
+
     for item in normalized["endpoints"]:
         if not isinstance(item, dict):
             raise IncompleteResponseError("Normalized endpoint entry is malformed")
@@ -508,8 +697,8 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
                 provider_name=provider_name,
                 input_price=input_price,
                 output_price=output_price,
-                request_price=_parse_decimal(item.get("request_price")),
-                cache_read_price=_parse_decimal(item.get("cache_read_price")),
+                request_price=optional_cached_price(item, "request_price", tag),
+                cache_read_price=optional_cached_price(item, "cache_read_price", tag),
                 discount=discount if discount is not None else Decimal(0),
                 context_length=_int_or_none(item.get("context_length")),
                 max_completion_tokens=_int_or_none(item.get("max_completion_tokens")),
@@ -522,6 +711,8 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
                 if isinstance(item.get("service_tier"), str)
                 else None,
                 uptime_last_1d=_uptime_or_none(item.get("uptime_last_1d")),
+                cache_write_price=optional_cached_price(item, "cache_write_price", tag),
+                cache_write_1h_price=optional_cached_price(item, "cache_write_1h_price", tag),
             )
         )
     if not result:
@@ -560,29 +751,49 @@ class OpenRouterClient:
     def get_models(self, *, allow_stale: bool = True) -> FetchResult[list[ModelInfo]]:
         key = "models"
         entry = self._cache_lookup(key)
+
+        def load_models(raw_normalized: Any) -> _Loaded[list[ModelInfo]]:
+            issues = metadata_issues_from_normalized(raw_normalized)
+            return _Loaded(models_from_normalized(raw_normalized), issues)
+
         if self.offline:
             if entry is None:
                 raise OfflineCacheMiss("No cached OpenRouter model list available in offline mode")
-            data = self._cached_or_none(lambda: models_from_normalized(entry.data))
-            if data is None:
+            loaded = self._cached_or_none(lambda: load_models(entry.data))
+            if loaded is None:
                 raise OfflineCacheMiss(
                     "Cached OpenRouter model list is invalid; cannot use offline mode"
                 )
-            return self._from_entry(entry, data, allow_stale=allow_stale)
+            return self._from_entry(entry, loaded, allow_stale=allow_stale)
         if entry is not None and entry.fresh:
-            data = self._cached_or_none(lambda: models_from_normalized(entry.data))
-            if data is not None:
-                return FetchResult(data, "cache-fresh", entry.fetched_at, None)
+            loaded = self._cached_or_none(lambda: load_models(entry.data))
+            if loaded is not None:
+                return FetchResult(
+                    loaded.data,
+                    "cache-fresh",
+                    entry.fetched_at,
+                    None,
+                    metadata_issues=loaded.issues,
+                )
         try:
             raw = self._request_json(models_url(), max_bytes=MAX_MODELS_BYTES)
             normalized = normalize_models_payload(raw)
-            data = models_from_normalized(normalized)
+            loaded = _Loaded(
+                models_from_normalized(normalized),
+                metadata_issues_from_normalized(normalized),
+            )
             self._cache_store(key, normalized)
-            return FetchResult(data, "network", float(self._now()), None)
+            return FetchResult(
+                loaded.data,
+                "network",
+                float(self._now()),
+                None,
+                metadata_issues=loaded.issues,
+            )
         except ModelNotFoundError:  # pragma: no cover - models endpoint has no 404 semantics
             raise
         except ApiError as exc:
-            return self._stale_fallback(entry, allow_stale, exc, models_from_normalized)
+            return self._stale_fallback(entry, allow_stale, exc, load_models)
 
     def get_endpoints(
         self, model_id: str, *, allow_stale: bool = False
@@ -591,31 +802,49 @@ class OpenRouterClient:
         key = f"endpoints:{model_id}"
         entry = self._cache_lookup(key)
 
-        def load_endpoints(raw_normalized: Any) -> list[ProviderEndpoint]:
+        def load_endpoints(raw_normalized: Any) -> _Loaded[list[ProviderEndpoint]]:
             if not isinstance(raw_normalized, dict) or raw_normalized.get("model_id") != model_id:
                 raise IncompleteResponseError(
                     f"Cached endpoints for {model_id} belong to a different model or are malformed"
                 )
-            return endpoints_from_normalized(raw_normalized)
+            issues = metadata_issues_from_normalized(raw_normalized)
+            return _Loaded(endpoints_from_normalized(raw_normalized), issues)
 
         if self.offline:
             if entry is None:
                 raise OfflineCacheMiss(f"No cached endpoints for {model_id} in offline mode")
-            data = self._cached_or_none(lambda: load_endpoints(entry.data))
-            if data is None:
+            loaded = self._cached_or_none(lambda: load_endpoints(entry.data))
+            if loaded is None:
                 raise OfflineCacheMiss(f"Cached endpoints for {model_id} are invalid")
-            return self._from_entry(entry, data, allow_stale=allow_stale)
+            return self._from_entry(entry, loaded, allow_stale=allow_stale)
         if entry is not None and entry.fresh:
-            data = self._cached_or_none(lambda: load_endpoints(entry.data))
-            if data is not None:
-                return FetchResult(data, "cache-fresh", entry.fetched_at, None)
+            loaded = self._cached_or_none(lambda: load_endpoints(entry.data))
+            if loaded is not None:
+                return FetchResult(
+                    loaded.data,
+                    "cache-fresh",
+                    entry.fetched_at,
+                    None,
+                    metadata_issues=loaded.issues,
+                )
         try:
             raw = self._request_json(endpoints_url(model_id), max_bytes=MAX_ENDPOINTS_BYTES)
             normalized = normalize_endpoints_payload(raw, model_id)
-            data = endpoints_from_normalized(normalized)
+            loaded = _Loaded(
+                endpoints_from_normalized(normalized),
+                metadata_issues_from_normalized(normalized),
+            )
             self._cache_store(key, normalized)
-            return FetchResult(data, "network", float(self._now()), None)
+            return FetchResult(
+                loaded.data,
+                "network",
+                float(self._now()),
+                None,
+                metadata_issues=loaded.issues,
+            )
         except ModelNotFoundError:
+            raise
+        except EmptyEndpointsError:
             raise
         except ApiError as exc:
             return self._stale_fallback(entry, allow_stale, exc, load_endpoints)
@@ -631,25 +860,34 @@ class OpenRouterClient:
             return
         self._cache.set(key, normalized)
 
-    def _cached_or_none(self, loader: Callable[[], _T]) -> _T | None:
+    def _cached_or_none(self, loader: Callable[[], _Loaded[_T]]) -> _Loaded[_T] | None:
         try:
             return loader()
         except ApiError as exc:
             self._log.warning("Ignoring invalid cache entry: %s", exc)
             return None
 
-    def _from_entry(self, entry: CacheEntry, data: _T, *, allow_stale: bool) -> FetchResult[_T]:
+    def _from_entry(
+        self, entry: CacheEntry, loaded: _Loaded[_T], *, allow_stale: bool
+    ) -> FetchResult[_T]:
         if entry.fresh:
-            return FetchResult(data, "cache-fresh", entry.fetched_at, None)
+            return FetchResult(
+                loaded.data,
+                "cache-fresh",
+                entry.fetched_at,
+                None,
+                metadata_issues=loaded.issues,
+            )
         if not allow_stale:
             raise StaleCacheError(
                 "Only stale cache is available and stale-cache use was not explicitly allowed"
             )
         return FetchResult(
-            data,
+            loaded.data,
             "cache-stale",
             entry.fetched_at,
             "Using stale cached OpenRouter data",
+            metadata_issues=loaded.issues,
         )
 
     def _stale_fallback(
@@ -657,17 +895,19 @@ class OpenRouterClient:
         entry: CacheEntry | None,
         allow_stale: bool,
         error: ApiError,
-        loader: Callable[[Any], _T],
+        loader: Callable[[Any], _Loaded[_T]],
     ) -> FetchResult[_T]:
         if entry is not None and allow_stale:
-            data = self._cached_or_none(lambda: loader(entry.data))
-            if data is not None:
+            loaded = self._cached_or_none(lambda: loader(entry.data))
+            if loaded is not None:
                 self._log.warning("OpenRouter request failed (%s); using stale cache", error)
                 return FetchResult(
-                    data,
+                    loaded.data,
                     "cache-stale",
                     entry.fetched_at,
                     f"OpenRouter request failed; using stale cache: {error}",
+                    fallback_reason=failure_reason_code(error),
+                    metadata_issues=loaded.issues,
                 )
         raise error
 
@@ -683,11 +923,11 @@ class OpenRouterClient:
                     text = response.body.decode("utf-8-sig")
                     data = json.loads(text)
                 except (UnicodeDecodeError, ValueError) as exc:
-                    raise IncompleteResponseError(
+                    raise _InvalidResponseError(
                         f"OpenRouter returned invalid JSON: {exc}"
                     ) from None
                 if not isinstance(data, (dict, list)):
-                    raise IncompleteResponseError("OpenRouter returned an unexpected JSON value")
+                    raise _InvalidResponseError("OpenRouter returned an unexpected JSON value")
                 return data
             except ModelNotFoundError:
                 raise
@@ -747,6 +987,8 @@ class OpenRouterClient:
                     raise ApiError(
                         f"OpenRouter returned unexpected HTTP status {status}", status=status
                     )
+                if content_length is not None and content_length < 0:
+                    raise IncompleteResponseError("OpenRouter returned an invalid Content-Length")
                 if content_length is not None and content_length > max_bytes:
                     raise IncompleteResponseError("OpenRouter response exceeds size limit")
                 body = response.read(max_bytes + 1)
@@ -754,10 +996,15 @@ class OpenRouterClient:
                     raise IncompleteResponseError("OpenRouter response body is not bytes")
                 if len(body) > max_bytes:
                     raise IncompleteResponseError("OpenRouter response exceeds size limit")
+                if content_length is not None and len(body) != content_length:
+                    raise IncompleteResponseError(
+                        "OpenRouter response length does not match Content-Length "
+                        f"({len(body)} != {content_length})"
+                    )
                 if not body:
                     raise IncompleteResponseError("OpenRouter returned an empty response body")
                 if content_type and "json" not in content_type.lower():
-                    raise IncompleteResponseError(
+                    raise _InvalidResponseError(
                         f"OpenRouter returned unexpected Content-Type {content_type!r}"
                     )
                 return _HttpResponse(
@@ -796,6 +1043,10 @@ class OpenRouterClient:
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
+            if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
+                raise _TimeoutNetworkError(
+                    f"Network error while contacting OpenRouter: {reason}"
+                ) from None
             raise NetworkError(f"Network error while contacting OpenRouter: {reason}") from None
 
 
