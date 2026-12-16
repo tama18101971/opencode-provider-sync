@@ -4,8 +4,11 @@ import email.message
 import io
 import json
 import os
+import socket
 import urllib.error
+import urllib.request
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,95 @@ from opencode_provider_sync.errors import ModelNotFoundError
 from opencode_provider_sync.paths import AppPaths
 from opencode_provider_sync.providers import ModelInfo, ModelReasoning, ProviderEndpoint
 from opencode_provider_sync.settings import Settings
+
+
+def _clear_opencode_env(monkeypatch: Any) -> None:
+    """Remove inherited OPENCODE_* variables from the live process environment."""
+    for key in list(os.environ):
+        if key.upper().startswith("OPENCODE_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated_process_environment(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[Path]:
+    """Give every test a private profile and remove inherited OpenCode variables.
+
+    A dedicated MonkeyPatch instance is used instead of the function-scoped
+    ``monkeypatch`` fixture so a test calling ``monkeypatch.undo()`` cannot
+    restore host variables or remove the service guards.
+    """
+    root = tmp_path_factory.mktemp("process-profile")
+    home = root / "home"
+    xdg = root / "xdg"
+    app_home = root / "apphome"
+    project = root / "project"
+    for directory in (
+        home,
+        xdg,
+        app_home,
+        project,
+        root / "data",
+        root / "cache",
+        root / "state",
+        root / "appdata",
+        root / "localappdata",
+        root / "programdata",
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    mp = pytest.MonkeyPatch()
+    try:
+        _clear_opencode_env(mp)
+        mp.setenv("USERPROFILE", str(home))
+        mp.setenv("HOME", str(home))
+        mp.setenv("XDG_CONFIG_HOME", str(xdg))
+        mp.setenv("XDG_DATA_HOME", str(root / "data"))
+        mp.setenv("XDG_CACHE_HOME", str(root / "cache"))
+        mp.setenv("XDG_STATE_HOME", str(root / "state"))
+        mp.setenv("APPDATA", str(root / "appdata"))
+        mp.setenv("LOCALAPPDATA", str(root / "localappdata"))
+        mp.setenv("ProgramData", str(root / "programdata"))
+        mp.setenv("PROGRAMDATA", str(root / "programdata"))
+        mp.setenv("OPENCODE_PROVIDER_SYNC_HOME", str(app_home))
+        mp.chdir(project)
+        yield root
+    finally:
+        mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def external_service_guards(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Block unmocked network access and real OS scheduler execution."""
+    if request.node.get_closest_marker("integration") is not None:
+        yield
+        return
+
+    from opencode_provider_sync import scheduler as scheduler_module
+
+    def blocked_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Unexpected unmocked network access in tests")
+
+    original_init = scheduler_module.Scheduler.__init__
+
+    def guarded_scheduler_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        run_fn = kwargs.get("run_fn")
+        if run_fn is None or run_fn is scheduler_module.subprocess.run:
+
+            def blocked_scheduler(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("Unexpected real OS scheduler invocation in tests")
+
+            kwargs["run_fn"] = blocked_scheduler
+        original_init(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(urllib.request.OpenerDirector, "open", blocked_network)
+        mp.setattr(socket.socket, "connect", blocked_network)
+        mp.setattr(socket.socket, "connect_ex", blocked_network)
+        mp.setattr(socket, "create_connection", blocked_network)
+        mp.setattr(scheduler_module.Scheduler, "__init__", guarded_scheduler_init)
+        yield
 
 
 @dataclass
@@ -54,7 +146,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IsolatedEnv
 
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith("OPENCODE_"):
+        if key.upper().startswith("OPENCODE_"):
             env.pop(key, None)
     env.update(
         {
@@ -67,9 +159,11 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IsolatedEnv
             "APPDATA": str(root / "appdata"),
             "LOCALAPPDATA": str(root / "localappdata"),
             "ProgramData": str(root / "programdata"),
+            "PROGRAMDATA": str(root / "programdata"),
             "OPENCODE_PROVIDER_SYNC_HOME": str(app_home),
         }
     )
+    _clear_opencode_env(monkeypatch)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.chdir(project)
