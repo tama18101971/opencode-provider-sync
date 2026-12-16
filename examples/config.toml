@@ -128,11 +128,19 @@ keep = 10
 level = "INFO"
 # Optional log file. Secrets are redacted; logs are disabled in --dry-run.
 # file = ""
+# Persistent rotating scheduled-update.log (written by non-dry-run updates even with --quiet).
+scheduled_max_bytes = 1048576
+scheduled_backup_count = 3
 
 [schedule]
 # Local time used by install-schedule (24-hour HH:MM).
 time = "08:00"
 task_name = "OpenCodeProviderSync"
+# Windows Task Scheduler uses fixed safe defaults (no extra keys required):
+# current user Interactive logon, LeastPrivilege, StartWhenAvailable=true,
+# WakeToRun=false, battery start/finish enabled, MultipleInstances=IgnoreNew,
+# ExecutionTimeLimit=PT15M, RestartCount=3, RestartInterval=PT5M.
+# Re-run install-schedule --yes after upgrading to update an existing task.
 
 # Per-model overrides. Every unspecified field inherits the global setting.
 # Explicit lists replace the global list; an empty list clears it.

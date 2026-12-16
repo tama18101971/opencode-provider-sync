@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import codecs
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -8,20 +10,25 @@ import pytest
 
 from opencode_provider_sync.errors import SchedulerError
 from opencode_provider_sync.paths import AppPaths
-from opencode_provider_sync.scheduler import Scheduler, build_scheduled_command, validate_time
+from opencode_provider_sync.scheduler import (
+    Scheduler,
+    build_scheduled_command,
+    decode_windows_output,
+    validate_time,
+)
 
 
 class FakeRunner:
     def __init__(
         self,
-        responses: list[tuple[int, str, str]] | None = None,
+        responses: list[tuple[int, Any, Any]] | None = None,
         handler: Any = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.responses = list(responses or [])
         self.handler = handler
 
-    def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         call = {"args": list(args), **kwargs}
         self.calls.append(call)
         if self.handler is not None:
@@ -37,6 +44,25 @@ def _paths(tmp_path: Path) -> AppPaths:
     return AppPaths.resolve(
         env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="linux"
     )
+
+
+def _ps_values(**values: str) -> str:
+    return "\n".join(f"{key}={value}" for key, value in values.items()) + "\n"
+
+
+def _b64(value: str) -> str:
+    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+
+def _decode_script(call: dict[str, Any]) -> str:
+    args = call["args"]
+    assert args[0] == "powershell.exe"
+    index = args.index("-EncodedCommand")
+    return base64.b64decode(args[index + 1]).decode("utf-16-le")
+
+
+def _win_scheduler(tmp_path: Path, runner: Any) -> Scheduler:
+    return Scheduler(platform="win32", home=tmp_path, paths=_paths(tmp_path), run_fn=runner)
 
 
 def test_build_scheduled_command_and_validate_time(
@@ -58,9 +84,9 @@ def test_build_scheduled_command_and_validate_time(
             validate_time(bad)
 
 
-def test_windows_install_dry_run_and_real(tmp_path: Path) -> None:
+def test_windows_install_dry_run_has_no_side_effects(tmp_path: Path) -> None:
     runner = FakeRunner()
-    scheduler = Scheduler(platform="win32", home=tmp_path, paths=_paths(tmp_path), run_fn=runner)
+    scheduler = _win_scheduler(tmp_path, runner)
     command = [
         "C:\\Program Files\\Python\\python.exe",
         "-m",
@@ -71,43 +97,298 @@ def test_windows_install_dry_run_and_real(tmp_path: Path) -> None:
     dry = scheduler.install(
         task_name="OpenCodeProviderSync", time="08:00", command=command, dry_run=True
     )
-    assert dry.dry_run is True and dry.ok and "schtasks.exe" in dry.detail
+    assert dry.dry_run is True and dry.ok
+    assert "Would register daily Windows scheduled task 'OpenCodeProviderSync'" in dry.detail
+    for expected in (
+        "StartWhenAvailable=true",
+        "WakeToRun=false",
+        "DisallowStartIfOnBatteries=false",
+        "StopIfGoingOnBatteries=false",
+        "MultipleInstances=IgnoreNew",
+        "ExecutionTimeLimit=PT15M",
+        "RestartCount=3",
+        "RestartInterval=PT5M",
+    ):
+        assert expected in dry.detail
     assert runner.calls == []
+    assert not (tmp_path / "app").exists()
 
-    result = scheduler.install(task_name="OpenCodeProviderSync", time="08:00", command=command)
+
+def test_windows_install_script_settings_and_safe_arguments(tmp_path: Path) -> None:
+    runner = FakeRunner([(0, _ps_values(OCPS_RESULT="ok"), "")])
+    scheduler = _win_scheduler(tmp_path, runner)
+    config_path = "C:\\Users\\Test User\\Мои документы\\opencode.jsonc"
+    command = [
+        "C:\\Program Files\\OpenCode Sync\\opencode-provider-sync.cmd",
+        "update",
+        "--yes",
+        "--quiet",
+        "--config",
+        config_path,
+        "--settings",
+        "C:\\Users\\Test User\\config files\\tool.toml",
+    ]
+    task_name = "OpenCodeProviderSync"
+    result = scheduler.install(task_name=task_name, time="08:00", command=command)
     assert result.ok and result.platform == "windows"
+    assert "registered daily at 08:00" in result.detail
+    assert "interactive logon" in result.detail
+    assert "no admin required" in result.detail
     assert len(runner.calls) == 1
-    args = runner.calls[0]["args"]
-    assert args[:4] == ["schtasks.exe", "/Create", "/TN", "OpenCodeProviderSync"]
-    assert "/SC" in args and "/ST" in args and args[args.index("/ST") + 1] == "08:00"
-    tr = args[args.index("/TR") + 1]
-    assert "update" in tr and "--yes" in tr
+    call = runner.calls[0]
+    assert call.get("shell", False) is False
+    assert "powershell.exe" == call["args"][0]
+    assert "-NoProfile" in call["args"]
+    assert "-NonInteractive" in call["args"]
+    script = _decode_script(call)
+    assert script.isascii()
+    for expected in (
+        "Register-ScheduledTask",
+        "-Force",
+        "-StartWhenAvailable",
+        "-WakeToRun:$false",
+        "-AllowStartIfOnBatteries",
+        "-DontStopIfGoingOnBatteries",
+        "-MultipleInstances IgnoreNew",
+        "-ExecutionTimeLimit (New-TimeSpan -Minutes 15)",
+        "-RestartCount 3",
+        "-RestartInterval (New-TimeSpan -Minutes 5)",
+        "LogonType Interactive",
+        "RunLevel Limited",
+        "GetCurrent().Name",
+    ):
+        assert expected in script
+    # User-controlled values are passed through environment variables, not interpolated
+    # into the script or command line.
+    assert task_name not in script
+    assert config_path not in script
+    assert task_name not in call["args"]
+    assert all(config_path not in arg for arg in call["args"])
+    env = call["env"]
+    assert env["OCPS_TASK_NAME"] == task_name
+    assert env["OCPS_TIME"] == "08:00"
+    assert env["OCPS_EXECUTABLE"] == command[0]
+    assert env["OCPS_ARGUMENTS"] == subprocess.list2cmdline(command[1:])
+    assert config_path in env["OCPS_ARGUMENTS"]
+    assert command[0] in env["OCPS_EXECUTABLE"]
+    assert "\\" in env["OCPS_ARGUMENTS"]
 
 
-def test_windows_scheduler_failure_and_uninstall_and_status(tmp_path: Path) -> None:
-    runner = FakeRunner([(1, "", "ERROR: Access is denied")])
-    scheduler = Scheduler(platform="win32", home=tmp_path, paths=_paths(tmp_path), run_fn=runner)
-    with pytest.raises(SchedulerError, match="Access is denied"):
+def test_windows_reinstall_is_idempotent(tmp_path: Path) -> None:
+    ok = _ps_values(OCPS_RESULT="ok")
+    runner = FakeRunner([(0, ok, ""), (0, ok, "")])
+    scheduler = _win_scheduler(tmp_path, runner)
+    command = ["C:\\Program Files\\python.exe", "-m", "opencode_provider_sync"]
+    first = scheduler.install(task_name="TaskA", time="08:00", command=command)
+    second = scheduler.install(task_name="TaskA", time="09:15", command=command)
+    assert first.ok and second.ok
+    assert len(runner.calls) == 2
+    for call in runner.calls:
+        script = _decode_script(call)
+        assert "Register-ScheduledTask" in script
+        assert "-Force" in script
+    assert runner.calls[1]["env"]["OCPS_TIME"] == "09:15"
+
+
+def test_windows_install_failure_and_uninstall_and_status(tmp_path: Path) -> None:
+    runner = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_RESULT="error",
+                    OCPS_CATEGORY="PermissionDenied",
+                    OCPS_HRESULT="-2147024891",
+                    OCPS_MESSAGE_B64=_b64("Отказано в доступе"),
+                ),
+                "",
+            )
+        ]
+    )
+    scheduler = _win_scheduler(tmp_path, runner)
+    with pytest.raises(SchedulerError, match="Access denied") as info:
         scheduler.install(task_name="T", time="08:00", command=["cmd"])
+    assert "Отказано в доступе" in str(info.value)
 
-    # Status installed
-    runner2 = FakeRunner([(0, "TaskName: T\r\nStatus: Ready\r\n", "")])
-    scheduler2 = Scheduler(platform="win32", home=tmp_path, paths=_paths(tmp_path), run_fn=runner2)
-    status = scheduler2.status(task_name="T")
-    assert status.ok and "TaskName: T" in status.detail
+    runner_generic = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_RESULT="error",
+                    OCPS_CATEGORY="NotSpecified",
+                    OCPS_HRESULT="-1",
+                    OCPS_MESSAGE_B64=_b64("Task Scheduler service unavailable"),
+                ),
+                "",
+            )
+        ]
+    )
+    with pytest.raises(SchedulerError, match="Could not register") as generic_info:
+        _win_scheduler(tmp_path, runner_generic).install(
+            task_name="T", time="08:00", command=["cmd"]
+        )
+    assert "service unavailable" in str(generic_info.value)
+
+    # Status installed ignores localized first line / unrelated output.
+    runner2 = FakeRunner([(0, "Папка: \\\r\n" + _ps_values(OCPS_STATUS="installed"), "")])
+    status = _win_scheduler(tmp_path, runner2).status(task_name="OpenCodeProviderSync")
+    assert status.ok and status.installed is True
+    assert status.detail == "Scheduled task 'OpenCodeProviderSync': installed"
+    assert status.detail != "Scheduled task 'OpenCodeProviderSync': Папка: \\"
+
+    runner_missing = FakeRunner([(0, _ps_values(OCPS_STATUS="not_installed"), "")])
+    missing = _win_scheduler(tmp_path, runner_missing).status(task_name="OpenCodeProviderSync")
+    assert missing.ok and missing.installed is False
+    assert missing.detail == "Scheduled task 'OpenCodeProviderSync': not installed"
+
+    # Access denied and other system errors are not masked as "not installed".
+    runner_denied = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_STATUS="error",
+                    OCPS_CATEGORY="PermissionDenied",
+                    OCPS_HRESULT="-2147024891",
+                    OCPS_MESSAGE_B64=_b64("Access is denied."),
+                ),
+                "",
+            )
+        ]
+    )
+    with pytest.raises(SchedulerError, match="Access denied while querying"):
+        _win_scheduler(tmp_path, runner_denied).status(task_name="T")
+
+    runner_error = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_STATUS="error",
+                    OCPS_CATEGORY="NotSpecified",
+                    OCPS_HRESULT="-1",
+                    OCPS_MESSAGE_B64=_b64("Service unavailable"),
+                ),
+                "",
+            )
+        ]
+    )
+    with pytest.raises(SchedulerError, match="Could not query") as err_info:
+        _win_scheduler(tmp_path, runner_error).status(task_name="T")
+    assert "Service unavailable" in str(err_info.value)
 
     # Uninstall success
-    runner3 = FakeRunner([(0, "SUCCESS", "")])
-    scheduler3 = Scheduler(platform="win32", home=tmp_path, paths=_paths(tmp_path), run_fn=runner3)
-    un = scheduler3.uninstall(task_name="T")
+    runner3 = FakeRunner([(0, _ps_values(OCPS_RESULT="deleted"), "")])
+    un = _win_scheduler(tmp_path, runner3).uninstall(task_name="T")
     assert un.ok and "deleted" in un.detail
-    assert runner3.calls[0]["args"] == ["schtasks.exe", "/Delete", "/TN", "T", "/F"]
+    assert runner3.calls[0]["env"]["OCPS_TASK_NAME"] == "T"
 
-    # Uninstall when task is missing: delete fails, query fails -> treated as not installed.
-    runner4 = FakeRunner([(1, "", "cannot find"), (1, "", "cannot find")])
-    scheduler4 = Scheduler(platform="win32", home=tmp_path, paths=_paths(tmp_path), run_fn=runner4)
-    un2 = scheduler4.uninstall(task_name="Missing")
+    # Repeated uninstall / missing task is a successful no-op, not masking errors.
+    runner4 = FakeRunner([(0, _ps_values(OCPS_RESULT="not_installed"), "")])
+    un2 = _win_scheduler(tmp_path, runner4).uninstall(task_name="Missing")
     assert un2.ok and "not installed" in un2.detail
+
+    runner5 = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_RESULT="error",
+                    OCPS_CATEGORY="PermissionDenied",
+                    OCPS_HRESULT="-2147024891",
+                    OCPS_MESSAGE_B64=_b64("Access is denied."),
+                ),
+                "",
+            )
+        ]
+    )
+    with pytest.raises(SchedulerError, match="Access denied while deleting"):
+        _win_scheduler(tmp_path, runner5).uninstall(task_name="T")
+
+    runner6 = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_RESULT="error",
+                    OCPS_CATEGORY="NotSpecified",
+                    OCPS_HRESULT="-1",
+                    OCPS_MESSAGE_B64=_b64("Could not delete task"),
+                ),
+                "",
+            )
+        ]
+    )
+    with pytest.raises(SchedulerError, match="Could not delete") as remove_info:
+        _win_scheduler(tmp_path, runner6).uninstall(task_name="T")
+    assert "Could not delete task" in str(remove_info.value)
+
+    # Dry-run uninstall must not call the system tool.
+    runner_dry = FakeRunner()
+    dry = _win_scheduler(tmp_path, runner_dry).uninstall(task_name="T", dry_run=True)
+    assert dry.ok and dry.dry_run and runner_dry.calls == []
+
+
+def test_windows_localized_error_output_is_decoded(tmp_path: Path) -> None:
+    localized = "ОШИБКА: отказано в доступе"
+    raw = localized.encode("cp866")
+    runner = FakeRunner([(1, b"", raw)])
+    scheduler = _win_scheduler(tmp_path, runner)
+    with pytest.raises(SchedulerError) as info:
+        scheduler.status(task_name="T")
+    text = str(info.value)
+    assert localized in text
+    assert "\ufffd" not in text
+    assert "Access denied" in text
+
+
+def test_decode_windows_output_handles_encodings() -> None:
+    text = "ОШИБКА: не удается найти указанное задание."
+    cp866 = text.encode("cp866")
+    assert decode_windows_output(cp866) == text
+    assert decode_windows_output(text) == text
+    assert decode_windows_output(None) == ""
+    assert decode_windows_output(text.encode("utf-8")) == text
+    assert decode_windows_output(codecs.BOM_UTF8 + text.encode("utf-8")) == text
+    assert decode_windows_output(text.encode("utf-16")) == text
+
+
+def test_windows_status_not_found_category_without_marker_is_not_installed(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner(
+        [
+            (
+                1,
+                _ps_values(
+                    OCPS_STATUS="error",
+                    OCPS_CATEGORY="ObjectNotFound",
+                    OCPS_ERROR_ID="CmdletizationQuery_NotFound_TaskName,Get-ScheduledTask",
+                ),
+                "",
+            )
+        ]
+    )
+    status = _win_scheduler(tmp_path, runner).status(task_name="Missing")
+    assert status.ok and status.installed is False
+    assert status.detail == "Scheduled task 'Missing': not installed"
+
+
+def test_windows_install_invalid_inputs_and_missing_command(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    scheduler = _win_scheduler(tmp_path, runner)
+    with pytest.raises(SchedulerError):
+        scheduler.install(task_name="", time="08:00", command=["cmd"])
+    with pytest.raises(SchedulerError):
+        scheduler.install(task_name="T", time="bad", command=["cmd"])
+    with pytest.raises(SchedulerError):
+        scheduler.install(task_name="T", time="08:00", command=[])
+    with pytest.raises(SchedulerError):
+        scheduler.uninstall(task_name="")
+    with pytest.raises(SchedulerError):
+        scheduler.status(task_name="")
+    assert runner.calls == []
 
 
 def test_cron_install_replace_status_uninstall(tmp_path: Path) -> None:
@@ -137,7 +418,8 @@ def test_cron_install_replace_status_uninstall(tmp_path: Path) -> None:
     assert "15 3 * * * /usr/bin/other-job" in new_text
     assert "# opencode-provider-sync:TaskA" in new_text
     assert "0 8 * * * python tool" in new_text
-    assert "scheduled-update.log" in new_text
+    assert ">/dev/null 2>&1" in new_text
+    assert "scheduled-update.log" not in new_text
 
     # Reinstalling replaces the block instead of duplicating it.
     scheduler2 = scheduler
@@ -203,6 +485,9 @@ def test_launchd_install_status_uninstall(tmp_path: Path) -> None:
     assert "<key>Minute</key>" in text and "<integer>0</integer>" in text
     assert "a &amp; &lt;b&gt;.jsonc" in text
     assert "<key>RunAtLoad</key>" in text and "<false/>" in text
+    assert "<key>StandardOutPath</key>\n    <string>/dev/null</string>" in text
+    assert "<key>StandardErrorPath</key>\n    <string>/dev/null</string>" in text
+    assert "scheduled-update.log" not in text
     assert runner.calls[-1]["args"] == ["launchctl", "bootstrap", "gui/501", str(plist)]
     assert scheduler.status(task_name="TaskA").detail.startswith("launchd agent: installed")
 

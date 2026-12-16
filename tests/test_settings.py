@@ -28,6 +28,8 @@ def test_default_settings() -> None:
     assert s.routing.include_auto_variant is True
     assert s.schedule.time == "08:00"
     assert s.logging.level == "INFO"
+    assert s.logging.scheduled_max_bytes == 1024 * 1024
+    assert s.logging.scheduled_backup_count == 3
     assert s.filters.max_input_price_per_million is None
 
 
@@ -64,7 +66,12 @@ def test_parse_full_toml_mapping() -> None:
             "max_concurrency": 2,
         },
         "backups": {"keep": 4, "dir": "backups"},
-        "logging": {"level": "debug", "file": "logs/tool.log"},
+        "logging": {
+            "level": "debug",
+            "file": "logs/tool.log",
+            "scheduled_max_bytes": 2048,
+            "scheduled_backup_count": 5,
+        },
         "schedule": {"time": "23:45", "task_name": "MyTask"},
     }
     s = parse_settings(data, base_dir=Path("/base"))
@@ -82,6 +89,8 @@ def test_parse_full_toml_mapping() -> None:
     assert s.cache.allow_stale_updates is True
     assert s.routing.allow_fallbacks is True
     assert s.logging.level == "DEBUG"
+    assert s.logging.scheduled_max_bytes == 2048
+    assert s.logging.scheduled_backup_count == 5
     assert s.schedule.time == "23:45"
     assert s.schedule.task_name == "MyTask"
     assert s.resolved_backup_dir(Path("/default")) == Path("/base/backups")
@@ -95,6 +104,22 @@ def test_load_settings_missing_default_and_explicit(tmp_path: Path) -> None:
     assert load_settings(paths=paths).sort == "request_cost"
     with pytest.raises(SettingsError, match="not found"):
         load_settings(tmp_path / "missing.toml", paths=paths, explicit=True)
+
+
+def test_old_config_without_scheduler_log_keys_remains_compatible(tmp_path: Path) -> None:
+    settings_path = tmp_path / "config.toml"
+    settings_path.write_text(
+        '[logging]\nlevel = "WARNING"\nfile = "old.log"\n'
+        '[schedule]\ntime = "07:30"\ntask_name = "OldTask"\n',
+        encoding="utf-8",
+    )
+    settings = load_settings(settings_path, explicit=True)
+    assert settings.logging.level == "WARNING"
+    assert settings.logging.file == "old.log"
+    assert settings.logging.scheduled_max_bytes == 1024 * 1024
+    assert settings.logging.scheduled_backup_count == 3
+    assert settings.schedule.time == "07:30"
+    assert settings.schedule.task_name == "OldTask"
 
 
 def test_load_settings_toml_utf8_bom_and_relative_base(tmp_path: Path) -> None:
@@ -135,6 +160,12 @@ def test_load_settings_toml_utf8_bom_and_relative_base(tmp_path: Path) -> None:
         {"backups": {"keep": True}},
         {"logging": {"level": "TRACE"}},
         {"logging": {"file": 1}},
+        {"logging": {"scheduled_max_bytes": 0}},
+        {"logging": {"scheduled_max_bytes": True}},
+        {"logging": {"scheduled_max_bytes": "1024"}},
+        {"logging": {"scheduled_backup_count": -1}},
+        {"logging": {"scheduled_backup_count": 101}},
+        {"logging": {"scheduled_backup_count": True}},
         {"schedule": {"time": "25:00"}},
         {"schedule": {"task_name": ""}},
         {"cost": "nope"},

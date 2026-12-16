@@ -4,20 +4,24 @@
 
 ## Current status
 
-- Stage: **8 (v0.2.0 implementation) — completed**.
-- Version: `0.2.0` (local working tree changes on top of `8d90036`, no push/tag/release).
+- Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
+- Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
+  see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
   capability policies, `max_providers`/`max_variants`, `always_include_providers`,
-  `[model_overrides]`, `--explain` diagnostics, command-line/status/capture tests and docs
-  (`docs/V0.2.0_IMPLEMENTATION_REPORT.md`). Local checks: 327 passed with opt-in integration +
-  OpenCode capture, coverage 90%, ruff/mypy/pip-audit/build/wheel install passed.
-- Previous release: `0.1.0` (unreleased, local git repository only, no remote/push/publication).
+  `[model_overrides]`, `--explain` diagnostics, persistent rotating scheduled-update log,
+  hardened Windows Task Scheduler integration, command-line/status/capture tests and docs
+  (`docs/V0.2.0_IMPLEMENTATION_REPORT.md`, `docs/V0.2.0_SCHEDULER_HARDENING_REPORT.md`).
+- Manual smoke tests completed successfully: backup/restore, reasoning effort benchmark,
+  initial scheduler test, and final scheduler hardening protocol (20/20 checks,
+  `docs/tests/2026-12-16-windows-scheduler-hardening.md`).
+- Previous release: `0.1.0` (local history only, never published).
 - Local environment verified:
   - Windows 11 x64, Python 3.12.10 (only Python installed locally; CI matrix covers 3.10–3.13),
     git 2.54, OpenCode CLI v2.2.6, PowerShell 5.1 + PowerShell 7, Git Bash (syntax checks only).
-- Real user OpenCode configuration, state and scheduled tasks were **not modified**. All
-  OpenCode experiments used isolated temporary HOME/XDG directories and a local capture server.
-  No scheduled task was installed (`schtasks /Query` only; `status` earlier showed not installed).
+- Release preparation tests use isolated temporary homes and mocked system calls; the owner's
+  working OpenCode configuration and scheduled task were inspected before and after manual smoke
+  testing and remained valid with the same SHA-256.
 
 ## Completed stages
 
@@ -85,7 +89,26 @@
   coverage 90% (4571 statements, 456 missed); ruff format/check, mypy, pip-audit, build and isolated
   wheel CLI check passed. CI not run remotely (no push).
 
-### Stage 7 — Documentation / finalization
+### Stage 9 - Pre-release scheduler hardening
+- [x] Fixed D1: Windows scheduler status/install/uninstall no longer parses localized
+      `schtasks.exe` text; uses static PowerShell 5.1 ScheduledTasks scripts with structured
+      results, error categories/HRESULTs, safe OEM/UTF output decoding and no command injection.
+- [x] Added E1: persistent rotating `scheduled-update.log` (default 1 MiB, 3 archives) written by
+      non-dry-run updates including `--quiet`, with timestamps, version, result, exit code,
+      duration, counters, no-changes/cache/warnings/errors, redaction; `status` shows path and
+      last result.
+- [x] Added E2-E5 task defaults: StartWhenAvailable=true, WakeToRun=false, battery start/finish
+      enabled, MultipleInstances=IgnoreNew, ExecutionTimeLimit=PT15M, RestartCount=3,
+      RestartInterval=PT5M; existing task re-registration is idempotent.
+- [x] Added regression tests for localized/access-denied/error status, safe arguments, idempotent
+      install/uninstall, dry-run side effects, log creation/rotation/redaction/quiet, exit codes,
+      stale lock/temp recovery and Linux/macOS scheduling; updated EN/RU docs/security/examples.
+- [x] Full verification and report: `docs/V0.2.0_SCHEDULER_HARDENING_REPORT.md`.
+- [x] Final manual Windows smoke test (20/20 checks): D1 fixed, E1/E2 exercised, E3–E5 confirmed
+      in real Task Scheduler, missed-run recovery and dry-run verified; recorded in
+      `docs/tests/2026-12-16-windows-scheduler-hardening.md`.
+
+### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
       `CHANGELOG.md`, `AGENTS.md`, `examples/config.toml`, `examples/opencode.before.jsonc`,
       `examples/opencode.after.jsonc`, `MANIFEST.in`, `.gitignore`, `LICENSE` (upstream MIT + fork).
@@ -112,12 +135,12 @@
 ## Residual notes / known limitations
 
 - Local Python is only 3.12; Python 3.10/3.11/3.13 and Linux/macOS are covered by CI configuration
-  but were not executed in this Windows environment (CI run requires pushing/enabling Actions,
-  which was not requested).
-- `scripts/uninstall.ps1` / `.sh` were syntax-checked but not executed (to avoid real Task
-  Scheduler/cron/launchd changes during development); installation path was verified with
-  `install.ps1 -NoPath -NoSchedule`.
-- Real `install-schedule` was never executed (only `--dry-run` and mocked scheduler tests /
-  read-only `status` query).
+  and remote CI, while hands-on testing was performed on Windows 11.
+- `scripts/uninstall.ps1` / `scripts/uninstall.sh` are covered by automated tests; the manual
+  scheduler protocol covered Task Scheduler registration, status, forced/missed runs and dry-run.
+  Battery execution, forced timeout termination, real retry after failure, log rotation at the
+  size limit, crash between config write and ownership state, and concurrent log rotation were
+  not exercised manually and remain documented limitations.
+- Windows scheduled updates require interactive user logon and do not wake the computer.
 - Data-retention/ZDR policy filter not available in public endpoints API.
 - Caching/reasoning tokens/long-context overrides not included in estimated cost.

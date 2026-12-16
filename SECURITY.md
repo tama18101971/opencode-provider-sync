@@ -29,7 +29,9 @@ Security is therefore treated as a primary requirement.
   optional `Retry-After` support (bounded).
 - **No API key is read, stored or sent.** The tool does not read `OPENROUTER_API_KEY` or any
   OpenCode credentials. If you use a proxy configured through standard system proxy environment
-  variables, requests go through that proxy.
+  variables, requests go through that proxy. The tool only retrieves public metadata;
+  authentication and authorization of model inference requests remain the responsibility of
+  OpenCode.
 - The tool never sends configuration contents or any user data to OpenRouter or any third party.
   Model IDs are the only user-derived values placed in URL paths, and they are strictly validated
   and percent-encoded.
@@ -65,12 +67,20 @@ Security is therefore treated as a primary requirement.
   `Bearer ...`). Structural variant keys (`effort`, `require_parameters`) are allow-listed so the
   diff can show the requested reasoning effort; arbitrary keys/values remain redacted. Logs and
   error messages never include API keys from OpenCode configuration.
+- Scheduled update runs append a redacted summary to
+  `<log directory>/scheduled-update.log` (user data/log directory; see `status`). The summary
+  contains timestamps, version, result, exit code, duration, counters, cache usage, target path,
+  warnings and errors; it never includes configuration contents, API keys, tokens, passwords or
+  authorization headers. The log is rotated (default 1 MiB, 3 archives; configurable under
+  `[logging]`), so it cannot grow without bound. `--quiet` still writes this persistent log;
+  `--dry-run` does not. The log writer is best-effort and never breaks an update.
 - Per-model overrides and limits are validated before use; unknown/invalid types and constraint
   conflicts never cause ambiguous configuration edits (existing variants/state are preserved).
 
 ### Backups and state may contain secrets
 
-- Backups are byte-for-byte copies of configuration files and can contain API keys.
+- Backups are byte-for-byte copies of configuration files, are not encrypted, and can contain
+  sensitive data including API keys.
 - On Windows they live under `%LOCALAPPDATA%\opencode-provider-sync\backups` (per-user local
   profile); on POSIX under `$XDG_STATE_HOME/opencode-provider-sync/backups` with `0700` directory
   and `0600` files.
@@ -88,11 +98,21 @@ Security is therefore treated as a primary requirement.
   (`install-schedule`, `install.ps1 -WithSchedule`, `install.sh --with-schedule`).
 - Scheduled runs use `update --yes --quiet` and keep all validation, locking, backup and conflict
   checks.
+- Windows Task Scheduler integration uses static Windows PowerShell 5.1 scripts passed with
+  `-EncodedCommand`; user-controlled values (task name, time, executable, arguments) are passed
+  through environment variables and are never interpolated into script text or a shell command
+  line. The task runs as the current user with Interactive logon and LeastPrivilege, stores no
+  password and needs no administrator rights. It has `StartWhenAvailable=true`, `WakeToRun=false`,
+  allows start/finish on battery, limits execution to 15 minutes, uses `IgnoreNew` concurrency and
+  retries failed runs at most 3 times with a 5-minute interval. Status and deletion use structured
+  PowerShell results and error categories/HRESULTs, not localized console text.
 
 ## Reporting a vulnerability
 
-Please report security issues privately to the repository maintainers (do not publish exploit
-details or real configuration files/secrets in public issues). Include:
+Please report security issues privately to the repository maintainers (for example via GitHub's
+private vulnerability reporting on the repository Security tab when available, or by contacting
+the maintainer privately). Do not publish exploit details or real configuration files/secrets in
+public issues. Include:
 
 - affected version and platform;
 - reproduction steps using synthetic configuration and no real secrets;

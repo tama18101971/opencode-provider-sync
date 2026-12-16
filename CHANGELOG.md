@@ -39,19 +39,52 @@ adheres to [Semantic Versioning](https://semver.org/).
   migration and CLI diagnostics; documentation updated in English/Russian with ready-made
   configurations.
 
+- Persistent rotating scheduled-update log (`scheduled-update.log` in the tool log directory):
+  every non-dry-run `update` run (including `--quiet` scheduled runs) records start/finish
+  timestamps, version, result, exit code, duration, model and variant counters, no-changes message,
+  cache usage, target path, warnings and errors; redacted, bounded (default 1 MiB, 3 archives;
+  `logging.scheduled_max_bytes` / `logging.scheduled_backup_count`); `status` shows the log path
+  and the last result.
+- Windows Task Scheduler hardening: status uses structured PowerShell 5.1 results and error
+  categories/HRESULTs instead of localized `schtasks.exe` text, decodes OEM/UTF encodings safely,
+  and distinguishes installed / not installed / access denied / other errors. Install uses static
+  PowerShell scripts with values passed via environment variables (no admin, Interactive logon,
+  LeastPrivilege) and sets `StartWhenAvailable=true`, `WakeToRun=false`, battery start/finish
+  enabled, `MultipleInstances=IgnoreNew`, `ExecutionTimeLimit=PT15M`, `RestartCount=3`,
+  `RestartInterval=PT5M`; re-registration is idempotent and `--dry-run` changes nothing.
+  Repeated/absent-task uninstall remains a successful no-op without masking access/system errors.
+
 ### Changed
 
 - `update`/`list-providers` fetch the public model catalog when reasoning is enabled to determine
   reasoning capability; metadata failures keep existing variants.
 - Diff redaction allow-lists structural `effort`/`require_parameters` keys so reasoning variants
   are visible in diffs (other non-allowlisted values remain redacted).
+- Cron/launchd scheduled commands no longer redirect console output into `scheduled-update.log`
+  (the CLI writes the rotating log itself); Linux/macOS streams go to `/dev/null` to avoid a second
+  unbounded log file.
+- Windows `status` now reports `Scheduled task '<name>': installed` or `not installed` instead of
+  the first localized output line; `status` also displays the scheduled-update log path and last
+  result.
+
+### Fixed
+
+- Windows Task Scheduler status no longer depends on localized `schtasks.exe` output and no longer
+  reports the first output line as the status; installed/not-installed/access-denied/other errors
+  are distinguished, and uninstall no longer masks access errors as "not installed" (D1 found in
+  manual smoke testing).
 
 ### Backward compatibility
 
 - Existing v0.1.0 `config.toml` and OpenCode configs need no migration; reasoning defaults to
-  `disabled` and generated ids/bodies are unchanged in that mode.
+  `disabled` and generated ids/bodies are unchanged in that mode. Old `config.toml` files without
+  `logging.scheduled_max_bytes` / `logging.scheduled_backup_count` use the documented defaults.
 - Ownership state schema remains 1; switching modes migrates only tool-owned variant ids and
   leaves user/built-in variants untouched.
+- Existing Windows Task Scheduler tasks keep their old settings until re-registered; run
+  `opencode-provider-sync install-schedule --yes` once after upgrading to apply the hardened
+  defaults (`StartWhenAvailable`, power settings, `PT15M`, restart policy). Existing OpenCode
+  configuration is not modified by re-registration.
 
 ## [0.1.0] - 2026-12-16
 

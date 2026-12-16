@@ -6,8 +6,10 @@ import argparse
 import json
 import logging
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,14 @@ from .errors import (
     StateError,
     ToolError,
 )
-from .logging_utils import redact_secrets_text, setup_logging
+from .logging_utils import (
+    read_last_scheduled_log_result,
+    redact_secrets_text,
+    scheduled_log_path,
+    setup_logging,
+    write_scheduled_log_result,
+    write_scheduled_log_start,
+)
 from .paths import AppPaths
 from .providers import (
     ModelInfo,
@@ -768,39 +777,158 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _scheduled_result_status(result: Any) -> str:
+    if result.exit_code != 0:
+        return "failed"
+    if any("Aborted" in line for line in result.lines):
+        return "aborted"
+    if not result.config_changed and not result.state_changed and not result.failures:
+        return "no_changes"
+    return "success"
+
+
+def _format_cache_sources(sources: dict[str, int]) -> str:
+    if not sources:
+        return "not used (no API data requested)"
+    used = any("cache" in key for key in sources)
+    details = ", ".join(f"{key}={value}" for key, value in sorted(sources.items()))
+    return f"{'used' if used else 'not used'} ({details})"
+
+
+def _write_scheduled_failure_log(
+    paths: AppPaths,
+    settings: Settings | None,
+    *,
+    started_at: datetime,
+    started_monotonic: float,
+    exit_code: int,
+    result: str,
+    error: str,
+) -> None:
+    try:
+        finished_at = datetime.now().astimezone()
+        duration = max(0.0, time.monotonic() - started_monotonic)
+        write_scheduled_log_result(
+            paths,
+            settings=settings,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_seconds=duration,
+            version=__version__,
+            exit_code=exit_code,
+            result=result,
+            no_changes=False,
+            cache_info="not used (no API data requested)",
+            errors=[error],
+        )
+    except Exception:  # pragma: no cover - logging must never mask the update error
+        return
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     paths = AppPaths.resolve()
-    settings, logger = _load(args, paths)
-    settings = _apply_common_overrides(settings, args)
-    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
-    options = UpdateOptions(
-        dry_run=bool(args.dry_run),
-        show_diff=bool(args.diff),
-        assume_yes=bool(args.yes),
-        offline=bool(args.offline),
-        no_cache=bool(args.no_cache),
-        allow_stale_cache=bool(args.allow_stale_cache),
-        free_only=bool(args.free_only),
-        cli_models=list(args.model or []),
-        exclude_models=list(args.exclude_model or []),
-        exclude_providers=list(args.exclude_provider or []),
-        add_missing=bool(args.add_missing),
-        sort=args.sort,
-        explain=bool(getattr(args, "explain", False)),
-    )
-    emit = _emit(args)
-    result = run_update(
-        target,
-        source,
-        settings,
-        options,
-        paths,
-        interactive=sys.stdin.isatty(),
-        assume_yes=bool(args.yes),
-        print_fn=emit,
-        logger=logger,
-    )
-    return result.exit_code
+    started_at = datetime.now().astimezone()
+    started_monotonic = time.monotonic()
+    dry_run = bool(args.dry_run)
+    settings: Settings | None = None
+    try:
+        settings, logger = _load(args, paths)
+        settings = _apply_common_overrides(settings, args)
+        if not dry_run:
+            write_scheduled_log_start(
+                paths,
+                settings=settings,
+                started_at=started_at,
+                version=__version__,
+            )
+        target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
+        options = UpdateOptions(
+            dry_run=dry_run,
+            show_diff=bool(args.diff),
+            assume_yes=bool(args.yes),
+            offline=bool(args.offline),
+            no_cache=bool(args.no_cache),
+            allow_stale_cache=bool(args.allow_stale_cache),
+            free_only=bool(args.free_only),
+            cli_models=list(args.model or []),
+            exclude_models=list(args.exclude_model or []),
+            exclude_providers=list(args.exclude_provider or []),
+            add_missing=bool(args.add_missing),
+            sort=args.sort,
+            explain=bool(getattr(args, "explain", False)),
+        )
+        emit = _emit(args)
+        result = run_update(
+            target,
+            source,
+            settings,
+            options,
+            paths,
+            interactive=sys.stdin.isatty(),
+            assume_yes=bool(args.yes),
+            print_fn=emit,
+            logger=logger,
+        )
+        if not dry_run:
+            finished_at = datetime.now().astimezone()
+            duration = max(0.0, time.monotonic() - started_monotonic)
+            status = _scheduled_result_status(result)
+            message = next(
+                (
+                    line
+                    for line in reversed(result.lines)
+                    if line.startswith("No changes") or "nothing to do" in line
+                ),
+                None,
+            )
+            warnings = list(result.warnings) + [
+                f"Conflict: {conflict}" for conflict in result.conflicts
+            ]
+            write_scheduled_log_result(
+                paths,
+                settings=settings,
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_seconds=duration,
+                version=__version__,
+                exit_code=result.exit_code,
+                result=status,
+                models_processed=result.models_processed,
+                variants_added=result.variants_added,
+                variants_changed=result.variants_updated,
+                variants_removed=result.variants_removed,
+                no_changes=status == "no_changes",
+                message=message,
+                cache_info=_format_cache_sources(result.cache_sources),
+                warnings=warnings,
+                errors=list(result.failures),
+                target=str(target),
+            )
+        return int(result.exit_code)
+    except KeyboardInterrupt:
+        if not dry_run:
+            _write_scheduled_failure_log(
+                paths,
+                settings,
+                started_at=started_at,
+                started_monotonic=started_monotonic,
+                exit_code=130,
+                result="interrupted",
+                error="KeyboardInterrupt",
+            )
+        raise
+    except Exception as exc:
+        if not dry_run:
+            _write_scheduled_failure_log(
+                paths,
+                settings,
+                started_at=started_at,
+                started_monotonic=started_monotonic,
+                exit_code=1,
+                result="failed",
+                error=redact_secrets_text(str(exc)),
+            )
+        raise
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -942,6 +1070,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"Schedule: {schedule.detail}")
     except ToolError as exc:
         print(f"Schedule: status unavailable ({redact_secrets_text(str(exc))})")
+    print(f"Scheduled update log: {scheduled_log_path(paths)}")
+    last_scheduled = read_last_scheduled_log_result(paths)
+    print(f"Last scheduled update: {last_scheduled or 'none recorded'}")
     print(
         f"Offline mode: {'yes' if args.offline else 'no'}; cache disabled: {'yes' if args.no_cache else 'no'}"
     )

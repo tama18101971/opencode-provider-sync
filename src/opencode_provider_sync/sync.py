@@ -80,6 +80,7 @@ class UpdateResult:
     backup_name: str | None = None
     new_text: str | None = None
     old_text: str | None = None
+    cache_sources: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -634,6 +635,7 @@ def _run_update_locked(
 
     models_by_id: dict[str, Any] = {}
     metadata_error: str | None = None
+    cache_sources: dict[str, int] = {}
     if needs_model_metadata:
         try:
             models_result = api_client.get_models(allow_stale=allow_stale)
@@ -641,6 +643,8 @@ def _run_update_locked(
             metadata_error = redact_secrets_text(str(exc))
         else:
             models_by_id = {model.id: model for model in models_result.data}
+            metadata_key = f"models:{models_result.source}"
+            cache_sources[metadata_key] = cache_sources.get(metadata_key, 0) + 1
             if models_result.source == "cache-stale":
                 result.warnings.append(
                     "Using stale cached OpenRouter model metadata for reasoning capabilities"
@@ -683,6 +687,9 @@ def _run_update_locked(
 
     for plan in plans:
         result.models_processed += 1
+        if plan.cache_source:
+            cache_key = f"endpoints:{plan.cache_source}"
+            cache_sources[cache_key] = cache_sources.get(cache_key, 0) + 1
         result.conflicts.extend(plan.conflict_lines)
         result.warnings.extend(plan.warnings)
         result.selected_endpoints += plan.selected_endpoints
@@ -796,6 +803,7 @@ def _run_update_locked(
     result.new_text = new_text
     result.config_changed = config_changed
     result.state_changed = state_changed
+    result.cache_sources = cache_sources
     result.diff = make_redacted_diff(original_text, new_text, target) if config_changed else ""
 
     for plan in plans:

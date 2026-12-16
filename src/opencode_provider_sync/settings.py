@@ -76,6 +76,8 @@ class BackupSettings:
 class LoggingSettings:
     level: str = "INFO"
     file: str | None = None
+    scheduled_max_bytes: int = 1024 * 1024
+    scheduled_backup_count: int = 3
 
 
 @dataclass(frozen=True)
@@ -869,7 +871,11 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     )
 
     lg = _expect_table(data, "logging")
-    _check_unknown(lg, {"level", "file"}, "logging")
+    _check_unknown(
+        lg,
+        {"level", "file", "scheduled_max_bytes", "scheduled_backup_count"},
+        "logging",
+    )
     level = _expect_str(lg.get("level", "INFO"), "logging.level").upper()
     if level not in LOG_LEVELS:
         raise SettingsError(f"logging.level must be one of: {', '.join(LOG_LEVELS)}")
@@ -877,7 +883,22 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     log_file = None
     if log_file_raw is not None:
         log_file = _expect_str(log_file_raw, "logging.file").strip() or None
-    logging_settings = LoggingSettings(level=level, file=log_file)
+    logging_settings = LoggingSettings(
+        level=level,
+        file=log_file,
+        scheduled_max_bytes=_expect_int(
+            lg.get("scheduled_max_bytes", 1024 * 1024),
+            "logging.scheduled_max_bytes",
+            minimum=1,
+            maximum=1024 * 1024 * 1024,
+        ),
+        scheduled_backup_count=_expect_int(
+            lg.get("scheduled_backup_count", 3),
+            "logging.scheduled_backup_count",
+            minimum=0,
+            maximum=100,
+        ),
+    )
 
     sc = _expect_table(data, "schedule")
     _check_unknown(sc, {"time", "task_name"}, "schedule")

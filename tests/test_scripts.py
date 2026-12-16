@@ -97,12 +97,20 @@ def test_uninstall_ps1_succeeds_when_scheduled_task_is_missing(tmp_path: Path) -
 
     script_path = str(ROOT / "scripts" / "uninstall.ps1").replace("'", "''")
     wrapper = tmp_path / "run-uninstall-test.ps1"
-    # Shadow schtasks.exe with a function that writes to the error stream and exits with 1,
-    # reproducing the "task not found" behaviour of the native tool under PowerShell 5.1.
+    # Shadow Get-ScheduledTask with a function that raises an ObjectNotFound error,
+    # reproducing the "task not found" behaviour on Windows PowerShell 5.1 without
+    # touching the real Task Scheduler.
     wrapper.write_text(
-        "function global:schtasks.exe {\n"
-        "    $global:LASTEXITCODE = 1\n"
-        "    Write-Error 'ERROR: The specified task does not exist.'\n"
+        "function global:Get-ScheduledTask {\n"
+        "    [CmdletBinding()]\n"
+        "    param([string]$TaskName)\n"
+        "    $ex = [System.Management.Automation.ItemNotFoundException]::new('Task not found')\n"
+        "    $er = [System.Management.Automation.ErrorRecord]::new($ex, 'TaskNotFound', "
+        "[System.Management.Automation.ErrorCategory]::ObjectNotFound, $TaskName)\n"
+        "    throw $er\n"
+        "}\n"
+        "function global:Unregister-ScheduledTask {\n"
+        "    throw 'Unregister-ScheduledTask must not be called for a missing task'\n"
         "}\n"
         f"& '{script_path}' -RemoveData -Yes\n",
         encoding="utf-8-sig",
@@ -123,4 +131,54 @@ def test_uninstall_ps1_succeeds_when_scheduled_task_is_missing(tmp_path: Path) -
     assert "Scheduled task not installed" in proc.stdout
     assert "Removed CLI wrapper" in proc.stdout
     assert not install_root.exists()
+    assert "OpenCode configuration files were not modified." in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell scripts")
+def test_uninstall_ps1_does_not_mask_scheduled_task_access_error(tmp_path: Path) -> None:
+    powershell = _powershell()
+    if not powershell:
+        pytest.skip("Windows PowerShell is not available")
+    local_app_data = tmp_path / "localappdata"
+    install_root = local_app_data / "opencode-provider-sync"
+    (install_root / "bin").mkdir(parents=True)
+    (install_root / "state").mkdir(parents=True)
+    (install_root / "bin" / "opencode-provider-sync.cmd").write_text(
+        "@echo off\r\n", encoding="ascii"
+    )
+    (install_root / "state" / "data.json").write_text("{}", encoding="utf-8")
+
+    script_path = str(ROOT / "scripts" / "uninstall.ps1").replace("'", "''")
+    wrapper = tmp_path / "run-uninstall-denied.ps1"
+    wrapper.write_text(
+        "function global:Get-ScheduledTask {\n"
+        "    [CmdletBinding()]\n"
+        "    param([string]$TaskName)\n"
+        "    $ex = [System.UnauthorizedAccessException]::new('Access is denied.')\n"
+        "    $er = [System.Management.Automation.ErrorRecord]::new($ex, 'AccessDenied', "
+        "[System.Management.Automation.ErrorCategory]::PermissionDenied, $TaskName)\n"
+        "    throw $er\n"
+        "}\n"
+        "function global:Unregister-ScheduledTask {\n"
+        "    throw 'Unregister-ScheduledTask must not be called when inspection failed'\n"
+        "}\n"
+        f"& '{script_path}' -RemoveData -Yes\n",
+        encoding="utf-8-sig",
+    )
+    env = os.environ.copy()
+    env["LOCALAPPDATA"] = str(local_app_data)
+    proc = subprocess.run(
+        [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=str(ROOT),
+        timeout=60,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    assert "Scheduled task not installed" not in proc.stdout
+    assert "Could not inspect scheduled task" in combined
     assert "OpenCode configuration files were not modified." in proc.stdout

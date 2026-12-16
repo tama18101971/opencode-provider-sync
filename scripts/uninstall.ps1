@@ -27,29 +27,28 @@ $wrapper = Join-Path $binDir "opencode-provider-sync.cmd"
 $taskName = "OpenCodeProviderSync"
 
 # Remove the scheduled task created by this tool, if it exists.
-# Native tools that report a missing task write to stderr and exit with 1;
-# temporarily relax ErrorActionPreference so that this expected case is not fatal
-# on Windows PowerShell 5.1.
-$previousErrorAction = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$taskExists = $false
+# Use ScheduledTasks cmdlets with structured error categories instead of
+# parsing localized schtasks.exe output; a missing task is a safe no-op,
+# while access/system errors are reported and not masked as "not installed".
+$found = @()
 try {
-    & schtasks.exe /Query /TN $taskName *> $null
-    $taskExists = ($LASTEXITCODE -eq 0)
-    if ($taskExists) {
-        & schtasks.exe /Delete /TN $taskName /F *> $null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Could not delete scheduled task: $taskName"
-        } else {
-            Write-Host "Removed scheduled task: $taskName"
-        }
-    } else {
-        Write-Host "Scheduled task not installed: $taskName"
-    }
+    $found = @(Get-ScheduledTask -TaskName $taskName -ErrorAction Stop | Where-Object { $_.TaskName -eq $taskName })
 } catch {
-    Write-Warning "Could not inspect scheduled tasks: $($_.Exception.Message)"
-} finally {
-    $ErrorActionPreference = $previousErrorAction
+    $category = ""
+    try { $category = [string]$_.CategoryInfo.Category } catch { }
+    if ($category -eq "ObjectNotFound") {
+        Write-Host "Scheduled task not installed: $taskName"
+    } else {
+        Write-Warning "Could not inspect scheduled task ${taskName}: $($_.Exception.Message)"
+    }
+}
+if ($found.Count -gt 0) {
+    try {
+        $found[0] | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop
+        Write-Host "Removed scheduled task: $taskName"
+    } catch {
+        Write-Warning "Could not delete scheduled task ${taskName}: $($_.Exception.Message)"
+    }
 }
 
 if (Test-Path $wrapper) {

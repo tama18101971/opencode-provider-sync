@@ -6,6 +6,9 @@ Installation requires explicit CLI invocation (and --yes in non-interactive mode
 
 from __future__ import annotations
 
+import base64
+import codecs
+import locale
 import os
 import re
 import shlex
@@ -23,6 +26,246 @@ from .paths import AppPaths
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+_WINDOWS_PS_ERROR_HELPER = r"""
+function Write-OcpsError {
+    param($Err, [string]$Prefix)
+    $category = ''
+    $errorId = ''
+    $hresult = 0
+    $message = ''
+    try { $category = [string]$Err.CategoryInfo.Category } catch { }
+    try { $errorId = [string]$Err.FullyQualifiedErrorId } catch { }
+    try { $hresult = [int]$Err.Exception.HResult } catch { $hresult = 0 }
+    try { $message = [string]$Err.Exception.Message } catch { $message = '' }
+    if (-not $message) { try { $message = [string]$Err } catch { $message = 'unknown error' } }
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($message))
+    Write-Output ($Prefix + '=error')
+    Write-Output ('OCPS_CATEGORY=' + $category)
+    Write-Output ('OCPS_ERROR_ID=' + $errorId)
+    Write-Output ('OCPS_HRESULT=' + $hresult)
+    Write-Output ('OCPS_MESSAGE_B64=' + $b64)
+}
+"""
+
+# The PowerShell scripts are static; user-controlled values are passed only through
+# environment variables, never interpolated into script text or a shell command line.
+_WINDOWS_INSTALL_SCRIPT = (
+    """$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+"""
+    + _WINDOWS_PS_ERROR_HELPER
+    + r"""
+try {
+    $taskName = [string]$env:OCPS_TASK_NAME
+    $timeText = [string]$env:OCPS_TIME
+    $exe = [string]$env:OCPS_EXECUTABLE
+    $arguments = [string]$env:OCPS_ARGUMENTS
+    if (-not $taskName) { throw 'Task name must not be empty' }
+    if (-not $exe) { throw 'Scheduled command must not be empty' }
+    $at = [datetime]::ParseExact($timeText, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+    $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $arguments
+    $trigger = New-ScheduledTaskTrigger -Daily -At $at
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -WakeToRun:$false -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Daily opencode-provider-sync update' -Force | Out-Null
+    Write-Output 'OCPS_RESULT=ok'
+    exit 0
+} catch {
+    Write-OcpsError -Err $_ -Prefix 'OCPS_RESULT'
+    exit 1
+}
+"""
+)
+
+_WINDOWS_STATUS_SCRIPT = (
+    """$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+"""
+    + _WINDOWS_PS_ERROR_HELPER
+    + r"""
+$taskName = [string]$env:OCPS_TASK_NAME
+try {
+    $found = @(Get-ScheduledTask -TaskName $taskName -ErrorAction Stop | Where-Object { $_.TaskName -eq $taskName })
+} catch {
+    $category = ''
+    $errorId = ''
+    try { $category = [string]$_.CategoryInfo.Category } catch { }
+    try { $errorId = [string]$_.FullyQualifiedErrorId } catch { }
+    if ($category -eq 'ObjectNotFound' -or $errorId -like 'CmdletizationQuery_NotFound*') {
+        Write-Output 'OCPS_STATUS=not_installed'
+        exit 0
+    }
+    Write-OcpsError -Err $_ -Prefix 'OCPS_STATUS'
+    exit 1
+}
+if ($found.Count -gt 0) {
+    Write-Output 'OCPS_STATUS=installed'
+} else {
+    Write-Output 'OCPS_STATUS=not_installed'
+}
+exit 0
+"""
+)
+
+_WINDOWS_UNINSTALL_SCRIPT = (
+    """$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+"""
+    + _WINDOWS_PS_ERROR_HELPER
+    + r"""
+$taskName = [string]$env:OCPS_TASK_NAME
+try {
+    $found = @(Get-ScheduledTask -TaskName $taskName -ErrorAction Stop | Where-Object { $_.TaskName -eq $taskName })
+} catch {
+    $category = ''
+    $errorId = ''
+    try { $category = [string]$_.CategoryInfo.Category } catch { }
+    try { $errorId = [string]$_.FullyQualifiedErrorId } catch { }
+    if ($category -eq 'ObjectNotFound' -or $errorId -like 'CmdletizationQuery_NotFound*') {
+        Write-Output 'OCPS_RESULT=not_installed'
+        exit 0
+    }
+    Write-OcpsError -Err $_ -Prefix 'OCPS_RESULT'
+    exit 1
+}
+if ($found.Count -eq 0) {
+    Write-Output 'OCPS_RESULT=not_installed'
+    exit 0
+}
+try {
+    $found[0] | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop
+    Write-Output 'OCPS_RESULT=deleted'
+    exit 0
+} catch {
+    $category = ''
+    $errorId = ''
+    try { $category = [string]$_.CategoryInfo.Category } catch { }
+    try { $errorId = [string]$_.FullyQualifiedErrorId } catch { }
+    if ($category -eq 'ObjectNotFound' -or $errorId -like 'CmdletizationQuery_NotFound*') {
+        Write-Output 'OCPS_RESULT=not_installed'
+        exit 0
+    }
+    Write-OcpsError -Err $_ -Prefix 'OCPS_RESULT'
+    exit 1
+}
+"""
+)
+
+
+@dataclass(frozen=True)
+class _PsOutput:
+    values: dict[str, str]
+    stdout: str
+    stderr: str
+    returncode: int
+
+
+def decode_windows_output(data: bytes | str | None) -> str:
+    """Decode Windows console/system output without assuming UTF-8.
+
+    Windows console tools (including localized ``schtasks.exe``) usually emit the
+    OEM code page (for example CP866 on Russian Windows), while PowerShell/UTF-8
+    output may also occur. BOMs and valid UTF-8 are respected first; otherwise
+    the Windows OEM/ANSI code pages are tried.
+    """
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    if not data:
+        return ""
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig", errors="replace")
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace")
+    encodings: list[str] = ["utf-8"]
+    if os.name == "nt":
+        encodings.extend(["oem", "mbcs", "cp866", "cp1251"])
+    else:
+        encodings.extend(["cp866", "cp1251"])
+    preferred = locale.getpreferredencoding(False)
+    if preferred:
+        encodings.append(preferred)
+    for encoding in dict.fromkeys(encodings):
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _parse_ps_values(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip().lstrip("\ufeff")
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("OCPS_"):
+            values[key] = value.strip()
+    return values
+
+
+def _decode_ps_message(values: Mapping[str, str]) -> str:
+    encoded = values.get("OCPS_MESSAGE_B64", "")
+    if encoded:
+        try:
+            return base64.b64decode(encoded.encode("ascii"), validate=True).decode(
+                "utf-8", errors="replace"
+            )
+        except (ValueError, UnicodeError):
+            return encoded
+    return values.get("OCPS_MESSAGE", "")
+
+
+def _is_not_found_error(category: str, error_id: str) -> bool:
+    return category.casefold() == "objectnotfound" or error_id.casefold().startswith(
+        "cmdletizationquery_notfound"
+    )
+
+
+def _is_access_denied_error(category: str, hresult: str, message: str) -> bool:
+    normalized = category.casefold().replace("_", "")
+    if normalized in {
+        "permissiondenied",
+        "securityerror",
+        "authenticationerror",
+        "unauthorizedaccess",
+    }:
+        return True
+    try:
+        code = int(hresult)
+    except (TypeError, ValueError):
+        code = 0
+    if code in {-2147024891, 2147942405, 5}:
+        return True
+    lowered = message.casefold()
+    return (
+        "access is denied" in lowered
+        or "access denied" in lowered
+        or "отказано в доступе" in lowered
+    )
+
+
+def _ps_error_details(values: Mapping[str, str], fallback: str, returncode: int) -> str:
+    message = _decode_ps_message(values)
+    category = values.get("OCPS_CATEGORY", "")
+    error_id = values.get("OCPS_ERROR_ID", "")
+    hresult = values.get("OCPS_HRESULT", "")
+    parts = [part for part in (message, f"category={category}" if category else "") if part]
+    if error_id:
+        parts.append(f"error_id={error_id}")
+    if hresult and hresult != "0":
+        parts.append(f"hresult={hresult}")
+    if not message:
+        raw = " ".join(fallback.split())
+        if raw:
+            parts.insert(0, raw[:500])
+    if not parts:
+        parts.append(f"PowerShell exited with {returncode}")
+    return "; ".join(parts)[:500]
 
 
 @dataclass(frozen=True)
@@ -75,6 +318,7 @@ class Scheduler:
     ) -> None:
         self.platform = sys.platform if platform is None else platform
         env = os.environ if env is None else env
+        self._env = dict(env)
         if home is not None:
             self.home = home
         elif self.platform.startswith("win"):
@@ -107,6 +351,60 @@ class Scheduler:
             raise SchedulerError(f"Required scheduler command not found: {args[0]}") from None
         except OSError as exc:
             raise SchedulerError(f"Failed to run {args[0]}: {exc}") from None
+
+    def _run_windows_powershell(self, script: str, extra_env: Mapping[str, str]) -> _PsOutput:
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        args = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ]
+        env = os.environ.copy()
+        env.update(self._env)
+        env.update(extra_env)
+        try:
+            proc = self._run(
+                args,
+                input=None,
+                capture_output=True,
+                text=False,
+                check=False,
+                env=env,
+            )
+        except FileNotFoundError:
+            raise SchedulerError("Required scheduler command not found: powershell.exe") from None
+        except OSError as exc:
+            raise SchedulerError(f"Failed to run powershell.exe: {exc}") from None
+        stdout = decode_windows_output(getattr(proc, "stdout", b""))
+        stderr = decode_windows_output(getattr(proc, "stderr", b""))
+        return _PsOutput(
+            values=_parse_ps_values(stdout),
+            stdout=stdout,
+            stderr=stderr,
+            returncode=int(getattr(proc, "returncode", 1)),
+        )
+
+    @staticmethod
+    def _windows_ps_error_message(ps: _PsOutput) -> str:
+        return _ps_error_details(ps.values, ps.stderr or ps.stdout, ps.returncode)
+
+    @staticmethod
+    def _raise_windows_ps_error(ps: _PsOutput, action: str, task_name: str) -> None:
+        message = Scheduler._windows_ps_error_message(ps)
+        category = ps.values.get("OCPS_CATEGORY", "")
+        hresult = ps.values.get("OCPS_HRESULT", "")
+        if _is_access_denied_error(category, hresult, message):
+            gerund = {"register": "registering", "delete": "deleting", "query": "querying"}.get(
+                action, action
+            )
+            raise SchedulerError(
+                f"Access denied while {gerund} Windows scheduled task {task_name!r}: {message}"
+            )
+        raise SchedulerError(f"Could not {action} Windows scheduled task {task_name!r}: {message}")
 
     # ------------------------------------------------------------- public API
     def install(
@@ -149,48 +447,48 @@ class Scheduler:
         validate_time(time)
         if not task_name.strip():
             raise SchedulerError("Task name must not be empty")
-        command_line = subprocess.list2cmdline(command)
-        args = [
-            "schtasks.exe",
-            "/Create",
-            "/TN",
-            task_name,
-            "/TR",
-            command_line,
-            "/SC",
-            "DAILY",
-            "/ST",
-            time,
-            "/F",
-        ]
+        if not command:
+            raise SchedulerError("Scheduled command must not be empty")
+        executable = command[0]
+        arguments = subprocess.list2cmdline(command[1:])
         if dry_run:
             return ScheduleResult(
                 True,
                 "windows",
                 "install",
-                "Would register daily Windows scheduled task: " + " ".join(args),
+                f"Would register daily Windows scheduled task {task_name!r} at {time} "
+                "(current user, Interactive logon, LeastPrivilege; "
+                "StartWhenAvailable=true, WakeToRun=false, "
+                "DisallowStartIfOnBatteries=false, StopIfGoingOnBatteries=false, "
+                "MultipleInstances=IgnoreNew, ExecutionTimeLimit=PT15M, "
+                "RestartCount=3, RestartInterval=PT5M)",
                 command=command,
                 dry_run=True,
             )
-        proc = self._run_tool(args)
-        if proc.returncode != 0:
-            raise SchedulerError(
-                "Could not register Windows scheduled task: "
-                + (
-                    (proc.stderr or proc.stdout or "").strip()[:500]
-                    or f"schtasks exited with {proc.returncode}"
-                )
-            )
-        return ScheduleResult(
-            True,
-            "windows",
-            "install",
-            f"Scheduled task {task_name!r} registered daily at {time} (current user, no admin required)",
-            command=command,
+        ps = self._run_windows_powershell(
+            _WINDOWS_INSTALL_SCRIPT,
+            {
+                "OCPS_TASK_NAME": task_name,
+                "OCPS_TIME": time,
+                "OCPS_EXECUTABLE": executable,
+                "OCPS_ARGUMENTS": arguments,
+            },
         )
+        if ps.values.get("OCPS_RESULT") == "ok":
+            return ScheduleResult(
+                True,
+                "windows",
+                "install",
+                f"Scheduled task {task_name!r} registered daily at {time} "
+                "(current user, interactive logon, no admin required)",
+                command=command,
+            )
+        self._raise_windows_ps_error(ps, "register", task_name)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _windows_uninstall(self, task_name: str, dry_run: bool) -> ScheduleResult:
-        args = ["schtasks.exe", "/Delete", "/TN", task_name, "/F"]
+        if not task_name.strip():
+            raise SchedulerError("Task name must not be empty")
         if dry_run:
             return ScheduleResult(
                 True,
@@ -199,13 +497,16 @@ class Scheduler:
                 "Would delete scheduled task " + task_name,
                 dry_run=True,
             )
-        proc = self._run_tool(args)
-        if proc.returncode == 0:
+        ps = self._run_windows_powershell(
+            _WINDOWS_UNINSTALL_SCRIPT,
+            {"OCPS_TASK_NAME": task_name},
+        )
+        outcome = ps.values.get("OCPS_RESULT")
+        if outcome == "deleted":
             return ScheduleResult(
                 True, "windows", "uninstall", f"Scheduled task {task_name!r} deleted"
             )
-        status = self._windows_status(task_name)
-        if status.installed is False:
+        if outcome == "not_installed":
             return ScheduleResult(
                 True,
                 "windows",
@@ -213,33 +514,65 @@ class Scheduler:
                 f"Scheduled task {task_name!r} is not installed",
                 installed=False,
             )
-        raise SchedulerError(
-            "Could not delete Windows scheduled task: "
-            + (
-                (proc.stderr or proc.stdout or "").strip()[:500]
-                or f"schtasks exited with {proc.returncode}"
+        if outcome == "error" and _is_not_found_error(
+            ps.values.get("OCPS_CATEGORY", ""), ps.values.get("OCPS_ERROR_ID", "")
+        ):
+            return ScheduleResult(
+                True,
+                "windows",
+                "uninstall",
+                f"Scheduled task {task_name!r} is not installed",
+                installed=False,
             )
-        )
+        self._raise_windows_ps_error(ps, "delete", task_name)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _windows_status(self, task_name: str) -> ScheduleResult:
-        proc = self._run_tool(["schtasks.exe", "/Query", "/TN", task_name, "/FO", "LIST"])
-        if proc.returncode == 0:
-            detail = (proc.stdout or "").strip().splitlines()
-            summary = detail[0] if detail else "installed"
+        if not task_name.strip():
+            raise SchedulerError("Task name must not be empty")
+        ps = self._run_windows_powershell(
+            _WINDOWS_STATUS_SCRIPT,
+            {"OCPS_TASK_NAME": task_name},
+        )
+        outcome = ps.values.get("OCPS_STATUS")
+        if outcome == "installed":
             return ScheduleResult(
                 True,
                 "windows",
                 "status",
-                f"Scheduled task {task_name!r}: {summary}",
+                f"Scheduled task {task_name!r}: installed",
                 installed=True,
             )
-        return ScheduleResult(
-            True,
-            "windows",
-            "status",
-            f"Scheduled task {task_name!r}: not installed",
-            installed=False,
-        )
+        if outcome == "not_installed":
+            return ScheduleResult(
+                True,
+                "windows",
+                "status",
+                f"Scheduled task {task_name!r}: not installed",
+                installed=False,
+            )
+        if outcome == "error":
+            if _is_not_found_error(
+                ps.values.get("OCPS_CATEGORY", ""), ps.values.get("OCPS_ERROR_ID", "")
+            ):
+                return ScheduleResult(
+                    True,
+                    "windows",
+                    "status",
+                    f"Scheduled task {task_name!r}: not installed",
+                    installed=False,
+                )
+            self._raise_windows_ps_error(ps, "query", task_name)
+        message = self._windows_ps_error_message(ps)
+        if _is_access_denied_error(
+            ps.values.get("OCPS_CATEGORY", ""),
+            ps.values.get("OCPS_HRESULT", ""),
+            message,
+        ):
+            raise SchedulerError(
+                f"Access denied while querying Windows scheduled task {task_name!r}: {message}"
+            )
+        raise SchedulerError(f"Could not query Windows scheduled task {task_name!r}: {message}")
 
     # ------------------------------------------------------------- Linux cron
     def _cron_marker(self, task_name: str) -> str:
@@ -275,8 +608,9 @@ class Scheduler:
         existing, ok = self._read_crontab()
         if not ok:
             raise SchedulerError("Cannot read crontab; is cron installed for this user?")
-        log_file = self.paths.log_dir / "scheduled-update.log"
-        command_line = shlex.join(command) + f" >> {shlex.quote(str(log_file))} 2>&1"
+        # The CLI writes its own rotating scheduled-update.log; leave shell streams
+        # unattached so cron cannot grow an unbounded second log file.
+        command_line = shlex.join(command) + " >/dev/null 2>&1"
         cron_line = f"{minute} {hour} * * * {command_line}"
         cleaned = self._remove_marked_block(existing, marker)
         lines = [line for line in cleaned.splitlines() if line.strip()]
@@ -359,8 +693,10 @@ class Scheduler:
 
     def _launchd_plist(self, task_name: str, time: str, command: list[str]) -> str:
         hour, minute = validate_time(time)
-        log_file = self.paths.log_dir / "scheduled-update.log"
-        err_file = self.paths.log_dir / "scheduled-update.err.log"
+        # The CLI manages its own rotating scheduled-update.log; do not let launchd
+        # create additional unbounded stdout/stderr log files.
+        log_file = "/dev/null"
+        err_file = "/dev/null"
         args_xml = "\n".join(f"        <string>{xml_escape(arg)}</string>" for arg in command)
         return (
             '<?xml version="1.0" encoding="UTF-8"?>\n'

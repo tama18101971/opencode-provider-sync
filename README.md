@@ -39,7 +39,9 @@ Detailed audit: [docs/UPSTREAM_AUDIT.md](docs/UPSTREAM_AUDIT.md).
 
 - **OpenCode Desktop or CLI 2.2.6 or newer** (v2 configuration with `providers.*`).
 - **Python 3.10+** (tested on 3.12 locally; CI covers 3.10–3.13).
-- **OpenRouter public API** reachable over HTTPS. No OpenRouter API key is required or used.
+- **OpenRouter public API** reachable over HTTPS. No OpenRouter API key is required or used for
+  fetching public model/provider metadata. Authorization (API key/login/proxy credentials) for
+  actual model requests remains the responsibility of OpenCode and is configured there.
 - **Windows 11 x64** is the primary target; Linux and macOS are supported.
 - No administrator/root rights are required.
 
@@ -102,6 +104,14 @@ Uninstall with `./scripts/uninstall.sh` (keeps backups/data) or
 python -m venv .venv
 # Windows: .venv\Scripts\activate    POSIX: source .venv/bin/activate
 python -m pip install .
+opencode-provider-sync --version
+```
+
+To install a downloaded release artifact instead of a checkout (the package is not published on
+PyPI):
+
+```bash
+python -m pip install opencode_provider_sync-0.2.0-py3-none-any.whl
 opencode-provider-sync --version
 ```
 
@@ -324,6 +334,8 @@ keep = 10
 [logging]
 level = "INFO"
 # file = ""
+scheduled_max_bytes = 1048576    # rotate scheduled-update.log at 1 MiB
+scheduled_backup_count = 3       # keep 3 archive files (.1 ... .3)
 
 [schedule]
 time = "08:00"
@@ -606,7 +618,9 @@ decisions and reasoning support before updating.
   JSONC, shows a redacted diff with `--diff`, requires `--yes` in non-interactive mode, creates a
   safety backup of the current configuration and restores the matching ownership state. Corrupt
   backups abort without touching the configuration.
-- Backups can contain secrets. Do not put them in Git, public folders or cloud sync.
+- Backups are unencrypted byte-for-byte copies and can contain sensitive data, including API keys
+  and other credentials present in the OpenCode configuration. Do not put them in Git, public
+  folders or cloud sync; protect the per-user data directory and disk.
 
 ## Caching, offline mode and network errors
 
@@ -626,16 +640,75 @@ decisions and reasoning support before updating.
 Automatic updates are optional and never installed without consent.
 
 - `opencode-provider-sync install-schedule` (asks for confirmation; use `--yes` non-interactively,
-  `--time HH:MM`, `--task-name NAME`, `--dry-run` to preview).
-- Windows: creates a per-user Task Scheduler task (`schtasks.exe`, no admin) running
+  `--time HH:MM`, `--task-name NAME`, `--dry-run` to preview). Re-running it is idempotent and
+  updates an already registered task in place.
+- Windows: creates a per-user Task Scheduler task running
   `opencode-provider-sync update --yes --quiet --config <selected config>` daily at 08:00 local
-  time by default. The task runs when the user is logged on. The installer can add it via
+  time by default. No administrator rights or stored user password are required. The task runs as
+  the current user with **Interactive** logon and **LeastPrivilege**; the installer can add it via
   `install.ps1 -WithSchedule`.
 - Linux: adds a marked crontab entry; macOS: creates a `launchd` LaunchAgent in
-  `~/Library/LaunchAgents`. Logs go to the tool's log directory (`scheduled-update.log`).
-- `uninstall-schedule` removes it. `status` shows whether it is installed.
+  `~/Library/LaunchAgents`.
+- `uninstall-schedule` removes it (repeated removal is a successful no-op). `status` shows whether
+  it is installed and where the scheduled-update log is.
 - Scheduled runs keep all safety checks: lock, validation, backup, conflict detection, no stale
   deletion without permission, and no interactive prompts (`--yes`).
+
+### Windows Task Scheduler reliability settings
+
+`install-schedule` uses Windows PowerShell 5.1 ScheduledTasks cmdlets
+(`Register-ScheduledTask`, `Get-ScheduledTask`, `Unregister-ScheduledTask`) with static scripts
+and values passed through environment variables (no shell interpolation and no command injection).
+`--dry-run` makes no system changes. The registered task has these settings by default:
+
+| Setting | Value | Effect |
+| --- | --- | --- |
+| LogonType | Interactive | Runs only while the current user is logged on; no stored password, no admin |
+| RunLevel | LeastPrivilege | No elevation |
+| StartWhenAvailable | `true` | A missed daily run starts after the computer is powered on and the user logs in |
+| WakeToRun | `false` | The task never wakes the computer |
+| DisallowStartIfOnBatteries | `false` | Updates may start on battery |
+| StopIfGoingOnBatteries | `false` | An update may finish after switching to battery |
+| MultipleInstances | `IgnoreNew` | Concurrent runs are not started; the update file lock also protects changes |
+| ExecutionTimeLimit | `PT15M` | Task Scheduler stops a run after 15 minutes |
+| RestartOnFailure | 3 attempts, `PT5M` interval | Failed runs (non-zero exit code) are retried up to 3 times, 5 minutes apart |
+
+**Missed runs / interactive logon limitations:** because the task uses interactive logon, nothing
+runs while no user is logged in (for example before first logon or on a locked/unattended machine
+with no session). A missed run starts after the next user logon; Windows may delay it by a short
+time depending on system load and Task Scheduler policy. It is not a service and does not wake the
+computer. Tasks installed by older versions must be re-registered with
+`opencode-provider-sync install-schedule --yes` to receive these settings.
+
+**Time limit and retries:** if a run exceeds 15 minutes, Task Scheduler terminates the process.
+The OS releases the advisory file lock, the atomic write leaves either the old or the verified new
+configuration (never a partial file), and a backup made before writing remains available. An
+orphaned temp file or lock file is harmless and is ignored by the next run. Temporary API/network
+errors return a non-zero exit code (1), which triggers the bounded 3×5-minute Task Scheduler retry;
+successful updates and "no changes" runs return 0 and are not retried. Network-level retries
+(`network.retries`) are separate and also bounded.
+
+### Persistent scheduled-update log
+
+Every non-dry-run `update` invocation (including scheduled runs) appends a summary to:
+
+- Windows: `%LOCALAPPDATA%\opencode-provider-sync\logs\scheduled-update.log`
+- Linux/macOS: `$XDG_STATE_HOME/opencode-provider-sync/logs/scheduled-update.log`
+- With `OPENCODE_PROVIDER_SYNC_HOME`: `<home>/logs/scheduled-update.log`
+
+Each entry records start and finish date/time with timezone, program version, result, exit code,
+duration, models processed, added/changed/removed variants, no-changes message, cache usage
+(cache-fresh/cache-stale/network), target path, warnings and errors. The log is redacted with the
+same secret redaction as other logs (API keys, tokens, passwords, authorization headers and
+configuration contents are not logged). `--quiet` suppresses console output only; it does not
+suppress this file. `--dry-run` writes no log file and changes nothing.
+
+The log is rotated automatically: default maximum size 1 MiB
+(`logging.scheduled_max_bytes`) and 3 archive files (`logging.scheduled_backup_count`, names
+`scheduled-update.log.1` ... `.3`). Older archives are removed, so the log cannot grow without
+bound. On Windows the task writes to the same file; cron/launchd redirect their console streams to
+`/dev/null` instead of creating a second unbounded log. `status` prints the log path and the last
+recorded result (`finished=..., result=..., exit_code=...`).
 
 ## Security model
 
@@ -643,15 +716,17 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 
 - Only official OpenRouter HTTPS endpoints are contacted; redirects to other hosts are refused;
   TLS certificates are verified.
-- No API key is read, required, stored or transmitted. Configuration contents never leave your
-  machine.
+- No API key is read, required, stored or transmitted for metadata requests. Configuration
+  contents never leave your machine. Authorization of model inference requests is handled by
+  OpenCode, not by this tool.
 - API data is untrusted: strict validation, size limits, no `eval`/`exec`.
 - Only tool-owned variants are modified; unknown ownership = user-owned.
 - Transactional writes with lock, conflict check, verified backup, atomic replace and rollback.
 - `--dry-run` writes nothing (no config, backups, state, cache or log file).
-- Secrets are redacted from logs and diffs.
+- Secrets are redacted from logs and diffs, including the persistent rotating
+  `scheduled-update.log`.
 - No admin rights; installer does not change PowerShell execution policy; no background tasks
-  without consent.
+  without consent; scheduled-update logs are bounded by size and archive count.
 
 ## Known limitations
 
@@ -675,7 +750,11 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
   managed variant is removed and a new one added (ownership state follows the id).
 - OpenCode configuration is normally reloaded automatically; if variants do not appear
   immediately, restart/reload OpenCode. The tool never terminates OpenCode.
-- Backups are unencrypted copies; protect the per-user data directory and disk.
+- Backups are unencrypted copies and may contain sensitive data (including API keys); protect the
+  per-user data directory and disk.
+- Windows scheduled updates require an interactive user logon (no password stored, no admin); a
+  missed run may start with a delay after logon, and the task never wakes the computer. Runs are
+  limited to 15 minutes and retried at most 3 times, 5 minutes apart, on non-zero exit.
 - Live tests were run on Windows 11 / Python 3.12; Linux/macOS behaviour is covered by mocked CI
   tests; see the CI matrix for supported Python versions.
 
@@ -691,7 +770,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 | Name conflict warning | A user-owned variant has the same id as a provider variant. It is never overwritten; rename/remove your variant if you want the tool to manage that id. |
 | Restore refused | Backup failed integrity/content validation, or non-interactive restore was run without `--yes`. Check `restore --list` and error output. |
 | `opencode-provider-sync` not recognized | Open a new terminal after installation, or add `%LOCALAPPDATA%\opencode-provider-sync\bin` / `~/.local/bin` to `PATH`. |
-| Scheduled task not working | Check `status`; on Windows the task runs as the current user when logged on and needs the same user profile. Log output is in the tool's log directory. |
+| Scheduled task not working | Check `status` (installed/not installed and access-denied errors are distinguished) and `scheduled-update.log` in the tool's log directory (path is printed by `status`). On Windows the task runs interactively as the current user after logon and needs the same user profile. Re-run `install-schedule --yes` after upgrading to apply the current task settings. |
+| Scheduled update log missing | Only non-dry-run `update` runs write it; `--dry-run` writes nothing. Check the log path in `status` and disk permissions; failures to write the log do not break an update. |
+| Windows status says `status unavailable (Access denied ...)` | Task Scheduler refused access to the task/user; run as the same user that installed the task and check Task Scheduler permissions. Errors are no longer reported as "not installed". |
 
 ## Development and testing
 
@@ -713,6 +794,14 @@ $env:OPENCODE_PROVIDER_SYNC_RUN_INTEGRATION='1'
 
 Tests use mocked API responses and isolated temporary homes; they never modify a real OpenCode
 configuration or install real scheduled tasks.
+
+## Reporting issues and security
+
+- Bug reports and feature requests: open an issue at
+  <https://github.com/tama18101971/opencode-provider-sync/issues> using synthetic configuration and
+  no secrets, API keys, cookies, session tokens or personal paths.
+- Security vulnerabilities: follow [SECURITY.md](SECURITY.md) and report privately instead of
+  opening a public issue with exploit details or real configuration files.
 
 ## License and upstream
 
