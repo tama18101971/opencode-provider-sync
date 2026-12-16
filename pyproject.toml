@@ -76,3 +76,9 @@ warn_return_any = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+# tomli is only installed on Python 3.10; on newer interpreters mypy still checks
+# the 3.10 fallback branch, so allow it to be missing regardless of the local venv.
+module = "tomli"
+ignore_missing_imports = true

@@ -15,7 +15,7 @@ from .paths import AppPaths
 try:  # Python 3.11+
     import tomllib  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - exercised on Python 3.10 only
-    import tomli as tomllib  # type: ignore[import-not-found]
+    import tomli as tomllib
 
 SORT_CHOICES = ("name", "input", "output", "request_cost", "priority")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")

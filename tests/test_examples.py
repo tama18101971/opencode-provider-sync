@@ -19,6 +19,21 @@ def test_package_version_matches_pyproject() -> None:
     assert match.group(1) == __version__ == "0.1.0"
 
 
+def test_mypy_tomli_fallback_configuration_is_environment_independent() -> None:
+    # Regression: on Python 3.10 tomli is installed and mypy would reject an unused
+    # ``# type: ignore[import-not-found]``; on newer Python it is missing and needs the
+    # module override. The fallback must be clean in both situations.
+    settings_text = (ROOT / "src" / "opencode_provider_sync" / "settings.py").read_text(
+        encoding="utf-8"
+    )
+    pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "import tomli as tomllib\n" in settings_text
+    assert "import tomli as tomllib  # type: ignore" not in settings_text
+    assert 'module = "tomli"' in pyproject_text
+    assert "ignore_missing_imports = true" in pyproject_text
+    assert 'tomli>=2.0.1; python_version < "3.11"' in pyproject_text
+
+
 def test_example_tool_settings_load() -> None:
     path = ROOT / "examples" / "config.toml"
     settings = load_settings(path, explicit=True)
