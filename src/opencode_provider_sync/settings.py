@@ -1023,6 +1023,20 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     )
 
 
+def parse_settings_bytes(raw: bytes, *, base_dir: Path, source: Path | None = None) -> Settings:
+    """Parse and validate TOML settings bytes using the single shared validator."""
+    label = str(source) if source is not None else "settings file"
+    try:
+        data = tomllib.loads(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        raise SettingsError(f"Settings file is not valid UTF-8: {label}") from None
+    except Exception as exc:
+        raise SettingsError(f"Invalid TOML in {label}: {exc}") from None
+    if not isinstance(data, dict):
+        raise SettingsError("Settings root must be a TOML table")
+    return parse_settings(data, base_dir=base_dir)
+
+
 def load_settings(
     path: Path | None = None, *, paths: AppPaths | None = None, explicit: bool | None = None
 ) -> Settings:
@@ -1041,15 +1055,7 @@ def load_settings(
         raw = settings_path.read_bytes()
     except OSError as exc:
         raise SettingsError(f"Cannot read settings file {settings_path}: {exc}") from None
-    try:
-        data = tomllib.loads(raw.decode("utf-8-sig"))
-    except UnicodeDecodeError:
-        raise SettingsError(f"Settings file is not valid UTF-8: {settings_path}") from None
-    except Exception as exc:
-        raise SettingsError(f"Invalid TOML in {settings_path}: {exc}") from None
-    if not isinstance(data, dict):
-        raise SettingsError("Settings root must be a TOML table")
-    return parse_settings(data, base_dir=settings_path.parent)
+    return parse_settings_bytes(raw, base_dir=settings_path.parent, source=settings_path)
 
 
 def settings_field_names() -> set[str]:

@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import hashlib
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from . import services
 from .api import (
     FetchResult,
     MetadataIssue,
+    ModelInfo,
     OpenRouterClient,
     failure_reason_code,
     validate_model_id,
@@ -26,20 +30,24 @@ from .errors import (
     ConfigError,
     EmptyEndpointsError,
     ModelNotFoundError,
+    OperationCancelled,
+    PlanChanged,
+    SettingsError,
     StateError,
     ToolError,
 )
 from .logging_utils import make_redacted_diff as _safe_redacted_diff
 from .logging_utils import redact_secrets_text
-from .paths import AppPaths
+from .paths import AppPaths, normalize_target_path
 from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_for_all
 from .selection import LONG_VARIANT_LIST_WARNING, SelectionPlan, plan_selection
-from .settings import Settings
+from .services import FileVersion, Issue
+from .settings import Settings, parse_settings_bytes
 from .state import FileLock, ModelRecord, StateStore, TargetState, VariantRecord
 from .transaction import (
     FileSnapshot,
     atomic_write_bytes,
-    ensure_unchanged,
+    sha256_bytes,
     take_snapshot,
 )
 from .variants import AUTO_VARIANT_ID, VariantSpec
@@ -91,6 +99,214 @@ class UpdateResult:
     cache_sources: dict[str, int] = field(default_factory=dict)
 
 
+ProgressFn = Callable[["Progress"], None]
+CancelFn = Callable[[], bool]
+
+
+@dataclass(frozen=True)
+class Progress:
+    """Cancellation/progress notification emitted by the coordinator (no Qt)."""
+
+    phase: str  # read | catalog | endpoints | plan | check | commit | done
+    completed: int = 0
+    total: int | None = None
+    model_key: str | None = None
+
+
+@dataclass(frozen=True)
+class VariantDecision:
+    """Per-variant outcome and safe reason code (V2 explanation)."""
+
+    variant_id: str | None
+    old_tag: str | None
+    new_tag: str | None
+    action: str  # add | update | remove | keep | skip
+    reason_code: str
+    source: str | None = None
+    params: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class ModelDelta:
+    key: str
+    api_id: str
+    status: str  # ok | empty | failed | conflict | not_found | skipped
+    sources: tuple[str, ...] = ()
+    selected_tags: tuple[str, ...] = ()
+    spec_ids: tuple[str, ...] = ()
+    accepted_ids: tuple[str, ...] = ()
+    added: int = 0
+    updated: int = 0
+    removed: int = 0
+    reordered: bool = False
+    auto_count: int = 0
+    reasoning_count: int = 0
+    decisions: tuple[VariantDecision, ...] = ()
+    issues: tuple[Issue, ...] = ()
+    skip_reasons: tuple[str, ...] = ()
+    dropped_reasons: tuple[str, ...] = ()
+    dropped_ids: tuple[str, ...] = ()
+
+    @property
+    def source(self) -> str | None:
+        return self.sources[0] if self.sources else None
+
+    @property
+    def auto_variants(self) -> int:
+        return self.auto_count
+
+    @property
+    def reasoning_variants(self) -> int:
+        return self.reasoning_count
+
+
+@dataclass(frozen=True)
+class PreviewCounts(Mapping[str, int]):
+    """Aggregated update counts derived from ModelDelta entries."""
+
+    models_processed: int = 0
+    variants_added: int = 0
+    variants_updated: int = 0
+    variants_removed: int = 0
+    reordered: int = 0
+    auto_variants: int = 0
+    reasoning_variants: int = 0
+    failures: int = 0
+    conflicts: int = 0
+
+    _ALIASES = {
+        "models": "models_processed",
+        "added": "variants_added",
+        "updated": "variants_updated",
+        "removed": "variants_removed",
+        "auto": "auto_variants",
+        "reasoning": "reasoning_variants",
+    }
+
+    def __getitem__(self, key: str) -> int:
+        name = self._ALIASES.get(key, key)
+        if name not in {f.name for f in fields(self)}:
+            raise KeyError(key)
+        return int(getattr(self, name))
+
+    def __iter__(self) -> Iterator[str]:
+        for item in fields(self):
+            yield item.name
+
+    def __len__(self) -> int:
+        return len(fields(self))
+
+    @property
+    def models(self) -> int:
+        return self.models_processed
+
+    @property
+    def added(self) -> int:
+        return self.variants_added
+
+    @property
+    def updated(self) -> int:
+        return self.variants_updated
+
+    @property
+    def removed(self) -> int:
+        return self.variants_removed
+
+    @property
+    def auto(self) -> int:
+        return self.auto_variants
+
+    @property
+    def reasoning(self) -> int:
+        return self.reasoning_variants
+
+
+@dataclass(frozen=True)
+class PlanVersions(Mapping[str, FileVersion]):
+    """FileVersion snapshots for the three inputs of an update plan."""
+
+    target: FileVersion
+    settings: FileVersion
+    state: FileVersion
+
+    def __getitem__(self, key: str | int) -> FileVersion:
+        if key == "target" or key == 0:
+            return self.target
+        if key == "settings" or key == 1:
+            return self.settings
+        if key == "state" or key == 2:
+            return self.state
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield "target"
+        yield "settings"
+        yield "state"
+
+    def __len__(self) -> int:
+        return 3
+
+
+@dataclass(frozen=True)
+class Preview:
+    """Public, safe preview of a prepared update plan."""
+
+    plan_id: str
+    target: Path
+    source: str
+    versions: PlanVersions
+    models: tuple[ModelDelta, ...]
+    counts: PreviewCounts
+    config_changed: bool
+    state_changed: bool
+    redacted_diff: str
+    issues: tuple[Issue, ...]
+    can_apply: bool
+    state_only: bool = False
+
+
+@dataclass(frozen=True)
+class UpdateRequest:
+    target: Path
+    target_source: str
+    paths: AppPaths
+    settings_path: Path | None = None
+    explicit_settings: bool = False
+    settings: Settings | None = None
+    options: UpdateOptions = field(default_factory=UpdateOptions)
+    settings_version: FileVersion | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class PreparedUpdate:
+    """Prepared update with public preview and private commit inputs."""
+
+    preview: Preview
+    _request: UpdateRequest = field(repr=False, compare=False)
+    _target_snapshot: FileSnapshot = field(repr=False, compare=False)
+    _settings_version: FileVersion = field(repr=False, compare=False)
+    _state_version: FileVersion = field(repr=False, compare=False)
+    _new_bytes: bytes | None = field(repr=False, compare=False)
+    _new_state: TargetState = field(repr=False, compare=False)
+    _new_text: str = field(repr=False, compare=False)
+    _original_text: str = field(repr=False, compare=False)
+    _plans: tuple[_ModelPlan, ...] = field(repr=False, compare=False)
+    _work_doc: ConfigDocument = field(repr=False, compare=False)
+    _cache_sources: dict[str, int] = field(repr=False, compare=False)
+    _initial_warnings: tuple[str, ...] = field(repr=False, compare=False)
+    _state_warnings: tuple[str, ...] = field(repr=False, compare=False)
+    _selection_warnings: tuple[str, ...] = field(repr=False, compare=False)
+    _no_models_selected: bool = field(repr=False, compare=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"PreparedUpdate(plan_id={self.preview.plan_id!r}, "
+            f"target={str(self.preview.target)!r}, "
+            f"config_changed={self.preview.config_changed!r}, "
+            f"state_changed={self.preview.state_changed!r})"
+        )
+
+
 @dataclass
 class _ModelPlan:
     model_key: str
@@ -117,6 +333,18 @@ class _ModelPlan:
     explain_lines: list[str] = field(default_factory=list)
     reason_code: str | None = None
     decision_reasons: dict[str, str] = field(default_factory=dict)
+    spec_ids: list[str] = field(default_factory=list)
+    selected_tags: tuple[str, ...] = ()
+    dropped_variant_ids: tuple[str, ...] = ()
+    endpoint_reason_codes: dict[str, str] = field(default_factory=dict)
+    response_tags: set[str] = field(default_factory=set)
+    old_tags: dict[str, str | None] = field(default_factory=dict)
+    added_ids: list[str] = field(default_factory=list)
+    updated_ids: list[str] = field(default_factory=list)
+    removed_ids: list[str] = field(default_factory=list)
+    skipped_specs: list[VariantSpec] = field(default_factory=list)
+    outcome_status: str = ""
+    metadata_issues: tuple[MetadataIssue, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -196,15 +424,25 @@ def _fetch_all_endpoints(
     *,
     allow_stale: bool,
     max_concurrency: int = 4,
+    cancelled: CancelFn | None = None,
+    on_done: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, _FetchOutcome]:
     """Fetch endpoints once per API model id; returns config key -> outcome."""
 
+    def check_cancel() -> None:
+        if cancelled is not None and cancelled():
+            raise OperationCancelled("Update cancelled")
+
     def fetch_one(api_id: str) -> tuple[str, _FetchOutcome]:
+        check_cancel()
         try:
             result: FetchResult[list[ProviderEndpoint]] = client.get_endpoints(
                 api_id, allow_stale=allow_stale
             )
+            check_cancel()
             return api_id, _FetchOutcome("ok", result)
+        except OperationCancelled:
+            raise
         except ModelNotFoundError as exc:
             return api_id, _FetchOutcome("not_found", str(exc), "model_not_found")
         except EmptyEndpointsError as exc:
@@ -217,11 +455,16 @@ def _fetch_all_endpoints(
     unique_api_ids = list(dict.fromkeys(selected.values()))
     workers = max(1, min(len(unique_api_ids), max(1, max_concurrency)))
     by_api_id: dict[str, _FetchOutcome] = {}
+    total = len(unique_api_ids)
+    completed = 0
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openrouter") as executor:
         futures = [executor.submit(fetch_one, api_id) for api_id in unique_api_ids]
         for future in futures:
             api_id, outcome = future.result()
             by_api_id[api_id] = outcome
+            completed += 1
+            if on_done is not None:
+                on_done(api_id, completed, total)
     return {key: by_api_id[api_id] for key, api_id in selected.items()}
 
 
@@ -233,6 +476,7 @@ def _select_models(
     *,
     allow_stale: bool,
     warnings: list[str],
+    get_catalog: Callable[[], FetchResult[Any]] | None = None,
 ) -> dict[str, str]:
     refs = services.configured_models(doc)
     for ref in refs:
@@ -291,7 +535,10 @@ def _select_models(
             del selected[key]
 
     if options.free_only and selected:
-        models_result: FetchResult[Any] = client.get_models(allow_stale=allow_stale)
+        if get_catalog is not None:
+            models_result: FetchResult[Any] = get_catalog()
+        else:
+            models_result = client.get_models(allow_stale=allow_stale)
         if options.refresh and models_result.fallback_reason is not None:
             raise ApiError(
                 f"OpenRouter model metadata request failed ({models_result.fallback_reason}); "
@@ -381,6 +628,40 @@ def _preserved_decision_reasons(
     return {item.id: reason for item in existing_items if item.id is not None}
 
 
+def _missing_required_tariff(endpoint: ProviderEndpoint, settings: Settings) -> str | None:
+    sort_mode = settings.sort
+    if sort_mode == "cache_read" and endpoint.cache_read_price is None:
+        return "cache_read_price"
+    if sort_mode == "cache_write" and endpoint.cache_write_price is None:
+        return "cache_write_price"
+    if sort_mode in ("request_cost", "priority") and settings.cost.input_tokens > 0:
+        if settings.cost.cache_read_percent > 0 and endpoint.cache_read_price is None:
+            return "cache_read_price"
+        if settings.cost.cache_write_percent > 0 and endpoint.cache_write_price is None:
+            return "cache_write_price"
+    return None
+
+
+def _owned_missing_required_price(
+    endpoints: list[ProviderEndpoint],
+    owned_records: dict[str, VariantRecord],
+    old_owned_data: dict[str, Any],
+    settings: Settings,
+) -> tuple[str, str] | None:
+    by_tag = {endpoint.tag: endpoint for endpoint in endpoints}
+    for vid in old_owned_data:
+        record = owned_records.get(vid)
+        if record is None or record.tag is None:
+            continue
+        endpoint = by_tag.get(record.tag)
+        if endpoint is None:
+            continue
+        missing = _missing_required_tariff(endpoint, settings)
+        if missing is not None:
+            return record.tag, missing
+    return None
+
+
 def _plan_model(
     model_key: str,
     api_id: str,
@@ -463,6 +744,7 @@ def _plan_model(
                 )
             user_items.append(item)
 
+    old_tags = {vid: owned_records[vid].tag for vid in owned_ids if vid in owned_records}
     if outcome_status in ("failed", "empty"):
         plan = _ModelPlan(
             model_key=model_key,
@@ -477,6 +759,8 @@ def _plan_model(
             decision_reasons=_preserved_decision_reasons(
                 existing_items, reason_code or outcome_status
             ),
+            old_tags=old_tags,
+            outcome_status=outcome_status,
         )
         return plan
 
@@ -485,6 +769,9 @@ def _plan_model(
     fetch_result: FetchResult[list[ProviderEndpoint]] | None = None
     endpoints: list[ProviderEndpoint] = []
     response_tags: set[str] = set()
+    spec_ids: list[str] = []
+    selected_tags: tuple[str, ...] = ()
+    endpoint_reason_codes: dict[str, str] = {}
     if outcome_status == "ok":
         fetch_result = outcome_payload
         endpoints = fetch_result.data
@@ -500,6 +787,9 @@ def _plan_model(
                 conflict_lines=conflict_lines,
                 reason_code="empty",
                 decision_reasons=_preserved_decision_reasons(existing_items, "empty"),
+                old_tags=old_tags,
+                outcome_status=outcome_status,
+                cache_source=fetch_result.source,
             )
         response_tags = {endpoint.tag for endpoint in endpoints}
         if fetch_result.fallback_reason is not None:
@@ -518,6 +808,10 @@ def _plan_model(
                 conflict_lines=conflict_lines,
                 reason_code=code,
                 decision_reasons=_preserved_decision_reasons(existing_items, code),
+                old_tags=old_tags,
+                outcome_status=outcome_status,
+                cache_source=fetch_result.source,
+                response_tags=response_tags,
             )
         if settings.reasoning.mode != "disabled" and metadata_error is not None:
             code = metadata_reason_code or "incomplete_response"
@@ -535,6 +829,10 @@ def _plan_model(
                 conflict_lines=conflict_lines,
                 reason_code=code,
                 decision_reasons=_preserved_decision_reasons(existing_items, code),
+                old_tags=old_tags,
+                outcome_status=outcome_status,
+                cache_source=fetch_result.source,
+                response_tags=response_tags,
             )
         selection = plan_selection(
             endpoints,
@@ -550,6 +848,22 @@ def _plan_model(
                 f"Model {model_key}: {unavailable} is unavailable for all endpoints; "
                 "using deterministic name order"
             )
+        spec_ids = [spec.id for spec in selection.specs]
+        selected_tags = tuple(ep.tag for ep in selection.selected)
+        endpoint_reason_codes = {}
+        for diag in selection.diagnostics:
+            tag = diag.endpoint.tag
+            if not diag.filter_ok:
+                code = "excluded_by_filter"
+            elif settings.reasoning.mode != "disabled" and not diag.kept_efforts:
+                code = "excluded_by_reasoning"
+            elif diag.selected:
+                code = "selected"
+            elif settings.max_providers > 0:
+                code = "not_selected_max_providers"
+            else:
+                code = "not_selected"
+            endpoint_reason_codes[tag] = code
         if selection.conflicts:
             return _ModelPlan(
                 model_key=model_key,
@@ -564,6 +878,14 @@ def _plan_model(
                 selected_endpoints=selection.selected_endpoint_count,
                 reason_code="conflict",
                 decision_reasons=_preserved_decision_reasons(existing_items, "conflict"),
+                spec_ids=spec_ids,
+                selected_tags=selected_tags,
+                dropped_variant_ids=tuple(selection.dropped_variants),
+                endpoint_reason_codes=endpoint_reason_codes,
+                response_tags=response_tags,
+                old_tags=old_tags,
+                outcome_status=outcome_status,
+                cache_source=fetch_result.source,
             )
         specs = selection.specs
 
@@ -573,12 +895,14 @@ def _plan_model(
         if item.id is not None:
             decision_reasons.setdefault(item.id, "user_owned")
     accepted: list[VariantSpec] = []
+    skipped_specs: list[VariantSpec] = []
     for spec in specs:
         if spec.id in user_ids:
             conflict_lines.append(
                 f"Model {model_key}: variant name conflict {spec.id!r} already exists as a user variant; skipped"
             )
             decision_reasons.setdefault(spec.id, "skip_user_owned_conflict")
+            skipped_specs.append(spec)
             continue
         accepted.append(spec)
 
@@ -640,9 +964,11 @@ def _plan_model(
         if spec.id in old_owned_data
         and not _semantic_equal(old_owned_data[spec.id], spec.to_config())
     }
-    added = sum(1 for spec in accepted if spec.id not in old_owned_data)
+    added_ids = [spec.id for spec in accepted if spec.id not in old_owned_data]
+    removed_ids = [vid for vid in old_owned_data if vid not in desired_ids]
+    added = len(added_ids)
     updated = len(updated_ids)
-    removed = sum(1 for vid in old_owned_data if vid not in desired_ids)
+    removed = len(removed_ids)
 
     for spec in accepted:
         if spec.id not in old_owned_data:
@@ -709,6 +1035,52 @@ def _plan_model(
                 decision_reasons=_preserved_decision_reasons(
                     existing_items, "skipped_incomplete_metadata"
                 ),
+                spec_ids=spec_ids,
+                selected_tags=selected_tags,
+                dropped_variant_ids=tuple(selection.dropped_variants) if selection else (),
+                endpoint_reason_codes=endpoint_reason_codes,
+                response_tags=response_tags,
+                old_tags=old_tags,
+                outcome_status=outcome_status,
+                cache_source=fetch_result.source,
+                metadata_issues=tuple(fetch_result.metadata_issues) + tuple(model_metadata_issues),
+            )
+        # V2 / §2.4: a previously owned endpoint that now lacks a tariff required
+        # by the configured shares/sort could be evicted only because price data
+        # disappeared. Keep the model unchanged instead of trusting that gap.
+        missing_price = _owned_missing_required_price(
+            endpoints, owned_records, old_owned_data, settings
+        )
+        if missing_price and (config_changed or added or updated or removed):
+            tag, field_name = missing_price
+            summary = f"{field_name}@{tag}"
+            return _ModelPlan(
+                model_key=model_key,
+                api_model_id=api_id,
+                status="failed",
+                error=(
+                    f"OpenRouter metadata is incomplete ({summary}); destructive changes "
+                    "skipped (incomplete_response); existing variants kept"
+                ),
+                owned_ids=owned_ids,
+                existing_items=existing_items,
+                user_items=user_items,
+                conflict_lines=conflict_lines,
+                warnings=warnings,
+                selected_endpoints=selected_endpoints,
+                reason_code="incomplete_response",
+                decision_reasons=_preserved_decision_reasons(
+                    existing_items, "skipped_incomplete_metadata"
+                ),
+                spec_ids=spec_ids,
+                selected_tags=selected_tags,
+                dropped_variant_ids=tuple(selection.dropped_variants) if selection else (),
+                endpoint_reason_codes=endpoint_reason_codes,
+                response_tags=response_tags,
+                old_tags=old_tags,
+                outcome_status=outcome_status,
+                cache_source=fetch_result.source,
+                metadata_issues=tuple(fetch_result.metadata_issues) + tuple(model_metadata_issues),
             )
         for vid, old_record in owned_records.items():
             if vid not in old_owned_data or _is_auto_variant_id(vid):
@@ -734,6 +1106,14 @@ def _plan_model(
                     decision_reasons=_preserved_decision_reasons(
                         existing_items, "skipped_unconfirmed_endpoint"
                     ),
+                    spec_ids=spec_ids,
+                    selected_tags=selected_tags,
+                    dropped_variant_ids=tuple(selection.dropped_variants) if selection else (),
+                    endpoint_reason_codes=endpoint_reason_codes,
+                    response_tags=response_tags,
+                    old_tags=old_tags,
+                    outcome_status=outcome_status,
+                    cache_source=fetch_result.source,
                 )
 
     source = None
@@ -769,6 +1149,20 @@ def _plan_model(
         explain_lines=explain_lines,
         reason_code=reason_code or ("model_not_found" if outcome_status == "not_found" else None),
         decision_reasons=decision_reasons,
+        spec_ids=spec_ids,
+        selected_tags=selected_tags,
+        dropped_variant_ids=tuple(selection.dropped_variants) if selection else (),
+        endpoint_reason_codes=endpoint_reason_codes,
+        response_tags=response_tags,
+        old_tags=old_tags,
+        added_ids=added_ids,
+        updated_ids=sorted(updated_ids),
+        removed_ids=removed_ids,
+        skipped_specs=skipped_specs,
+        outcome_status=outcome_status,
+        metadata_issues=tuple(fetch_result.metadata_issues) + tuple(model_metadata_issues)
+        if outcome_status == "ok" and fetch_result is not None
+        else (),
     )
     return plan
 
@@ -779,79 +1173,593 @@ def _semantic_equal(left: Any, right: Any) -> bool:
     return semantic_equal(left, right)
 
 
-def run_update(
-    target: Path,
-    target_source: str,
-    settings: Settings,
-    options: UpdateOptions,
-    paths: AppPaths,
+def _canonical_decimal(value: Decimal) -> str:
+    if value == 0:
+        return "0"
+    try:
+        normalized = value.normalize()
+        return format(normalized, "f")
+    except Exception:  # pragma: no cover - defensive for unusual Decimal values
+        return str(value)
+
+
+def _canonical_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, Decimal):
+        return _canonical_decimal(value)
+    if isinstance(value, Path):
+        return normalize_target_path(value)
+    if isinstance(value, float):
+        return repr(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            item.name: _canonical_value(getattr(value, item.name))
+            for item in fields(value)
+            if not item.name.startswith("_")
+        }
+    if isinstance(value, Mapping):
+        return {
+            str(key): _canonical_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_canonical_value(item) for item in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+    return str(value)
+
+
+def _canonical_json_bytes(value: Any) -> bytes:
+    return json.dumps(
+        _canonical_value(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
+
+
+def _effective_settings_payload(settings: Settings) -> dict[str, Any]:
+    data = _canonical_value(settings)
+    if isinstance(data, dict):
+        data.pop("model_overrides", None)
+        data.pop("base_dir", None)
+        return cast(dict[str, Any], data)
+    return {}
+
+
+def _options_payload(options: UpdateOptions) -> dict[str, Any]:
+    return {
+        "offline": bool(options.offline),
+        "no_cache": bool(options.no_cache),
+        "allow_stale_cache": bool(options.allow_stale_cache),
+        "free_only": bool(options.free_only),
+        "cli_models": list(options.cli_models),
+        "exclude_models": list(options.exclude_models),
+        "exclude_providers": list(options.exclude_providers),
+        "add_missing": bool(options.add_missing),
+        "sort": options.sort,
+        "refresh": bool(options.refresh),
+    }
+
+
+def _endpoint_payload(endpoint: ProviderEndpoint) -> dict[str, Any]:
+    return {
+        "tag": endpoint.tag,
+        "provider_name": endpoint.provider_name,
+        "input_price": _canonical_decimal(endpoint.input_price),
+        "output_price": _canonical_decimal(endpoint.output_price),
+        "request_price": None
+        if endpoint.request_price is None
+        else _canonical_decimal(endpoint.request_price),
+        "cache_read_price": None
+        if endpoint.cache_read_price is None
+        else _canonical_decimal(endpoint.cache_read_price),
+        "cache_write_price": None
+        if endpoint.cache_write_price is None
+        else _canonical_decimal(endpoint.cache_write_price),
+        "cache_write_1h_price": None
+        if endpoint.cache_write_1h_price is None
+        else _canonical_decimal(endpoint.cache_write_1h_price),
+        "discount": _canonical_decimal(endpoint.discount),
+        "context_length": endpoint.context_length,
+        "max_completion_tokens": endpoint.max_completion_tokens,
+        "quantization": endpoint.quantization,
+        "supported_parameters": list(endpoint.supported_parameters),
+        "status": endpoint.status,
+        "service_tier": endpoint.service_tier,
+    }
+
+
+def _model_info_payload(model: ModelInfo | None) -> dict[str, Any] | None:
+    if model is None:
+        return None
+    return {
+        "id": model.id,
+        "name": model.name,
+        "context_length": model.context_length,
+        "prompt_price": None
+        if model.prompt_price is None
+        else _canonical_decimal(model.prompt_price),
+        "completion_price": None
+        if model.completion_price is None
+        else _canonical_decimal(model.completion_price),
+        "supported_parameters": list(model.supported_parameters),
+        "reasoning": _canonical_value(model.reasoning),
+    }
+
+
+def _metadata_issues_payload(issues: tuple[MetadataIssue, ...]) -> list[dict[str, Any]]:
+    return [
+        {
+            "field": issue.field,
+            "tag": issue.tag,
+            "model_id": issue.model_id,
+            "reason": issue.reason,
+        }
+        for issue in issues
+    ]
+
+
+def _outcome_payload(outcome: _FetchOutcome) -> dict[str, Any]:
+    if outcome.status == "ok" and isinstance(outcome.payload, FetchResult):
+        result: FetchResult[Any] = outcome.payload
+        return {
+            "status": "ok",
+            "source": result.source,
+            "fallback_reason": result.fallback_reason,
+            "metadata_issues": _metadata_issues_payload(result.metadata_issues),
+            "endpoints": [
+                _endpoint_payload(endpoint)
+                for endpoint in result.data
+                if isinstance(endpoint, ProviderEndpoint)
+            ],
+        }
+    return {
+        "status": outcome.status,
+        "reason_code": outcome.reason_code,
+        "error": redact_secrets_text(str(outcome.payload)),
+    }
+
+
+def _issue(
+    code: str,
+    severity: str,
+    message: str,
     *,
-    interactive: bool = False,
-    assume_yes: bool = False,
-    input_fn: Callable[[str], str] = input,
-    print_fn: Callable[[str], None] = print,
-    logger: logging.Logger | None = None,
+    model_key: str | None = None,
+    tag: str | None = None,
+    field: str | None = None,
+    params: tuple[tuple[str, str], ...] = (),
+) -> Issue:
+    safe_params = tuple((str(key), str(value)) for key, value in params)
+    return Issue(
+        code=code,
+        severity=severity,
+        message=redact_secrets_text(message),
+        model_key=model_key,
+        tag=tag,
+        field=field,
+        params=safe_params,
+    )
+
+
+def _failure_message(plan: _ModelPlan) -> str:
+    message = plan.error or "unknown error"
+    if not message.startswith(f"Model {plan.model_key}:"):
+        message = f"Model {plan.model_key}: {message}"
+    return message
+
+
+def _model_issues(plan: _ModelPlan) -> tuple[Issue, ...]:
+    issues: list[Issue] = []
+    if plan.status == "failed":
+        code = plan.reason_code or "model_failed"
+        issues.append(
+            _issue(
+                code,
+                "error",
+                _failure_message(plan),
+                model_key=plan.model_key,
+                params=(("reason", code),),
+            )
+        )
+    elif plan.status == "empty":
+        issues.append(
+            _issue(
+                "empty",
+                "warning",
+                plan.error or f"Model {plan.model_key}: no endpoints",
+                model_key=plan.model_key,
+                params=(("reason", "empty"),),
+            )
+        )
+    elif plan.status == "conflict":
+        issues.append(
+            _issue(
+                "conflict",
+                "warning",
+                plan.error or f"Model {plan.model_key}: conflict",
+                model_key=plan.model_key,
+                params=(("reason", "conflict"),),
+            )
+        )
+    elif plan.status == "not_found":
+        issues.append(
+            _issue(
+                "model_not_found",
+                "warning",
+                f"Model {plan.model_key}: not found in OpenRouter (HTTP 404); "
+                "tool-owned variants removed",
+                model_key=plan.model_key,
+                params=(("reason", "model_not_found"),),
+            )
+        )
+    for warning in plan.warnings:
+        issues.append(_issue("model_warning", "warning", warning, model_key=plan.model_key))
+    for conflict in plan.conflict_lines:
+        issues.append(_issue("conflict", "warning", conflict, model_key=plan.model_key))
+    for meta_issue in plan.metadata_issues:
+        detail = f"{meta_issue.field}@{meta_issue.tag or meta_issue.model_id or plan.model_key}"
+        if meta_issue.reason:
+            detail += f" ({meta_issue.reason})"
+        issues.append(
+            _issue(
+                "metadata_incomplete",
+                "warning",
+                f"Model {plan.model_key}: incomplete metadata {detail}",
+                model_key=plan.model_key,
+                tag=meta_issue.tag,
+                field=meta_issue.field,
+                params=(
+                    ("field", meta_issue.field),
+                    ("reason", meta_issue.reason or ""),
+                ),
+            )
+        )
+    return tuple(issues)
+
+
+def _decision_source(plan: _ModelPlan, action: str) -> str:
+    if plan.cache_source:
+        return plan.cache_source
+    if action == "keep":
+        return "config"
+    return "api"
+
+
+def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
+    accepted_by_id = {spec.id: spec for spec in plan.accepted}
+    existing_ids = {item.id for item in plan.existing_items if item.id is not None}
+    decisions: list[VariantDecision] = []
+
+    def existing_decision(item: VariantItemInfo) -> VariantDecision:
+        variant_id = item.id
+        if variant_id is None:
+            return VariantDecision(
+                None,
+                None,
+                None,
+                "keep",
+                "user_owned",
+                "config",
+            )
+        old_tag = plan.old_tags.get(variant_id)
+        if plan.status in ("failed", "conflict", "empty"):
+            if variant_id in plan.owned_ids:
+                code = plan.reason_code or plan.status
+                return VariantDecision(
+                    variant_id,
+                    old_tag,
+                    None,
+                    "skip",
+                    code,
+                    _decision_source(plan, "skip"),
+                )
+            return VariantDecision(variant_id, old_tag, None, "keep", "user_owned", "config")
+        spec = accepted_by_id.get(variant_id)
+        if spec is not None:
+            new_tag = spec.tag
+            if variant_id in plan.added_ids:
+                return VariantDecision(
+                    variant_id,
+                    old_tag,
+                    new_tag,
+                    "add",
+                    "add",
+                    _decision_source(plan, "add"),
+                )
+            if variant_id in plan.updated_ids:
+                if old_tag is not None and new_tag is not None and old_tag != new_tag:
+                    code = "endpoint_tag_changed"
+                else:
+                    code = "update"
+                return VariantDecision(
+                    variant_id,
+                    old_tag,
+                    new_tag,
+                    "update",
+                    code,
+                    _decision_source(plan, "update"),
+                )
+            return VariantDecision(
+                variant_id,
+                old_tag,
+                new_tag,
+                "keep",
+                "keep",
+                _decision_source(plan, "keep"),
+            )
+        if variant_id in plan.owned_ids:
+            if plan.status == "not_found":
+                code = "model_not_found"
+            elif old_tag is not None and old_tag not in plan.response_tags:
+                code = "endpoint_absent"
+            elif variant_id in plan.dropped_variant_ids:
+                code = "dropped_max_variants"
+            else:
+                code = plan.endpoint_reason_codes.get(old_tag or "", "remove")
+                if code == "selected":
+                    code = "remove"
+            return VariantDecision(
+                variant_id,
+                old_tag,
+                None,
+                "remove",
+                code,
+                _decision_source(plan, "remove"),
+            )
+        return VariantDecision(variant_id, old_tag, None, "keep", "user_owned", "config")
+
+    for item in plan.existing_items:
+        decisions.append(existing_decision(item))
+    for spec in plan.accepted:
+        if spec.id in existing_ids:
+            continue
+        decisions.append(
+            VariantDecision(
+                spec.id,
+                None,
+                spec.tag,
+                "add",
+                "add",
+                _decision_source(plan, "add"),
+            )
+        )
+    for spec in plan.skipped_specs:
+        decisions.append(
+            VariantDecision(
+                spec.id,
+                None,
+                spec.tag,
+                "skip",
+                "skip_user_owned_conflict",
+                _decision_source(plan, "skip"),
+            )
+        )
+    return tuple(decisions)
+
+
+def _build_model_delta(plan: _ModelPlan, catalog_source: str | None) -> ModelDelta:
+    sources: list[str] = []
+    if catalog_source:
+        sources.append(catalog_source)
+    if plan.cache_source and plan.cache_source not in sources:
+        sources.append(plan.cache_source)
+    if not sources and plan.status in ("not_found", "failed"):
+        sources.append("api")
+    reordered = bool(
+        plan.config_changed and plan.added == 0 and plan.updated == 0 and plan.removed == 0
+    )
+    skip_reasons: tuple[str, ...] = ()
+    if plan.status in ("failed", "conflict", "empty"):
+        skip_reasons = (plan.reason_code or plan.status,)
+    dropped_reasons = ("max_variants",) if plan.dropped_variant_ids else ()
+    return ModelDelta(
+        key=plan.model_key,
+        api_id=plan.api_model_id,
+        status=plan.status,
+        sources=tuple(sources),
+        selected_tags=tuple(plan.selected_tags),
+        spec_ids=tuple(plan.spec_ids),
+        accepted_ids=tuple(spec.id for spec in plan.accepted),
+        added=plan.added,
+        updated=plan.updated,
+        removed=plan.removed,
+        reordered=reordered,
+        auto_count=plan.auto_variants,
+        reasoning_count=plan.reasoning_variants,
+        decisions=_build_decisions(plan),
+        issues=_model_issues(plan),
+        skip_reasons=skip_reasons,
+        dropped_reasons=dropped_reasons,
+        dropped_ids=tuple(plan.dropped_variant_ids),
+    )
+
+
+def _check_cancelled(cancelled: CancelFn | None) -> None:
+    if cancelled is not None and cancelled():
+        raise OperationCancelled("Update cancelled")
+
+
+def _emit_progress(
+    progress: ProgressFn | None,
+    phase: str,
+    completed: int = 0,
+    total: int | None = None,
+    model_key: str | None = None,
+) -> None:
+    if progress is not None:
+        progress(Progress(phase=phase, completed=completed, total=total, model_key=model_key))
+
+
+def _version_for_path(path: Path) -> FileVersion:
+    try:
+        return FileVersion.from_path(path)
+    except Exception as exc:
+        raise PlanChanged(f"Input {path} changed or became unreadable: {exc}") from None
+
+
+def _verify_prepared_unchanged(prepared: PreparedUpdate) -> None:
+    request = prepared._request
+    snapshot = prepared._target_snapshot
+    try:
+        current_target = take_snapshot(request.target)
+    except Exception as exc:
+        raise PlanChanged(
+            f"Configuration {request.target} changed or became unreadable: {exc}"
+        ) from None
+    if current_target.exists != snapshot.exists or (
+        current_target.exists and current_target.sha256 != snapshot.sha256
+    ):
+        raise PlanChanged(
+            f"Configuration {request.target} was modified during the update; aborting without writing"
+        )
+    if request.settings_path is not None:
+        if _version_for_path(Path(request.settings_path)) != prepared._settings_version:
+            raise PlanChanged("Settings file changed after the update plan was prepared")
+    state_path = StateStore(request.paths, request.target).path
+    if _version_for_path(state_path) != prepared._state_version:
+        raise PlanChanged("Ownership state changed after the update plan was prepared")
+
+
+def prepare_update(
+    request: UpdateRequest,
+    *,
     client: Any | None = None,
-) -> UpdateResult:
-    log = logger or _LOGGER
-    result = UpdateResult(target=str(target), target_source=target_source)
+    progress: ProgressFn | None = None,
+    cancelled: CancelFn | None = None,
+) -> PreparedUpdate:
+    """Build a complete update plan without writing, prompting or printing."""
+    return _prepare_update_impl(
+        request,
+        client=client,
+        progress=progress,
+        cancelled=cancelled,
+        allow_cache_write=False,
+    )
+
+
+def _prepare_update_impl(
+    request: UpdateRequest,
+    *,
+    client: Any | None,
+    progress: ProgressFn | None,
+    cancelled: CancelFn | None,
+    allow_cache_write: bool,
+) -> PreparedUpdate:
+    options = copy.deepcopy(request.options)
+    settings = copy.deepcopy(request.settings if request.settings is not None else Settings())
+    target = Path(request.target).expanduser().absolute()
+    paths = request.paths
 
     if options.offline and options.refresh:
         raise ToolError("--offline cannot be combined with --refresh")
-    if not options.dry_run and not (assume_yes or options.assume_yes) and not interactive:
-        raise ToolError("Refusing to modify configuration without --yes in non-interactive mode")
+    _check_cancelled(cancelled)
+    _emit_progress(progress, "read", 0, 1)
 
-    def acquire_and_run() -> UpdateResult:
-        return _run_update_locked(
-            target,
-            target_source,
-            settings,
-            options,
-            paths,
-            result=result,
-            interactive=interactive,
-            assume_yes=assume_yes or options.assume_yes,
-            input_fn=input_fn,
-            print_fn=print_fn,
-            log=log,
-            client=client,
+    target_snapshot = take_snapshot(target)
+    target_version = FileVersion.from_snapshot(target, target_snapshot)
+    settings_version = request.settings_version
+    if request.settings_path is not None:
+        settings_path = Path(request.settings_path)
+        if settings_path.exists():
+            if not settings_path.is_file():
+                raise SettingsError(f"Settings path is not a file: {settings_path}")
+            try:
+                settings_snapshot = take_snapshot(settings_path)
+            except Exception as exc:
+                raise SettingsError(f"Cannot read settings file {settings_path}: {exc}") from None
+            # Re-validate the exact bytes to reject invalid TOML before planning.
+            parsed_settings = parse_settings_bytes(
+                settings_snapshot.data,
+                base_dir=settings_path.parent,
+                source=settings_path,
+            )
+            if request.settings is None:
+                settings = copy.deepcopy(parsed_settings)
+            current_settings_version = FileVersion.from_snapshot(settings_path, settings_snapshot)
+            if settings_version is not None and current_settings_version != settings_version:
+                raise PlanChanged(
+                    f"Settings file {settings_path} changed before update preparation"
+                )
+            settings_version = current_settings_version
+        else:
+            if request.explicit_settings:
+                raise SettingsError(f"Settings file not found: {settings_path}")
+            current_settings_version = FileVersion.from_bytes(settings_path, b"", exists=False)
+            if settings_version is not None and current_settings_version != settings_version:
+                raise PlanChanged(
+                    f"Settings file {settings_path} changed before update preparation"
+                )
+            settings_version = current_settings_version
+    elif settings_version is None:
+        synthetic_payload = {
+            "settings": _effective_settings_payload(settings),
+            "options": _options_payload(options),
+        }
+        settings_version = FileVersion(
+            normalized_path="<arguments>",
+            exists=False,
+            sha256=_canonical_sha256(synthetic_payload),
         )
 
-    if options.dry_run:
-        return acquire_and_run()
-    lock = FileLock(paths.lock_file_for_target(target), timeout=settings.lock_timeout_seconds)
-    with lock:
-        return acquire_and_run()
-
-
-def _run_update_locked(
-    target: Path,
-    target_source: str,
-    settings: Settings,
-    options: UpdateOptions,
-    paths: AppPaths,
-    *,
-    result: UpdateResult,
-    interactive: bool,
-    assume_yes: bool,
-    input_fn: Callable[[str], str],
-    print_fn: Callable[[str], None],
-    log: logging.Logger,
-    client: Any | None,
-) -> UpdateResult:
-    snapshot = take_snapshot(target)
-    doc = _load_doc_from_snapshot(target, snapshot)
+    doc = _load_doc_from_snapshot(target, target_snapshot)
     original_text = doc.text
-
     store = StateStore(paths, target)
+    try:
+        state_snapshot = take_snapshot(store.path)
+    except Exception:
+        state_snapshot = FileSnapshot(store.path, store.path.exists(), b"", "", 0, None)
+    state_version = FileVersion.from_snapshot(store.path, state_snapshot)
     state, state_warnings = store.load()
-    for warning in state_warnings:
-        log.warning(warning)
+    _emit_progress(progress, "read", 1, 1)
+
+    if client is None:
+        api_client: Any = services.make_client(
+            settings,
+            paths,
+            offline=options.offline,
+            no_cache=options.no_cache,
+            dry_run=not allow_cache_write,
+            refresh=options.refresh,
+            logger=None,
+            client_factory=OpenRouterClient,
+        )
+    elif not allow_cache_write and hasattr(client, "dry_run"):
+        # Never write cache entries while preparing a read-only plan, even if the
+        # caller passed a client configured for an applying run.
+        api_client = copy.copy(client)
+        api_client.dry_run = True
+    else:
+        api_client = client
 
     allow_stale = options.allow_stale_cache or settings.cache.allow_stale_updates
-    api_client = client if client is not None else _build_client(settings, paths, options, log)
-
     selection_warnings: list[str] = []
+    catalog_state: dict[str, Any] = {"attempted": False, "result": None, "error": None}
+
+    def get_catalog() -> FetchResult[Any]:
+        if not catalog_state["attempted"]:
+            catalog_state["attempted"] = True
+            _check_cancelled(cancelled)
+            _emit_progress(progress, "catalog", 0, 1)
+            try:
+                catalog_result = api_client.get_models(allow_stale=allow_stale)
+            except ToolError as exc:
+                catalog_state["error"] = exc
+                raise
+            catalog_state["result"] = catalog_result
+            _emit_progress(progress, "catalog", 1, 1)
+            return cast(FetchResult[Any], catalog_result)
+        if catalog_state["error"] is not None:
+            raise catalog_state["error"]
+        return cast(FetchResult[Any], catalog_state["result"])
+
     selected = _select_models(
         doc,
         settings,
@@ -859,14 +1767,8 @@ def _run_update_locked(
         api_client,
         allow_stale=allow_stale,
         warnings=selection_warnings,
+        get_catalog=get_catalog,
     )
-    for warning in selection_warnings:
-        log.warning(warning)
-
-    if not selected:
-        result.lines.append("No OpenRouter models selected for update; nothing to do.")
-        print_fn(result.lines[-1])
-        return result
 
     effective_settings: dict[str, Settings] = {}
     needs_model_metadata = False
@@ -886,9 +1788,10 @@ def _run_update_locked(
     model_issues_by_id: dict[str, tuple[MetadataIssue, ...]] = {}
     catalog_entries = 0
     cache_sources: dict[str, int] = {}
+    initial_warnings: list[str] = []
     if needs_model_metadata:
         try:
-            models_result = api_client.get_models(allow_stale=allow_stale)
+            models_result = get_catalog()
         except ToolError as exc:
             metadata_error = redact_secrets_text(str(exc))
             metadata_reason_code = (
@@ -918,19 +1821,117 @@ def _run_update_locked(
             metadata_key = f"models:{models_result.source}"
             cache_sources[metadata_key] = cache_sources.get(metadata_key, 0) + 1
             if models_result.source == "cache-stale":
-                result.warnings.append(
+                initial_warnings.append(
                     "Using stale cached OpenRouter model metadata for reasoning capabilities"
                 )
+
+    if not selected:
+        _check_cancelled(cancelled)
+        _emit_progress(progress, "plan", 0, 0)
+        empty_issues: list[Issue] = []
+        for warning in state_warnings:
+            empty_issues.append(_issue("state_warning", "warning", warning, field="state"))
+        for warning in selection_warnings:
+            code = "legacy_model" if warning.startswith("Legacy ") else "selection_warning"
+            empty_issues.append(_issue(code, "warning", warning))
+        for warning in initial_warnings:
+            empty_issues.append(_issue("stale_cache", "warning", warning))
+        versions = PlanVersions(
+            target=target_version,
+            settings=settings_version,
+            state=state_version,
+        )
+        fingerprint_payload = {
+            "paths": _fingerprint_paths(paths, target, request.settings_path, settings),
+            "versions": _versions_payload(versions),
+            "options": _options_payload(options),
+            "allow_stale": allow_stale,
+            "models": [],
+            "resources": [],
+            "final_config_sha256": sha256_bytes(
+                target_snapshot.data if target_snapshot.exists else b""
+            ),
+            "state_sha256": _canonical_sha256(
+                {
+                    "target": normalize_target_path(target),
+                    "models": {k: v.to_json() for k, v in state.models.items()},
+                }
+            ),
+        }
+        plan_id = _canonical_sha256(fingerprint_payload)
+        preview = Preview(
+            plan_id=plan_id,
+            target=target,
+            source=request.target_source,
+            versions=versions,
+            models=(),
+            counts=PreviewCounts(),
+            config_changed=False,
+            state_changed=False,
+            redacted_diff="",
+            issues=tuple(empty_issues),
+            can_apply=False,
+            state_only=False,
+        )
+        _emit_progress(progress, "check", 0, 1)
+        if _version_for_path(target) != target_version:
+            raise PlanChanged("Configuration changed while the update plan was being prepared")
+        if (
+            request.settings_path is not None
+            and _version_for_path(Path(request.settings_path)) != settings_version
+        ):
+            raise PlanChanged("Settings file changed while the update plan was being prepared")
+        if _version_for_path(store.path) != state_version:
+            raise PlanChanged("Ownership state changed while the update plan was being prepared")
+        _emit_progress(progress, "check", 1, 1)
+        _emit_progress(progress, "done", 1, 1)
+        return PreparedUpdate(
+            preview=preview,
+            _request=request,
+            _target_snapshot=target_snapshot,
+            _settings_version=settings_version,
+            _state_version=state_version,
+            _new_bytes=None,
+            _new_state=state.copy(),
+            _new_text=original_text,
+            _original_text=original_text,
+            _plans=(),
+            _work_doc=doc,
+            _cache_sources=cache_sources,
+            _initial_warnings=tuple(initial_warnings),
+            _state_warnings=tuple(state_warnings),
+            _selection_warnings=tuple(selection_warnings),
+            _no_models_selected=True,
+        )
+
+    unique_api_ids = list(dict.fromkeys(selected.values()))
+    endpoints_total = len(unique_api_ids)
+    first_key_by_api = {api_id: key for key, api_id in selected.items()}
+    _emit_progress(progress, "endpoints", 0, endpoints_total)
+
+    def on_endpoint_done(api_id: str, completed: int, total: int) -> None:
+        _emit_progress(
+            progress,
+            "endpoints",
+            completed,
+            total,
+            model_key=first_key_by_api.get(api_id),
+        )
 
     outcomes = _fetch_all_endpoints(
         api_client,
         selected,
         allow_stale=allow_stale,
         max_concurrency=settings.network.max_concurrency,
+        cancelled=cancelled,
+        on_done=on_endpoint_done,
     )
 
     plans: list[_ModelPlan] = []
-    for model_key, api_id in selected.items():
+    total_models = len(selected)
+    _emit_progress(progress, "plan", 0, total_models)
+    for index, (model_key, api_id) in enumerate(selected.items(), start=1):
+        _check_cancelled(cancelled)
         outcome = outcomes[model_key]
         effective = effective_settings[model_key]
         model_info = models_by_id.get(api_id)
@@ -956,7 +1957,7 @@ def _run_update_locked(
             state=state,
             settings=effective,
             options=options,
-            logger=log,
+            logger=_LOGGER,
             model_reasoning=model_reasoning,
             metadata_error=model_metadata_error,
             reason_code=outcome.reason_code,
@@ -964,6 +1965,12 @@ def _run_update_locked(
             model_metadata_issues=model_issues_by_id.get(api_id, ()),
         )
         plans.append(plan)
+        _emit_progress(progress, "plan", index, total_models, model_key=model_key)
+
+    for plan in plans:
+        if plan.cache_source:
+            cache_key = f"endpoints:{plan.cache_source}"
+            cache_sources[cache_key] = cache_sources.get(cache_key, 0) + 1
 
     # Compute the new document in memory, one model at a time so offsets stay valid.
     work_doc = doc if doc.exists else ConfigDocument.for_new_file(target)
@@ -973,45 +1980,13 @@ def _run_update_locked(
     config_changed = False
 
     for plan in plans:
-        result.models_processed += 1
-        if plan.cache_source:
-            cache_key = f"endpoints:{plan.cache_source}"
-            cache_sources[cache_key] = cache_sources.get(cache_key, 0) + 1
-        result.conflicts.extend(plan.conflict_lines)
-        result.warnings.extend(plan.warnings)
-        result.selected_endpoints += plan.selected_endpoints
-        result.reasoning_variants += plan.reasoning_variants
-        result.auto_variants += plan.auto_variants
-        if options.explain and plan.explain_lines:
-            result.lines.extend(plan.explain_lines)
-        if plan.status == "failed":
-            message = plan.error or "unknown error"
-            if not message.startswith(f"Model {plan.model_key}:"):
-                message = f"Model {plan.model_key}: {message}"
-            result.failures.append(message)
+        if plan.status in ("failed", "empty", "conflict"):
             if plan.model_key in state.models:
                 new_models[plan.model_key] = state.models[plan.model_key]
             continue
-        if plan.status == "empty":
-            result.lines.append(
-                f"Model {plan.model_key}: OpenRouter reports no endpoints; existing variants kept"
-            )
-            if plan.model_key in state.models:
-                new_models[plan.model_key] = state.models[plan.model_key]
-            continue
-        if plan.status == "conflict":
-            result.conflicts.append(plan.error or f"Model {plan.model_key}: conflict")
-            if plan.model_key in state.models:
-                new_models[plan.model_key] = state.models[plan.model_key]
-            continue
-
         desired_configs = [spec.to_config() for spec in plan.accepted]
         if plan.status == "not_found":
             desired_configs = []
-        result.variants_added += plan.added
-        result.variants_updated += plan.updated
-        result.variants_removed += plan.removed
-
         if plan.config_changed:
             info_now = work_doc.get_variant_info(plan.model_key)
             keep_items = [
@@ -1027,7 +2002,6 @@ def _run_update_locked(
             expected_variants = [item.data for item in keep_items] + desired_configs
             _expected_set_variants(expected_data, plan.model_key, expected_variants)
             config_changed = True
-
         if plan.accepted:
             old_record = state.models.get(plan.model_key)
             created_entry = not plan.existing_items and not (
@@ -1047,8 +2021,364 @@ def _run_update_locked(
                     old_record.created_model_entry if old_record else created_entry
                 ),
             )
-        # If no accepted variants remain, the state record is intentionally dropped.
 
+    processed_keys = {plan.model_key for plan in plans}
+    for key, record in state.models.items():
+        if key not in processed_keys:
+            new_models[key] = record
+    new_state.models = new_models
+    state_changed = not _semantic_equal(
+        {k: v.to_json() for k, v in state.models.items()},
+        {k: v.to_json() for k, v in new_state.models.items()},
+    )
+    if config_changed and not _semantic_equal(work_doc.data, expected_data):
+        raise ConfigError("Internal error: planned configuration does not match expected result")
+    new_text = work_doc.text
+    new_bytes = (
+        work_doc.encode_text(new_text)
+        if config_changed
+        else (target_snapshot.data if target_snapshot.exists else b"")
+    )
+    redacted_diff = make_redacted_diff(original_text, new_text, target) if config_changed else ""
+
+    catalog_result = catalog_state["result"]
+    catalog_source = catalog_result.source if catalog_result is not None else None
+    deltas = tuple(_build_model_delta(plan, catalog_source) for plan in plans)
+    preview_issues: list[Issue] = []
+    for warning in state_warnings:
+        preview_issues.append(_issue("state_warning", "warning", warning, field="state"))
+    for warning in selection_warnings:
+        code = "legacy_model" if warning.startswith("Legacy ") else "selection_warning"
+        preview_issues.append(_issue(code, "warning", warning))
+    for warning in initial_warnings:
+        preview_issues.append(_issue("stale_cache", "warning", warning))
+    for delta in deltas:
+        preview_issues.extend(delta.issues)
+
+    versions = PlanVersions(
+        target=target_version,
+        settings=settings_version,
+        state=state_version,
+    )
+    selected_api_ids = set(selected.values())
+    resource_entries: list[dict[str, Any]] = []
+    if catalog_state["attempted"]:
+        catalog_res = catalog_state["result"]
+        catalog_err = catalog_state["error"]
+        resource_entries.append(
+            {
+                "key": "models",
+                "source": catalog_res.source if catalog_res is not None else None,
+                "fallback_reason": catalog_res.fallback_reason if catalog_res is not None else None,
+                "error_code": failure_reason_code(catalog_err)
+                if isinstance(catalog_err, BaseException)
+                else None,
+                "stale_allowed": allow_stale,
+                "metadata_issues": _metadata_issues_payload(
+                    tuple(
+                        issue
+                        for issue in (catalog_res.metadata_issues if catalog_res else ())
+                        if issue.model_id in selected_api_ids
+                    )
+                ),
+            }
+        )
+    for api_id in sorted(unique_api_ids):
+        model_key = first_key_by_api[api_id]
+        outcome = outcomes[model_key]
+        entry: dict[str, Any] = {
+            "key": f"endpoints:{api_id}",
+            "status": outcome.status,
+            "reason_code": outcome.reason_code,
+            "stale_allowed": allow_stale,
+        }
+        if outcome.status == "ok" and isinstance(outcome.payload, FetchResult):
+            entry.update(
+                {
+                    "source": outcome.payload.source,
+                    "fallback_reason": outcome.payload.fallback_reason,
+                    "metadata_issues": _metadata_issues_payload(outcome.payload.metadata_issues),
+                }
+            )
+        else:
+            entry.update(
+                {
+                    "source": None,
+                    "fallback_reason": None,
+                    "metadata_issues": [],
+                    "error": redact_secrets_text(str(outcome.payload)),
+                }
+            )
+        resource_entries.append(entry)
+    resource_entries.sort(key=lambda item: str(item.get("key")))
+
+    model_entries: list[dict[str, Any]] = []
+    for plan, delta in zip(plans, deltas, strict=True):
+        api_id = plan.api_model_id
+        effective = effective_settings[plan.model_key]
+        model_entries.append(
+            {
+                "key": plan.model_key,
+                "api_id": api_id,
+                "effective": _effective_settings_payload(effective),
+                "outcome": _outcome_payload(outcomes[plan.model_key]),
+                "catalog": _model_info_payload(models_by_id.get(api_id)),
+                "catalog_metadata_issues": _metadata_issues_payload(
+                    model_issues_by_id.get(api_id, ())
+                ),
+                "plan": {
+                    "status": plan.status,
+                    "reason_code": plan.reason_code,
+                    "accepted": [_canonical_value(spec.to_config()) for spec in plan.accepted],
+                    "added": plan.added,
+                    "updated": plan.updated,
+                    "removed": plan.removed,
+                    "reordered": delta.reordered,
+                    "selected_tags": list(plan.selected_tags),
+                    "decisions": [_canonical_value(decision) for decision in delta.decisions],
+                },
+            }
+        )
+    model_entries.sort(key=lambda item: str(item["key"]))
+
+    fingerprint_payload = {
+        "paths": _fingerprint_paths(paths, target, request.settings_path, settings),
+        "versions": _versions_payload(versions),
+        "options": _options_payload(options),
+        "allow_stale": allow_stale,
+        "models": model_entries,
+        "resources": resource_entries,
+        "final_config_sha256": sha256_bytes(new_bytes),
+        "state_sha256": _canonical_sha256(
+            {
+                "target": normalize_target_path(target),
+                "models": {k: v.to_json() for k, v in new_state.models.items()},
+            }
+        ),
+    }
+    plan_id = _canonical_sha256(fingerprint_payload)
+
+    counts = PreviewCounts(
+        models_processed=len(deltas),
+        variants_added=sum(delta.added for delta in deltas),
+        variants_updated=sum(delta.updated for delta in deltas),
+        variants_removed=sum(delta.removed for delta in deltas),
+        reordered=sum(1 for delta in deltas if delta.reordered),
+        auto_variants=sum(delta.auto_count for delta in deltas),
+        reasoning_variants=sum(delta.reasoning_count for delta in deltas),
+        failures=sum(1 for delta in deltas if delta.status == "failed"),
+        conflicts=sum(len(plan.conflict_lines) for plan in plans),
+    )
+    can_apply = bool(config_changed or state_changed)
+    preview = Preview(
+        plan_id=plan_id,
+        target=target,
+        source=request.target_source,
+        versions=versions,
+        models=deltas,
+        counts=counts,
+        config_changed=config_changed,
+        state_changed=state_changed,
+        redacted_diff=redacted_diff,
+        issues=tuple(preview_issues),
+        can_apply=can_apply,
+        state_only=bool(state_changed and not config_changed),
+    )
+
+    _check_cancelled(cancelled)
+    _emit_progress(progress, "check", 0, 1)
+    if _version_for_path(target) != target_version:
+        raise PlanChanged("Configuration changed while the update plan was being prepared")
+    if (
+        request.settings_path is not None
+        and _version_for_path(Path(request.settings_path)) != settings_version
+    ):
+        raise PlanChanged("Settings file changed while the update plan was being prepared")
+    if _version_for_path(store.path) != state_version:
+        raise PlanChanged("Ownership state changed while the update plan was being prepared")
+    _emit_progress(progress, "check", 1, 1)
+    _emit_progress(progress, "done", 1, 1)
+
+    return PreparedUpdate(
+        preview=preview,
+        _request=request,
+        _target_snapshot=target_snapshot,
+        _settings_version=settings_version,
+        _state_version=state_version,
+        _new_bytes=new_bytes if config_changed else None,
+        _new_state=new_state,
+        _new_text=new_text,
+        _original_text=original_text,
+        _plans=tuple(plans),
+        _work_doc=work_doc,
+        _cache_sources=cache_sources,
+        _initial_warnings=tuple(initial_warnings),
+        _state_warnings=tuple(state_warnings),
+        _selection_warnings=tuple(selection_warnings),
+        _no_models_selected=False,
+    )
+
+
+def _fingerprint_paths(
+    paths: AppPaths,
+    target: Path,
+    settings_path: Path | None,
+    settings: Settings,
+) -> dict[str, Any]:
+    return {
+        "target": normalize_target_path(target),
+        "settings": normalize_target_path(settings_path) if settings_path is not None else None,
+        "settings_file": normalize_target_path(paths.settings_file),
+        "state_dir": normalize_target_path(paths.state_dir),
+        "cache_dir": normalize_target_path(paths.cache_dir),
+        "backup_dir": normalize_target_path(paths.backup_dir),
+        "log_dir": normalize_target_path(paths.log_dir),
+        "state_file": normalize_target_path(paths.state_file_for_target(target)),
+        "lock_file": normalize_target_path(paths.lock_file_for_target(target)),
+        "target_backup_dir": normalize_target_path(paths.backups_dir_for_target(target)),
+        "resolved_backup_dir": normalize_target_path(
+            settings.resolved_backup_dir(paths.backups_dir_for_target(target))
+        ),
+        "home": normalize_target_path(Path.home()),
+    }
+
+
+def _versions_payload(versions: PlanVersions) -> dict[str, Any]:
+    return {
+        "target": _canonical_value(versions.target),
+        "settings": _canonical_value(versions.settings),
+        "state": _canonical_value(versions.state),
+    }
+
+
+def run_update(
+    target: Path,
+    target_source: str,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: AppPaths,
+    *,
+    interactive: bool = False,
+    assume_yes: bool = False,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    logger: logging.Logger | None = None,
+    client: Any | None = None,
+    settings_path: Path | None = None,
+    explicit_settings: bool = False,
+    settings_version: FileVersion | None = None,
+) -> UpdateResult:
+    log = logger or _LOGGER
+    result = UpdateResult(target=str(target), target_source=target_source)
+
+    if options.offline and options.refresh:
+        raise ToolError("--offline cannot be combined with --refresh")
+    if not options.dry_run and not (assume_yes or options.assume_yes) and not interactive:
+        raise ToolError("Refusing to modify configuration without --yes in non-interactive mode")
+
+    def acquire_and_run() -> UpdateResult:
+        return _run_update_locked(
+            target,
+            target_source,
+            settings,
+            options,
+            paths,
+            result=result,
+            interactive=interactive,
+            assume_yes=assume_yes or options.assume_yes,
+            input_fn=input_fn,
+            print_fn=print_fn,
+            log=log,
+            client=client,
+            settings_path=settings_path,
+            explicit_settings=explicit_settings,
+            settings_version=settings_version,
+        )
+
+    if options.dry_run:
+        return acquire_and_run()
+    lock = FileLock(paths.lock_file_for_target(target), timeout=settings.lock_timeout_seconds)
+    with lock:
+        return acquire_and_run()
+
+
+def _run_update_locked(
+    target: Path,
+    target_source: str,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: AppPaths,
+    *,
+    result: UpdateResult,
+    interactive: bool,
+    assume_yes: bool,
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+    log: logging.Logger,
+    client: Any | None,
+    settings_path: Path | None = None,
+    explicit_settings: bool = False,
+    settings_version: FileVersion | None = None,
+) -> UpdateResult:
+    store = StateStore(paths, target)
+    api_client = client if client is not None else _build_client(settings, paths, options, log)
+    request = UpdateRequest(
+        target=target,
+        target_source=target_source,
+        paths=paths,
+        settings=settings,
+        options=options,
+        settings_path=settings_path,
+        explicit_settings=explicit_settings,
+        settings_version=settings_version,
+    )
+    prepared = _prepare_update_impl(
+        request,
+        client=api_client,
+        progress=None,
+        cancelled=None,
+        allow_cache_write=not options.dry_run,
+    )
+    for warning in prepared._state_warnings:
+        log.warning(warning)
+    for warning in prepared._selection_warnings:
+        log.warning(warning)
+
+    if prepared._no_models_selected:
+        result.lines.append("No OpenRouter models selected for update; nothing to do.")
+        print_fn(result.lines[-1])
+        return result
+
+    plans = prepared._plans
+    snapshot = prepared._target_snapshot
+    new_state = prepared._new_state
+    config_changed = prepared.preview.config_changed
+    state_changed = prepared.preview.state_changed
+
+    result.warnings.extend(prepared._initial_warnings)
+    for plan in plans:
+        result.models_processed += 1
+        result.conflicts.extend(plan.conflict_lines)
+        result.warnings.extend(plan.warnings)
+        result.selected_endpoints += plan.selected_endpoints
+        result.reasoning_variants += plan.reasoning_variants
+        result.auto_variants += plan.auto_variants
+        if options.explain and plan.explain_lines:
+            result.lines.extend(plan.explain_lines)
+        if plan.status == "failed":
+            result.failures.append(_failure_message(plan))
+            continue
+        if plan.status == "empty":
+            result.lines.append(
+                f"Model {plan.model_key}: OpenRouter reports no endpoints; existing variants kept"
+            )
+            continue
+        if plan.status == "conflict":
+            result.conflicts.append(plan.error or f"Model {plan.model_key}: conflict")
+            continue
+        result.variants_added += plan.added
+        result.variants_updated += plan.updated
+        result.variants_removed += plan.removed
         if plan.config_changed or plan.added or plan.updated or plan.removed or plan.conflict_lines:
             parts = []
             if plan.added:
@@ -1068,31 +2398,13 @@ def _run_update_locked(
                 f"{plan.auto_variants} auto variant(s)"
             )
 
-    # Preserve state records for models that were not part of this selection.
-    processed_keys = {plan.model_key for plan in plans}
-    for key, record in state.models.items():
-        if key not in processed_keys:
-            new_models[key] = record
-    new_state.models = new_models
-
-    state_changed = not _semantic_equal(
-        {k: v.to_json() for k, v in state.models.items()},
-        {k: v.to_json() for k, v in new_state.models.items()},
-    )
-
-    if config_changed:
-        if not _semantic_equal(work_doc.data, expected_data):
-            raise ConfigError(
-                "Internal error: planned configuration does not match expected result"
-            )
-    new_text = work_doc.text
     # Raw document text may contain secrets; never expose it through the result DTO.
     result.old_text = None
     result.new_text = None
     result.config_changed = config_changed
     result.state_changed = state_changed
-    result.cache_sources = cache_sources
-    result.diff = make_redacted_diff(original_text, new_text, target) if config_changed else ""
+    result.cache_sources = dict(prepared._cache_sources)
+    result.diff = prepared.preview.redacted_diff
 
     for plan in plans:
         if plan.status == "not_found":
@@ -1140,9 +2452,11 @@ def _run_update_locked(
             print_fn(result.lines[-1])
             return result
 
+    _verify_prepared_unchanged(prepared)
+
     if config_changed:
-        ensure_unchanged(target, snapshot)
-        new_bytes = work_doc.encode_text(new_text)
+        new_bytes = prepared._new_bytes
+        assert new_bytes is not None
         backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
         backup_mgr = BackupManager(backup_dir, keep=settings.backups.keep, target_path=str(target))
         backup_info = None

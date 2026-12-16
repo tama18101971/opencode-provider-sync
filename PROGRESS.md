@@ -5,11 +5,11 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S05 completed per `docs/GUI_PROGRESS.md`
+- GUI 0.3.0 implementation in progress: S01–S06 completed per `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
   reliability/generation completion, safe AST-projected diff/output with log path collision
-  protection, and shared read services/client configuration with metadata refresh and cache
-  token pricing).
+  protection, shared read services/client configuration with metadata refresh and cache
+  token pricing, and read-only update plan preparation with fingerprints/decisions/issues).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -123,6 +123,15 @@
   `list-providers --cache-prices`, extended JSON fields, explain reasons and docs/examples.
 - [x] Tests: new `tests/test_services.py` and `tests/test_cache_cost.py` (P01–P02, K03–K06);
   targeted suite 140 passed; full K suite green (see `docs/GUI_PROGRESS.md`).
+
+### GUI 0.3.0 - S06 read-only update planning
+- [x] Extracted `parse_settings_bytes`, added `prepare_update`/`PreparedUpdate`/`Preview`/
+  `ModelDelta`/`VariantDecision`/`Progress`/`FileVersion` DTOs, plan identity fingerprints,
+  issue accumulation (including logger-only warnings), refresh-aware planning, V2 price-loss
+  protection and one shared planning path for dry-run and apply (`run_update` output preserved).
+- [x] Tests: new `tests/test_update_plan.py` (17 tests covering T5, E7–E8 core, parity,
+  state-only, 404, partial failure, reorder, alias mismatch, changed inputs, P03 and K07);
+  targeted suite 93 passed; full K suite 504 passed / 3 deselected (see `docs/GUI_PROGRESS.md`).
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

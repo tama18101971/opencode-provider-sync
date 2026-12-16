@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Read-only update planning: `prepare_update` builds a deterministic `PreparedUpdate`/`Preview`
+  with `ModelDelta`, `VariantDecision` reason codes, safe `Issue` diagnostics, `Progress`
+  callbacks, cancellation (`OperationCancelled`) and plan identity fingerprints covering file
+  versions, effective settings, cache shares/tariffs, resource outcomes and final config/state
+  semantics without writing cache, lock, state, logs or asking/printing. `parse_settings_bytes`
+  validates exact TOML bytes; `PlanChanged` detects changed inputs and invalid TOML blocks
+  preparation. `run_update` now uses the same planning path for dry-run and apply while keeping
+  its output/exit behavior, and V2 protects existing variants when a required cache tariff
+  disappears and would otherwise change selection.
 - Shared read services (`services.py`): typed `TargetInfo`, `ModelRef`, `RunOverrides` and
   `Issue` DTOs plus `inspect_target`, `configured_models`, `effective_settings`, `make_client`,
   `catalog` and `inspect_providers`; CLI and update now use the same client construction,

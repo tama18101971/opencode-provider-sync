@@ -8,6 +8,7 @@ selection plan. It must not import the CLI, update engine or GUI.
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -19,11 +20,12 @@ from .cache import ApiCache
 from .config import ConfigDocument, check_config_structure
 from .errors import ConfigError, ToolError
 from .logging_utils import redact_secrets_text
-from .paths import AppPaths
+from .paths import AppPaths, normalize_target_path
 from .providers import ModelInfo, ProviderEndpoint, sort_value_unavailable_for_all
 from .selection import SelectionPlan, plan_selection
 from .settings import Settings
 from .state import StateStore
+from .transaction import FileSnapshot
 
 
 class Client(Protocol):
@@ -49,6 +51,36 @@ class Issue:
     line: int | None = None
     column: int | None = None
     params: tuple[tuple[str, str], ...] = ()
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class FileVersion:
+    """Content identity of one input file; mtime is never part of equality."""
+
+    normalized_path: str
+    exists: bool
+    sha256: str
+
+    @classmethod
+    def from_bytes(cls, path: str | Path, data: bytes, *, exists: bool = True) -> FileVersion:
+        return cls(normalize_target_path(path), exists, _sha256_hex(data))
+
+    @classmethod
+    def from_snapshot(cls, path: str | Path, snapshot: FileSnapshot) -> FileVersion:
+        return cls.from_bytes(path, snapshot.data, exists=snapshot.exists)
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> FileVersion:
+        p = Path(path)
+        if not p.exists():
+            return cls.from_bytes(p, b"", exists=False)
+        if not p.is_file():
+            raise ToolError(f"Path is not a file: {p}")
+        return cls.from_bytes(p, p.read_bytes(), exists=True)
 
 
 @dataclass(frozen=True)

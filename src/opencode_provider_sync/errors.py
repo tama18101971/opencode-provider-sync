@@ -86,5 +86,13 @@ class TransactionConflictError(TransactionError):
     """Configuration was modified by another process during the update."""
 
 
+class OperationCancelled(ToolError):
+    """A cancellable background operation was cancelled before completion."""
+
+
+class PlanChanged(TransactionConflictError):
+    """Inputs used to prepare an update plan changed before it could be applied."""
+
+
 class SchedulerError(ToolError):
     """Scheduled task management failure."""

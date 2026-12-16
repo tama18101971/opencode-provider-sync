@@ -26,6 +26,7 @@ from .discovery import DiscoveryResult, choose_write_target, discover_configs
 from .errors import (
     BackupError,
     ConfigError,
+    SettingsError,
     StateError,
     ToolError,
 )
@@ -51,9 +52,9 @@ from .providers import (
 )
 from .scheduler import Scheduler, build_scheduled_command, validate_time
 from .selection import SelectionPlan
-from .settings import SORT_CHOICES, CostSettings, Settings, load_settings
+from .settings import SORT_CHOICES, CostSettings, Settings, load_settings, parse_settings_bytes
 from .state import FileLock, StateStore
-from .sync import UpdateOptions, make_redacted_diff, run_update
+from .sync import FileVersion, UpdateOptions, make_redacted_diff, run_update
 from .transaction import atomic_write_bytes, take_snapshot
 from .variants import build_variant_specs
 
@@ -334,6 +335,39 @@ def _load(args: argparse.Namespace, paths: AppPaths) -> tuple[Settings, logging.
         protected_paths=protected,
     )
     return settings, logger
+
+
+def _load_update_settings(
+    args: argparse.Namespace, paths: AppPaths
+) -> tuple[Settings, logging.Logger, Path, bool, FileVersion]:
+    explicit = bool(getattr(args, "settings", None))
+    settings_path = Path(args.settings).expanduser() if explicit else paths.settings_file
+    if not settings_path.exists():
+        if explicit:
+            raise SettingsError(f"Settings file not found: {settings_path}")
+        settings = Settings()
+        version = FileVersion.from_bytes(settings_path, b"", exists=False)
+    else:
+        if not settings_path.is_file():
+            raise SettingsError(f"Settings path is not a file: {settings_path}")
+        try:
+            raw = settings_path.read_bytes()
+        except OSError as exc:
+            raise SettingsError(f"Cannot read settings file {settings_path}: {exc}") from None
+        version = FileVersion.from_bytes(settings_path, raw, exists=True)
+        settings = parse_settings_bytes(raw, base_dir=settings_path.parent, source=settings_path)
+    protected = _protected_log_paths(args, settings, paths)
+    if not getattr(args, "dry_run", False):
+        validate_log_path(scheduled_log_path(paths), protected)
+    logger = setup_logging(
+        settings,
+        verbose=getattr(args, "verbose", False),
+        quiet=getattr(args, "quiet", False),
+        dry_run=getattr(args, "dry_run", False),
+        paths=paths,
+        protected_paths=protected,
+    )
+    return settings, logger, settings_path, explicit, version
 
 
 def _apply_common_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
@@ -934,7 +968,9 @@ def cmd_update(args: argparse.Namespace) -> int:
     dry_run = bool(args.dry_run)
     settings: Settings | None = None
     try:
-        settings, logger = _load(args, paths)
+        settings, logger, settings_path, explicit_settings, settings_version = (
+            _load_update_settings(args, paths)
+        )
         settings = _apply_common_overrides(settings, args)
         if not dry_run:
             write_scheduled_log_start(
@@ -971,6 +1007,9 @@ def cmd_update(args: argparse.Namespace) -> int:
             assume_yes=bool(args.yes),
             print_fn=emit,
             logger=logger,
+            settings_path=settings_path,
+            explicit_settings=explicit_settings,
+            settings_version=settings_version,
         )
         if not dry_run:
             finished_at = datetime.now().astimezone()
