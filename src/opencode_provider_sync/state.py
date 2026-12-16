@@ -35,14 +35,20 @@ class VariantRecord:
         return {"tag": self.tag, "provider_name": self.provider_name, "spec": self.spec}
 
     @classmethod
-    def from_json(cls, data: Any) -> VariantRecord | None:
+    def from_json(cls, data: Any, *, variant_id: str | None = None) -> VariantRecord | None:
         if not isinstance(data, dict) or not isinstance(data.get("spec"), dict):
+            return None
+        spec = data["spec"]
+        spec_id = spec.get("id")
+        if not isinstance(spec_id, str) or not spec_id.strip():
+            return None
+        if variant_id is not None and spec_id != variant_id:
             return None
         tag = data.get("tag") if isinstance(data.get("tag"), str) else None
         provider_name = (
             data.get("provider_name") if isinstance(data.get("provider_name"), str) else None
         )
-        return cls(tag=tag, provider_name=provider_name, spec=data["spec"])
+        return cls(tag=tag, provider_name=provider_name, spec=spec)
 
 
 @dataclass
@@ -63,12 +69,14 @@ class ModelRecord:
         if not isinstance(data, dict) or not isinstance(data.get("variants"), dict):
             return None
         raw_api_model_id = data.get("api_model_id")
-        api_model_id: str = raw_api_model_id if isinstance(raw_api_model_id, str) else ""
+        if not isinstance(raw_api_model_id, str) or not raw_api_model_id.strip():
+            return None
+        api_model_id = raw_api_model_id
         variants: dict[str, VariantRecord] = {}
         for variant_id, raw in data["variants"].items():
-            if not isinstance(variant_id, str):
+            if not isinstance(variant_id, str) or not variant_id.strip():
                 continue
-            rec = VariantRecord.from_json(raw)
+            rec = VariantRecord.from_json(raw, variant_id=variant_id)
             if rec is not None:
                 variants[variant_id] = rec
         return cls(
@@ -155,16 +163,23 @@ class StateStore:
                 "existing variants are treated as user-owned"
             )
             return TargetState(target=self.target), warnings
-        if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA:
+        if (
+            not isinstance(data, dict)
+            or type(data.get("schema")) is not int
+            or data.get("schema") != STATE_SCHEMA
+        ):
             warnings.append(
                 f"Ownership state {self.path.name} has an unsupported format; "
                 "existing variants are treated as user-owned"
             )
             return TargetState(target=self.target), warnings
         stored_target = data.get("target")
-        if isinstance(stored_target, str) and normalize_target_path(
-            stored_target
-        ) != normalize_target_path(self.target):
+        if not isinstance(stored_target, str) or not stored_target.strip():
+            warnings.append(
+                "Ownership state has no valid target path; existing variants are treated as user-owned"
+            )
+            return TargetState(target=self.target), warnings
+        if normalize_target_path(stored_target) != normalize_target_path(self.target):
             warnings.append("Ownership state belongs to a different target path; ignoring it")
             return TargetState(target=self.target), warnings
         models_raw = data.get("models")
@@ -173,11 +188,20 @@ class StateStore:
             return TargetState(target=self.target), warnings
         models: dict[str, ModelRecord] = {}
         for model_key, raw in models_raw.items():
-            if not isinstance(model_key, str):
+            if not isinstance(model_key, str) or not model_key.strip():
+                warnings.append("Ownership state has an invalid model key; ignoring it")
                 continue
             rec = ModelRecord.from_json(raw)
-            if rec is not None:
-                models[model_key] = rec
+            if rec is None:
+                warnings.append(f"Ownership state record for {model_key!r} is invalid; ignoring it")
+                continue
+            raw_variants = raw.get("variants") if isinstance(raw, dict) else None
+            if isinstance(raw_variants, dict) and len(rec.variants) != len(raw_variants):
+                warnings.append(
+                    f"Ownership state record for {model_key!r} has invalid variant entries; "
+                    "ignoring them"
+                )
+            models[model_key] = rec
         return (
             TargetState(
                 target=self.target,

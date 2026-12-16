@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Ownership state loading now rejects boolean/non-integer schemas, missing or invalid target paths,
+  empty model keys or API model IDs, and variant records whose `spec.id` does not match the variant
+  key; invalid records are ignored with a warning and existing variants remain user-owned.
+- Alias `modelID` changes no longer transfer ownership to variants created for another API model.
+- Atomic replacement re-checks the expected snapshot before every retry attempt, and rollback after
+  a state write failure only reverts bytes that match what was just written, leaving external edits
+  and foreign new files untouched.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

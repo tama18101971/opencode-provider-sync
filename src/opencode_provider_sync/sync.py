@@ -321,6 +321,17 @@ def _plan_model(
             model_key=model_key, api_model_id=api_id, status="empty", error=str(outcome_payload)
         )
     st_model = state.models.get(model_key)
+    conflict_lines: list[str] = []
+    owned_records: dict[str, VariantRecord] = {}
+    if st_model is not None:
+        if st_model.api_model_id != api_id:
+            conflict_lines.append(
+                f"Model {model_key}: ownership state belongs to a different API model "
+                f"{st_model.api_model_id!r} (expected {api_id!r}); existing variants are "
+                "treated as user-owned"
+            )
+        else:
+            owned_records = st_model.variants
     info = doc.get_variant_info(model_key) if doc.exists else doc.get_variant_info(model_key)
     if info.model_exists and info.variants_present and not info.variants_is_array:
         return _ModelPlan(
@@ -328,6 +339,7 @@ def _plan_model(
             api_model_id=api_id,
             status="conflict",
             error=f"Model {model_key}: existing variants value is not an array (user-owned); skipped",
+            conflict_lines=conflict_lines,
         )
 
     existing_items = info.items
@@ -336,10 +348,8 @@ def _plan_model(
         if item.id is not None:
             id_counts[item.id] = id_counts.get(item.id, 0) + 1
 
-    owned_records = st_model.variants if st_model is not None else {}
     owned_ids: set[str] = set()
     user_items: list[VariantItemInfo] = []
-    conflict_lines: list[str] = []
     for item in existing_items:
         if item.id is None:
             user_items.append(item)
@@ -352,7 +362,11 @@ def _plan_model(
                 )
             continue
         record = owned_records.get(item.id)
-        if record is not None and _semantic_equal(record.spec, item.data):
+        if (
+            record is not None
+            and record.spec.get("id") == item.id
+            and _semantic_equal(record.spec, item.data)
+        ):
             owned_ids.add(item.id)
         else:
             if record is not None:
@@ -911,17 +925,28 @@ def _rollback_after_state_failure(
 ) -> None:
     try:
         current = take_snapshot(target)
+        if current.exists and current.data != written_bytes:
+            raise TransactionErrorRollback(
+                "configuration was modified externally after writing; rollback skipped"
+            )
         if snapshot.exists:
+            if not current.exists:
+                raise TransactionErrorRollback(
+                    "configuration was removed externally after writing; rollback skipped"
+                )
             atomic_write_bytes(target, snapshot.data, expected=current)
         else:
             if current.exists:
-                if current.data != written_bytes:
-                    raise TransactionErrorRollback("configuration changed during rollback")
                 target.unlink()
     except Exception as exc:
+        backup_note = (
+            " The original configuration bytes are preserved in the pre-update backup."
+            if snapshot.exists
+            else ""
+        )
         raise StateError(
             "State could not be saved and automatic rollback of the configuration failed "
-            f"({exc}). The original configuration bytes are preserved in the pre-update backup."
+            f"({exc}). External changes were left untouched.{backup_note}"
         ) from exc
 
 

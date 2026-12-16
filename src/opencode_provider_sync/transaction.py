@@ -68,12 +68,15 @@ def _replace_with_retries(
     source: str,
     destination: str,
     *,
+    expected: FileSnapshot | None,
     retries: int,
     retry_delay: float,
     sleep: Callable[[float], None],
 ) -> None:
     attempts = max(1, retries)
     for attempt in range(attempts):
+        if expected is not None:
+            ensure_unchanged(destination, expected)
         try:
             os.replace(source, destination)
             return
@@ -149,6 +152,7 @@ def atomic_write_bytes(
             _replace_with_retries(
                 tmp_path,
                 os.fspath(target),
+                expected=expected,
                 retries=retries,
                 retry_delay=retry_delay,
                 sleep=sleep,
