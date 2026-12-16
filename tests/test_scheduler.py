@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from opencode_provider_sync import scheduler as scheduler_module
 from opencode_provider_sync.errors import SchedulerError
 from opencode_provider_sync.paths import AppPaths
 from opencode_provider_sync.scheduler import (
@@ -352,6 +353,19 @@ def test_decode_windows_output_handles_encodings() -> None:
     assert decode_windows_output(text.encode("utf-8")) == text
     assert decode_windows_output(codecs.BOM_UTF8 + text.encode("utf-8")) == text
     assert decode_windows_output(text.encode("utf-16")) == text
+
+
+def test_decode_windows_output_prefers_cyrillic_over_western_oem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scheduler_module, "_supports_cyrillic", lambda encoding: False)
+    encodings = scheduler_module._windows_output_encodings()
+    assert encodings.index("cp866") < encodings.index("oem")
+    assert encodings.index("cp1251") < encodings.index("mbcs")
+    # On a Cyrillic-capable locale the native OEM/ANSI code pages stay first.
+    monkeypatch.setattr(scheduler_module, "_supports_cyrillic", lambda encoding: True)
+    encodings = scheduler_module._windows_output_encodings()
+    assert encodings.index("oem") < encodings.index("mbcs") < encodings.index("cp866")
 
 
 def test_windows_status_not_found_category_without_marker_is_not_installed(

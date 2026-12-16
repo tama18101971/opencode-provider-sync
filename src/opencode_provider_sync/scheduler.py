@@ -161,13 +161,39 @@ class _PsOutput:
     returncode: int
 
 
+def _supports_cyrillic(encoding: str) -> bool:
+    try:
+        "Я".encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
+def _windows_output_encodings() -> list[str]:
+    """Return Windows single-byte candidate encodings in safe priority order.
+
+    A Western OEM/ANSI code page (for example CP437/CP1252) can decode almost any
+    byte sequence without raising, producing mojibake for CP866 text. Put the
+    Cyrillic console encodings before Western single-byte code pages, while still
+    preferring the current locale's OEM/ANSI code page when it can encode Cyrillic.
+    """
+    cyrillic_capable: list[str] = []
+    western: list[str] = []
+    for encoding in ("oem", "mbcs"):
+        if _supports_cyrillic(encoding):
+            cyrillic_capable.append(encoding)
+        else:
+            western.append(encoding)
+    return cyrillic_capable + ["cp866", "cp1251"] + western
+
+
 def decode_windows_output(data: bytes | str | None) -> str:
     """Decode Windows console/system output without assuming UTF-8.
 
     Windows console tools (including localized ``schtasks.exe``) usually emit the
     OEM code page (for example CP866 on Russian Windows), while PowerShell/UTF-8
     output may also occur. BOMs and valid UTF-8 are respected first; otherwise
-    the Windows OEM/ANSI code pages are tried.
+    the Windows OEM/ANSI code pages and common Cyrillic console encodings are tried.
     """
     if data is None:
         return ""
@@ -181,7 +207,7 @@ def decode_windows_output(data: bytes | str | None) -> str:
         return data.decode("utf-16", errors="replace")
     encodings: list[str] = ["utf-8"]
     if os.name == "nt":
-        encodings.extend(["oem", "mbcs", "cp866", "cp1251"])
+        encodings.extend(_windows_output_encodings())
     else:
         encodings.extend(["cp866", "cp1251"])
     preferred = locale.getpreferredencoding(False)

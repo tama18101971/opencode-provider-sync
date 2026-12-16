@@ -46,7 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   `logging.scheduled_max_bytes` / `logging.scheduled_backup_count`); `status` shows the log path
   and the last result.
 - Windows Task Scheduler hardening: status uses structured PowerShell 5.1 results and error
-  categories/HRESULTs instead of localized `schtasks.exe` text, decodes OEM/UTF encodings safely,
+  categories/HRESULTs instead of localized `schtasks.exe` text, decodes OEM/UTF encodings safely
+  across locales (CP866/CP1251 are not shadowed by Western OEM/ANSI code pages),
   and distinguishes installed / not installed / access denied / other errors. Install uses static
   PowerShell scripts with values passed via environment variables (no admin, Interactive logon,
   LeastPrivilege) and sets `StartWhenAvailable=true`, `WakeToRun=false`, battery start/finish
