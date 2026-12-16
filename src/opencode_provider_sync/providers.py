@@ -116,17 +116,64 @@ class ProviderEndpoint:
         return self.status is None or self.status == 0
 
 
-def typical_request_cost(endpoint: ProviderEndpoint, cost: CostSettings) -> Decimal:
-    """Estimated cost in USD for configured input/output token counts.
+def missing_cost_category(endpoint: ProviderEndpoint, cost: CostSettings) -> str | None:
+    """Return the missing tariff needed for the configured cache shares, if any."""
+    input_tokens = Decimal(cost.input_tokens)
+    read_tokens = input_tokens * cost.cache_read_percent / Decimal(100)
+    write_tokens = input_tokens * cost.cache_write_percent / Decimal(100)
+    if read_tokens > 0 and endpoint.cache_read_price is None:
+        return "cache_read_price"
+    if write_tokens > 0 and endpoint.cache_write_price is None:
+        return "cache_write_price"
+    return None
 
-    Does not model prompt caching, reasoning tokens, long-context price overrides,
-    or other conditional tariffs reported by OpenRouter.
+
+def typical_request_cost(endpoint: ProviderEndpoint, cost: CostSettings) -> Decimal | None:
+    """Estimated cost in USD for configured token counts and cache shares.
+
+    The result is ``None`` when a positive cache share requires a tariff that the
+    endpoint does not publish. Does not model reasoning tokens, long-context price
+    overrides, one-hour cache writes or other conditional tariffs.
     """
-    total = endpoint.input_price * Decimal(cost.input_tokens)
-    total += endpoint.output_price * Decimal(cost.output_tokens)
+    input_tokens = Decimal(cost.input_tokens)
+    output_tokens = Decimal(cost.output_tokens)
+    read_tokens = input_tokens * cost.cache_read_percent / Decimal(100)
+    write_tokens = input_tokens * cost.cache_write_percent / Decimal(100)
+    regular_tokens = input_tokens - read_tokens - write_tokens
+    total = Decimal(0)
+    if regular_tokens != 0:
+        total += regular_tokens * endpoint.input_price
+    if read_tokens != 0:
+        if endpoint.cache_read_price is None:
+            return None
+        total += read_tokens * endpoint.cache_read_price
+    if write_tokens != 0:
+        if endpoint.cache_write_price is None:
+            return None
+        total += write_tokens * endpoint.cache_write_price
+    if output_tokens != 0:
+        total += output_tokens * endpoint.output_price
     if endpoint.request_price is not None:
         total += endpoint.request_price
     return total
+
+
+def sort_value_unavailable_for_all(
+    endpoints: Iterable[ProviderEndpoint], sort: str, cost: CostSettings
+) -> str | None:
+    """Return a human label when every endpoint lacks the selected sort value."""
+    items = list(endpoints)
+    if not items:
+        return None
+    if sort in ("request_cost", "priority") and all(
+        typical_request_cost(endpoint, cost) is None for endpoint in items
+    ):
+        return "request cost estimate"
+    if sort == "cache_read" and all(endpoint.cache_read_price is None for endpoint in items):
+        return "cache read price"
+    if sort == "cache_write" and all(endpoint.cache_write_price is None for endpoint in items):
+        return "cache write price"
+    return None
 
 
 def price_per_million(price_per_token: Decimal | None) -> Decimal | None:
@@ -297,7 +344,7 @@ def sort_endpoints(
     def price_or_inf(value: Decimal | None) -> Decimal:
         return _UNKNOWN_LAST if value is None else value
 
-    def cost_key(endpoint: ProviderEndpoint) -> Decimal:
+    def cost_key(endpoint: ProviderEndpoint) -> Decimal | None:
         return typical_request_cost(endpoint, cost)
 
     if sort == "name":
@@ -306,6 +353,10 @@ def sort_endpoints(
         return sorted(items, key=lambda e: (price_or_inf(e.input_price), *name_key(e)))
     if sort == "output":
         return sorted(items, key=lambda e: (price_or_inf(e.output_price), *name_key(e)))
+    if sort == "cache_read":
+        return sorted(items, key=lambda e: (price_or_inf(e.cache_read_price), *name_key(e)))
+    if sort == "cache_write":
+        return sorted(items, key=lambda e: (price_or_inf(e.cache_write_price), *name_key(e)))
     if sort == "request_cost":
         return sorted(items, key=lambda e: (price_or_inf(cost_key(e)), *name_key(e)))
     if sort == "priority":

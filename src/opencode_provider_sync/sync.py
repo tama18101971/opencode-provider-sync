@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import services
 from .api import (
     FetchResult,
     MetadataIssue,
@@ -19,9 +20,9 @@ from .api import (
     validate_model_id,
 )
 from .backup import BackupManager
-from .cache import ApiCache
-from .config import SCHEMA_URL, ConfigDocument, VariantItemInfo, openrouter_model_map
+from .config import SCHEMA_URL, ConfigDocument, VariantItemInfo
 from .errors import (
+    ApiError,
     ConfigError,
     EmptyEndpointsError,
     ModelNotFoundError,
@@ -31,7 +32,7 @@ from .errors import (
 from .logging_utils import make_redacted_diff as _safe_redacted_diff
 from .logging_utils import redact_secrets_text
 from .paths import AppPaths
-from .providers import ModelReasoning, ProviderEndpoint
+from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_for_all
 from .selection import LONG_VARIANT_LIST_WARNING, SelectionPlan, plan_selection
 from .settings import Settings
 from .state import FileLock, ModelRecord, StateStore, TargetState, VariantRecord
@@ -61,6 +62,7 @@ class UpdateOptions:
     add_missing: bool = False
     sort: str | None = None
     explain: bool = False
+    refresh: bool = False
 
 
 @dataclass
@@ -176,19 +178,15 @@ def _build_client(
     options: UpdateOptions,
     logger: logging.Logger,
 ) -> OpenRouterClient:
-    cache = ApiCache(
-        paths.cache_dir,
-        ttl_seconds=settings.cache.ttl_seconds,
-        enabled=settings.cache.enabled and not options.no_cache,
-        logger=logger,
-    )
-    return OpenRouterClient(
+    return services.make_client(
         settings,
-        cache,
+        paths,
         offline=options.offline,
-        no_cache=options.no_cache or not settings.cache.enabled,
+        no_cache=options.no_cache,
         dry_run=options.dry_run,
+        refresh=options.refresh,
         logger=logger,
+        client_factory=OpenRouterClient,
     )
 
 
@@ -199,31 +197,32 @@ def _fetch_all_endpoints(
     allow_stale: bool,
     max_concurrency: int = 4,
 ) -> dict[str, _FetchOutcome]:
-    """Fetch endpoints for all selected models; returns key -> outcome."""
+    """Fetch endpoints once per API model id; returns config key -> outcome."""
 
-    def fetch_one(key: str, api_id: str) -> tuple[str, _FetchOutcome]:
+    def fetch_one(api_id: str) -> tuple[str, _FetchOutcome]:
         try:
             result: FetchResult[list[ProviderEndpoint]] = client.get_endpoints(
                 api_id, allow_stale=allow_stale
             )
-            return key, _FetchOutcome("ok", result)
+            return api_id, _FetchOutcome("ok", result)
         except ModelNotFoundError as exc:
-            return key, _FetchOutcome("not_found", str(exc), "model_not_found")
+            return api_id, _FetchOutcome("not_found", str(exc), "model_not_found")
         except EmptyEndpointsError as exc:
-            return key, _FetchOutcome("empty", str(exc), "empty")
+            return api_id, _FetchOutcome("empty", str(exc), "empty")
         except ToolError as exc:
-            return key, _FetchOutcome("failed", str(exc), failure_reason_code(exc))
+            return api_id, _FetchOutcome("failed", str(exc), failure_reason_code(exc))
 
     if not selected:
         return {}
-    workers = max(1, min(len(selected), max(1, max_concurrency)))
-    results: dict[str, _FetchOutcome] = {}
+    unique_api_ids = list(dict.fromkeys(selected.values()))
+    workers = max(1, min(len(unique_api_ids), max(1, max_concurrency)))
+    by_api_id: dict[str, _FetchOutcome] = {}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openrouter") as executor:
-        futures = [executor.submit(fetch_one, key, api_id) for key, api_id in selected.items()]
+        futures = [executor.submit(fetch_one, api_id) for api_id in unique_api_ids]
         for future in futures:
-            key, outcome = future.result()
-            results[key] = outcome
-    return results
+            api_id, outcome = future.result()
+            by_api_id[api_id] = outcome
+    return {key: by_api_id[api_id] for key, api_id in selected.items()}
 
 
 def _select_models(
@@ -235,14 +234,14 @@ def _select_models(
     allow_stale: bool,
     warnings: list[str],
 ) -> dict[str, str]:
-    configured_map, legacy_warnings = openrouter_model_map(doc)
-    warnings.extend(legacy_warnings)
-    all_map = dict(configured_map)
-    known_api_ids = set(all_map.values())
-    for api_id in doc.openrouter_model_references():
-        if api_id not in known_api_ids:
-            all_map[api_id] = api_id
-            known_api_ids.add(api_id)
+    refs = services.configured_models(doc)
+    for ref in refs:
+        if ref.origin == "legacy":
+            warnings.append(
+                f"Legacy provider.openrouter.models.{ref.key} found (deprecated OpenCode v1 layout); "
+                "its variants are left untouched"
+            )
+    all_map = {ref.key: ref.api_id for ref in refs}
 
     def find_key(api_id: str) -> str | None:
         if api_id in all_map and all_map[api_id] == api_id:
@@ -293,6 +292,11 @@ def _select_models(
 
     if options.free_only and selected:
         models_result: FetchResult[Any] = client.get_models(allow_stale=allow_stale)
+        if options.refresh and models_result.fallback_reason is not None:
+            raise ApiError(
+                f"OpenRouter model metadata request failed ({models_result.fallback_reason}); "
+                "refresh is not safe"
+            )
         free_ids = {model.id for model in models_result.data if model.is_free}
         dropped = [api for key, api in selected.items() if api not in free_ids]
         for key, api_id in list(selected.items()):
@@ -313,9 +317,9 @@ def _is_auto_variant_id(variant_id: str) -> bool:
 def _relevant_metadata_issues(
     issues: tuple[MetadataIssue, ...],
     settings: Settings,
-    options: UpdateOptions,
 ) -> tuple[MetadataIssue, ...]:
-    sort_mode = options.sort or settings.sort
+    sort_mode = settings.sort
+    cost_sort = sort_mode in ("request_cost", "priority")
     relevant: list[MetadataIssue] = []
     for issue in issues:
         field = issue.field
@@ -338,11 +342,20 @@ def _relevant_metadata_issues(
             is_relevant = (
                 settings.filters.max_input_price_per_million is not None
                 or settings.filters.max_output_price_per_million is not None
-                or sort_mode in ("input", "output", "request_cost", "priority")
+                or sort_mode
+                in ("input", "output", "cache_read", "cache_write", "request_cost", "priority")
             )
         elif field == "request_price":
-            is_relevant = sort_mode in ("request_cost", "priority")
-        elif field in ("cache_read_price", "cache_write_price", "cache_write_1h_price"):
+            is_relevant = cost_sort
+        elif field == "cache_read_price":
+            is_relevant = sort_mode == "cache_read" or (
+                cost_sort and settings.cost.cache_read_percent > 0
+            )
+        elif field == "cache_write_price":
+            is_relevant = sort_mode == "cache_write" or (
+                cost_sort and settings.cost.cache_write_percent > 0
+            )
+        elif field == "cache_write_1h_price":
             is_relevant = False
         else:
             is_relevant = False
@@ -528,9 +541,15 @@ def _plan_model(
             settings,
             model_key=model_key,
             model_reasoning=model_reasoning,
-            sort_override=options.sort,
-            extra_exclude_providers=options.exclude_providers,
         )
+        unavailable = sort_value_unavailable_for_all(
+            selection.sorted_eligible, settings.sort, settings.cost
+        )
+        if unavailable is not None:
+            selection.warnings.append(
+                f"Model {model_key}: {unavailable} is unavailable for all endpoints; "
+                "using deterministic name order"
+            )
         if selection.conflicts:
             return _ModelPlan(
                 model_key=model_key,
@@ -669,7 +688,6 @@ def _plan_model(
         relevant_issues = _relevant_metadata_issues(
             tuple(fetch_result.metadata_issues) + tuple(model_metadata_issues),
             settings,
-            options,
         )
         if relevant_issues and (config_changed or added or updated or removed):
             summary = _issue_summary(relevant_issues, model_key)
@@ -778,6 +796,8 @@ def run_update(
     log = logger or _LOGGER
     result = UpdateResult(target=str(target), target_source=target_source)
 
+    if options.offline and options.refresh:
+        raise ToolError("--offline cannot be combined with --refresh")
     if not options.dry_run and not (assume_yes or options.assume_yes) and not interactive:
         raise ToolError("Refusing to modify configuration without --yes in non-interactive mode")
 
@@ -850,8 +870,12 @@ def _run_update_locked(
 
     effective_settings: dict[str, Settings] = {}
     needs_model_metadata = False
+    run_overrides = services.RunOverrides(
+        sort=options.sort,
+        exclude_providers=tuple(options.exclude_providers),
+    )
     for model_key, api_id in selected.items():
-        effective = settings.for_model(model_key, api_id)
+        effective = services.effective_settings(settings, model_key, api_id, run_overrides)
         effective_settings[model_key] = effective
         if effective.reasoning.mode != "disabled":
             needs_model_metadata = True

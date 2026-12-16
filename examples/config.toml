@@ -27,7 +27,8 @@ exclude_providers = []
 preferred_providers = ["venice", "together"]
 
 # Provider order inside a model's variants array:
-#   "name" | "input" | "output" | "request_cost" | "priority"
+#   "name" | "input" | "output" | "request_cost" | "priority" |
+#   "cache_read" | "cache_write"
 sort = "request_cost"
 
 # Add explicitly selected models that are not yet present in OpenCode config.
@@ -72,9 +73,16 @@ include_providers = []
 
 [cost]
 # Typical request used for estimated cost sorting and list-providers output.
-# Caching, reasoning tokens, long-context overrides and other tariffs are not included.
+# Reasoning tokens, long-context overrides, one-hour cache writes and other
+# conditional tariffs are not included.
 input_tokens = 10000
 output_tokens = 2000
+# Percent of input tokens served from prompt cache (0..100). The sum of
+# cache_read_percent and cache_write_percent must not exceed 100.
+# Example: cache_read_percent = 99.88
+cache_read_percent = 0
+# Percent of input tokens written to the standard prompt cache (0..100).
+cache_write_percent = 0
 
 [routing]
 # false pins the exact endpoint (only + allow_fallbacks=false).
@@ -164,6 +172,8 @@ task_name = "OpenCodeProviderSync"
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".cost]
 # input_tokens = 50000
 # output_tokens = 10000
+# cache_read_percent = 99.88
+# cache_write_percent = 0
 #
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".routing]
 # allow_fallbacks = false

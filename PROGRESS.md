@@ -5,10 +5,11 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S04 completed per `docs/GUI_PROGRESS.md`
+- GUI 0.3.0 implementation in progress: S01–S05 completed per `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
-  reliability/generation completion, and safe AST-projected diff/output with log path
-  collision protection).
+  reliability/generation completion, safe AST-projected diff/output with log path collision
+  protection, and shared read services/client configuration with metadata refresh and cache
+  token pricing).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -112,6 +113,17 @@
       in real Task Scheduler, missed-run recovery and dry-run verified; recorded in
       `docs/tests/2026-12-16-windows-scheduler-hardening.md`.
 
+### GUI 0.3.0 - S05 services and client configuration
+- [x] Added `services.py` DTOs and functions (`inspect_target`, `configured_models`,
+  `effective_settings`, `make_client`, `catalog`, `inspect_providers`), wired CLI/update to the
+  shared client factory and unified override order; aliases reuse one endpoint fetch per API ID.
+- [x] Added `update --refresh` with TTL bypass, validated cache/time update only on success,
+  preserved snapshot on failure and offline rejection; added `cost.cache_read_percent` /
+  `cost.cache_write_percent`, Decimal cache-aware request cost, `cache_read`/`cache_write` sorts,
+  `list-providers --cache-prices`, extended JSON fields, explain reasons and docs/examples.
+- [x] Tests: new `tests/test_services.py` and `tests/test_cache_cost.py` (P01–P02, K03–K06);
+  targeted suite 140 passed; full K suite green (see `docs/GUI_PROGRESS.md`).
+
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
       `CHANGELOG.md`, `AGENTS.md`, `examples/config.toml`, `examples/opencode.before.jsonc`,
@@ -133,8 +145,9 @@
 - Backups store config bytes + SHA-256 + ownership-state snapshot; identical config bytes never
   create a duplicate copy (manifest state refreshed if needed); restore restores/deletes state
   according to snapshot.
-- Cost = effective price (discount applied) × configured tokens + optional per-request price;
-  no invented data-retention filter (not in public API).
+- Cost = effective input/output prices (discount applied) with optional cache read/standard write
+  shares and tariffs + optional per-request price; no invented data-retention filter (not in public
+  API).
 
 ## Residual notes / known limitations
 
@@ -147,4 +160,5 @@
   not exercised manually and remain documented limitations.
 - Windows scheduled updates require interactive user logon and do not wake the computer.
 - Data-retention/ZDR policy filter not available in public endpoints API.
-- Caching/reasoning tokens/long-context overrides not included in estimated cost.
+- Reasoning tokens, one-hour cache writes, long-context overrides and other conditional tariffs
+  not included in estimated cost; cache read/write shares are user-configured estimates.

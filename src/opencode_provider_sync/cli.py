@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import TOOL_NAME, __version__
+from . import TOOL_NAME, __version__, services
 from .api import OpenRouterClient, validate_model_id
 from .backup import BackupInfo, BackupManager
 from .cache import ApiCache
@@ -45,12 +45,13 @@ from .providers import (
     ModelReasoning,
     format_price_per_million,
     format_usd,
+    missing_cost_category,
     sort_endpoints,
     typical_request_cost,
 )
 from .scheduler import Scheduler, build_scheduled_command, validate_time
-from .selection import SelectionPlan, plan_selection
-from .settings import Settings, load_settings
+from .selection import SelectionPlan
+from .settings import SORT_CHOICES, CostSettings, Settings, load_settings
 from .state import FileLock, StateStore
 from .sync import UpdateOptions, make_redacted_diff, run_update
 from .transaction import atomic_write_bytes, take_snapshot
@@ -72,7 +73,7 @@ def _add_common(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
     parser.add_argument("--settings", default=default(None), help="Path to tool TOML settings file")
     parser.add_argument(
         "--sort",
-        choices=("name", "input", "output", "request_cost", "priority"),
+        choices=SORT_CHOICES,
         default=default(None),
         help="Provider sort order (default from settings: request_cost)",
     )
@@ -178,6 +179,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show detailed include/exclude, selected, favorite and reasoning diagnostics",
     )
+    p_list_providers.add_argument(
+        "--cache-prices",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Show cache read/write tariffs and include them in JSON output",
+    )
     p_list_providers.set_defaults(func=cmd_list_providers)
 
     p_update = sub.add_parser("update", help="Update managed provider variants in OpenCode config")
@@ -208,6 +215,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--explain",
         action="store_true",
         help="Show per-model endpoint selection and reasoning diagnostics",
+    )
+    p_update.add_argument(
+        "--refresh",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Ignore fresh cache and fetch current OpenRouter metadata",
     )
     p_update.set_defaults(func=cmd_update)
 
@@ -325,11 +338,6 @@ def _load(args: argparse.Namespace, paths: AppPaths) -> tuple[Settings, logging.
 
 def _apply_common_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
     updates: dict[str, Any] = {}
-    if getattr(args, "sort", None):
-        updates["sort"] = args.sort
-    cli_excludes = list(getattr(args, "exclude_provider", []) or [])
-    if cli_excludes and getattr(args, "command", "") in ("update", "list-providers"):
-        updates["exclude_providers"] = list(settings.exclude_providers) + cli_excludes
     if getattr(args, "lock_timeout", None) is not None:
         updates["lock_timeout_seconds"] = float(args.lock_timeout)
     return replace(settings, **updates) if updates else settings
@@ -343,20 +351,14 @@ def _make_client(
     *,
     dry_run: bool = False,
 ) -> OpenRouterClient:
-    no_cache = bool(getattr(args, "no_cache", False))
-    cache = ApiCache(
-        paths.cache_dir,
-        ttl_seconds=settings.cache.ttl_seconds,
-        enabled=settings.cache.enabled and not no_cache,
-        logger=logger,
-    )
-    return OpenRouterClient(
+    return services.make_client(
         settings,
-        cache,
+        paths,
         offline=bool(getattr(args, "offline", False)),
-        no_cache=no_cache or not settings.cache.enabled,
+        no_cache=bool(getattr(args, "no_cache", False)),
         dry_run=dry_run or bool(getattr(args, "dry_run", False)),
         logger=logger,
+        client_factory=OpenRouterClient,
     )
 
 
@@ -490,7 +492,7 @@ def cmd_list_models(args: argparse.Namespace) -> int:
     settings, logger = _load(args, paths)
     settings = _apply_common_overrides(settings, args)
     client = _make_client(args, settings, paths, logger, dry_run=bool(args.dry_run))
-    result = client.get_models(allow_stale=True)
+    result = services.catalog(client, allow_stale=True)
     if result.source == "cache-stale":
         logger.warning("Using stale cached model list")
     models = [
@@ -557,6 +559,8 @@ def _emit_selection_explain(
     plan: SelectionPlan,
     model_reasoning: ModelReasoning | None,
     emit: Any,
+    *,
+    cost: CostSettings,
 ) -> None:
     emit("Diagnostics:")
     emit(
@@ -564,6 +568,12 @@ def _emit_selection_explain(
         f"{len(plan.selected)} selected after max_providers; "
         f"{plan.reasoning_variants} provider reasoning variant(s), "
         f"{plan.auto_variants} auto variant(s)"
+    )
+    emit(
+        "  Cost shares: "
+        f"input_tokens={cost.input_tokens}, output_tokens={cost.output_tokens}, "
+        f"cache_read_percent={format_usd(cost.cache_read_percent)}%, "
+        f"cache_write_percent={format_usd(cost.cache_write_percent)}%"
     )
     if model_reasoning is not None:
         efforts = (
@@ -598,6 +608,9 @@ def _emit_selection_explain(
                 emit(
                     f"      reasoning support: {support}; kept: {', '.join(diag.kept_efforts) or '-'}"
                 )
+            if typical_request_cost(diag.endpoint, cost) is None:
+                missing = missing_cost_category(diag.endpoint, cost)
+                emit(f"      estimated request cost: n/a (missing {missing})")
     if plan.auto_support:
         emit(
             "  Auto reasoning support: "
@@ -623,6 +636,7 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
     settings, logger = _load(args, paths)
     settings = _apply_common_overrides(settings, args)
     client = _make_client(args, settings, paths, logger, dry_run=bool(args.dry_run))
+    cache_prices = bool(getattr(args, "cache_prices", False))
     exit_code = 0
     json_payload: list[dict[str, Any]] = []
     for raw_model in args.model:
@@ -636,11 +650,20 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
         if result.source == "cache-stale":
             logger.warning("Using stale cached endpoints for %s", model_id)
         try:
-            effective = settings.for_model(model_id, model_id)
+            effective = services.effective_settings(
+                settings,
+                model_id,
+                model_id,
+                services.RunOverrides(
+                    sort=args.sort,
+                    exclude_providers=tuple(getattr(args, "exclude_provider", []) or []),
+                ),
+            )
         except ToolError as exc:
             print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
             exit_code = 1
             continue
+        model_info: ModelInfo | None = None
         model_reasoning: ModelReasoning | None = None
         model_metadata_warning: str | None = None
         try:
@@ -654,19 +677,12 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
             model_info = next((m for m in models_result.data if m.id == model_id), None)
             if model_info is not None:
                 model_reasoning = model_info.reasoning
-        list_settings = replace(effective, min_providers=1)
-        plan = plan_selection(
-            result.data,
-            list_settings,
-            model_key=model_id,
-            model_reasoning=model_reasoning,
-            sort_override=args.sort,
-            extra_exclude_providers=list(getattr(args, "exclude_provider", []) or []),
-        )
+        ref = services.ModelRef(key=model_id, api_id=model_id, origin="catalog")
+        plan = services.inspect_providers(ref, effective, result, model_info, listing=True)
         diagnostic_by_tag = {diag.endpoint.tag: diag for diag in plan.diagnostics}
         filtered_sorted = sort_endpoints(
             plan.filtered,
-            args.sort or effective.sort,
+            effective.sort,
             preferred_providers=effective.preferred_providers,
             cost=effective.cost,
         )
@@ -695,6 +711,48 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                 for diag in plan.diagnostics
                 if not diag.filter_ok
             ]
+            providers_payload: list[dict[str, Any]] = []
+            for ep in filtered_sorted:
+                diag = diagnostic_by_tag.get(ep.tag)
+                provider_payload: dict[str, Any] = {
+                    "variant": labels_by_tag.get(ep.tag, [ep.tag])[0],
+                    "variants": labels_by_tag.get(ep.tag, []),
+                    "provider": ep.provider_name,
+                    "tag": ep.tag,
+                    "quantization": ep.quantization,
+                    "context_length": ep.context_length,
+                    "input_price_per_million": format_price_per_million(ep.input_price),
+                    "output_price_per_million": format_price_per_million(ep.output_price),
+                    "estimated_request_cost_usd": format_usd(
+                        typical_request_cost(ep, effective.cost)
+                    ),
+                    "tools": ep.supports_tools,
+                    "reasoning": ep.supports_reasoning,
+                    "reasoning_efforts": dict(diag.reasoning_support) if diag else {},
+                    "kept_reasoning_efforts": list(diag.kept_efforts) if diag else [],
+                    "filter_reasons": list(diag.filter_reasons) if diag else [],
+                    "selected": bool(diag and diag.selected),
+                    "favorite": bool(diag and diag.favorite),
+                    "decision": diag.decision if diag else "",
+                    "status": ep.status,
+                    "service_tier": ep.service_tier,
+                    "uptime_last_1d": ep.uptime_last_1d,
+                }
+                if cache_prices:
+                    provider_payload.update(
+                        {
+                            "cache_read_price_per_million": None
+                            if ep.cache_read_price is None
+                            else format_price_per_million(ep.cache_read_price),
+                            "cache_write_price_per_million": None
+                            if ep.cache_write_price is None
+                            else format_price_per_million(ep.cache_write_price),
+                            "cache_write_1h_price_per_million": None
+                            if ep.cache_write_1h_price is None
+                            else format_price_per_million(ep.cache_write_1h_price),
+                        }
+                    )
+                providers_payload.append(provider_payload)
             json_payload.append(
                 {
                     "model": model_id,
@@ -720,45 +778,7 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                     "warnings": list(plan.favorite_warnings) + list(plan.warnings),
                     "conflicts": list(plan.conflicts),
                     "excluded_providers": excluded_providers,
-                    "providers": [
-                        {
-                            "variant": labels_by_tag.get(ep.tag, [ep.tag])[0],
-                            "variants": labels_by_tag.get(ep.tag, []),
-                            "provider": ep.provider_name,
-                            "tag": ep.tag,
-                            "quantization": ep.quantization,
-                            "context_length": ep.context_length,
-                            "input_price_per_million": format_price_per_million(ep.input_price),
-                            "output_price_per_million": format_price_per_million(ep.output_price),
-                            "estimated_request_cost_usd": format_usd(
-                                typical_request_cost(ep, effective.cost)
-                            ),
-                            "tools": ep.supports_tools,
-                            "reasoning": ep.supports_reasoning,
-                            "reasoning_efforts": dict(diagnostic_by_tag[ep.tag].reasoning_support)
-                            if ep.tag in diagnostic_by_tag
-                            else {},
-                            "kept_reasoning_efforts": list(diagnostic_by_tag[ep.tag].kept_efforts)
-                            if ep.tag in diagnostic_by_tag
-                            else [],
-                            "filter_reasons": list(diagnostic_by_tag[ep.tag].filter_reasons)
-                            if ep.tag in diagnostic_by_tag
-                            else [],
-                            "selected": bool(
-                                diagnostic_by_tag.get(ep.tag) and diagnostic_by_tag[ep.tag].selected
-                            ),
-                            "favorite": bool(
-                                diagnostic_by_tag.get(ep.tag) and diagnostic_by_tag[ep.tag].favorite
-                            ),
-                            "decision": diagnostic_by_tag[ep.tag].decision
-                            if ep.tag in diagnostic_by_tag
-                            else "",
-                            "status": ep.status,
-                            "service_tier": ep.service_tier,
-                            "uptime_last_1d": ep.uptime_last_1d,
-                        }
-                        for ep in filtered_sorted
-                    ],
+                    "providers": providers_payload,
                 }
             )
             continue
@@ -776,20 +796,40 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
         if not filtered_sorted:
             emit("  No providers matched the configured filters.")
         elif not getattr(args, "quiet", False):
+            show_cache_columns = (
+                cache_prices
+                or effective.sort in ("cache_read", "cache_write")
+                or effective.cost.cache_read_percent != 0
+                or effective.cost.cache_write_percent != 0
+            )
+            show_1h_column = show_cache_columns and any(
+                ep.cache_write_1h_price is not None for ep in filtered_sorted
+            )
             rows = []
             for ep in filtered_sorted:
                 label_list = labels_by_tag.get(ep.tag, [])
                 label_text = ", ".join(label_list) if label_list else ep.tag
                 diag = diagnostic_by_tag.get(ep.tag)
-                rows.append(
+                row = [
+                    label_text,
+                    ep.provider_name,
+                    ep.tag,
+                    ep.quantization or "-",
+                    "-" if ep.context_length is None else str(ep.context_length),
+                    format_price_per_million(ep.input_price),
+                    format_price_per_million(ep.output_price),
+                ]
+                if show_cache_columns:
+                    row.extend(
+                        [
+                            format_price_per_million(ep.cache_read_price),
+                            format_price_per_million(ep.cache_write_price),
+                        ]
+                    )
+                    if show_1h_column:
+                        row.append(format_price_per_million(ep.cache_write_1h_price))
+                row.extend(
                     [
-                        label_text,
-                        ep.provider_name,
-                        ep.tag,
-                        ep.quantization or "-",
-                        "-" if ep.context_length is None else str(ep.context_length),
-                        format_price_per_million(ep.input_price),
-                        format_price_per_million(ep.output_price),
                         format_usd(typical_request_cost(ep, effective.cost)),
                         "yes" if ep.supports_tools else "no",
                         "yes" if ep.supports_reasoning else "no",
@@ -799,15 +839,22 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                         "yes" if diag and diag.favorite else "no",
                     ]
                 )
-            _print_table(
+                rows.append(row)
+            headers = [
+                "Variant",
+                "Provider",
+                "Tag",
+                "Quant",
+                "Context",
+                "In $/M",
+                "Out $/M",
+            ]
+            if show_cache_columns:
+                headers.extend(["Cache read $/M", "Cache write $/M"])
+                if show_1h_column:
+                    headers.append("Cache write 1h $/M")
+            headers.extend(
                 [
-                    "Variant",
-                    "Provider",
-                    "Tag",
-                    "Quant",
-                    "Context",
-                    "In $/M",
-                    "Out $/M",
                     f"Est ${effective.cost.input_tokens}in/{effective.cost.output_tokens}out",
                     "Tools",
                     "Reason",
@@ -815,15 +862,15 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                     "Uptime1d%",
                     "Selected",
                     "Fav",
-                ],
-                rows,
+                ]
             )
+            _print_table(headers, rows)
         for warning in plan.favorite_warnings:
             emit(f"Warning: {warning}")
         for warning in plan.warnings:
             emit(f"Warning: {warning}")
         if getattr(args, "explain", False):
-            _emit_selection_explain(model_id, plan, model_reasoning, emit)
+            _emit_selection_explain(model_id, plan, model_reasoning, emit, cost=effective.cost)
     if getattr(args, "json", False):
         print(json.dumps(json_payload, ensure_ascii=False, indent=2))
     return exit_code
@@ -879,6 +926,9 @@ def _write_scheduled_failure_log(
 
 def cmd_update(args: argparse.Namespace) -> int:
     paths = AppPaths.resolve()
+    refresh = bool(getattr(args, "refresh", False))
+    if bool(args.offline) and refresh:
+        raise ToolError("--offline cannot be combined with --refresh")
     started_at = datetime.now().astimezone()
     started_monotonic = time.monotonic()
     dry_run = bool(args.dry_run)
@@ -908,6 +958,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             add_missing=bool(args.add_missing),
             sort=args.sort,
             explain=bool(getattr(args, "explain", False)),
+            refresh=refresh,
         )
         emit = _emit(args)
         result = run_update(

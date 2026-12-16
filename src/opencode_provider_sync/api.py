@@ -732,15 +732,19 @@ class OpenRouterClient:
         offline: bool = False,
         no_cache: bool = False,
         dry_run: bool = False,
+        refresh: bool = False,
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], float] = time.time,
         logger: logging.Logger | None = None,
         opener: Any | None = None,
     ) -> None:
+        if offline and refresh:
+            raise ApiError("Offline mode cannot be combined with refresh")
         self.settings = settings
         self.offline = offline
         self.no_cache = no_cache
         self.dry_run = dry_run
+        self.refresh = refresh
         self._sleep = sleep
         self._now = now
         self._log = logger or logging.getLogger(__name__)
@@ -765,7 +769,7 @@ class OpenRouterClient:
                     "Cached OpenRouter model list is invalid; cannot use offline mode"
                 )
             return self._from_entry(entry, loaded, allow_stale=allow_stale)
-        if entry is not None and entry.fresh:
+        if entry is not None and entry.fresh and not self.refresh:
             loaded = self._cached_or_none(lambda: load_models(entry.data))
             if loaded is not None:
                 return FetchResult(
@@ -817,7 +821,7 @@ class OpenRouterClient:
             if loaded is None:
                 raise OfflineCacheMiss(f"Cached endpoints for {model_id} are invalid")
             return self._from_entry(entry, loaded, allow_stale=allow_stale)
-        if entry is not None and entry.fresh:
+        if entry is not None and entry.fresh and not self.refresh:
             loaded = self._cached_or_none(lambda: load_endpoints(entry.data))
             if loaded is not None:
                 return FetchResult(

@@ -17,7 +17,7 @@ try:  # Python 3.11+
 except ImportError:  # pragma: no cover - exercised on Python 3.10 only
     import tomli as tomllib
 
-SORT_CHOICES = ("name", "input", "output", "request_cost", "priority")
+SORT_CHOICES = ("name", "input", "output", "request_cost", "priority", "cache_read", "cache_write")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 REASONING_MODES = ("disabled", "fixed", "matrix")
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -42,6 +42,8 @@ class Filters:
 class CostSettings:
     input_tokens: int = 10000
     output_tokens: int = 2000
+    cache_read_percent: Decimal = Decimal(0)
+    cache_write_percent: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,8 @@ class FiltersOverride:
 class CostOverride:
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cache_read_percent: Decimal | None = None
+    cache_write_percent: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,7 @@ class Settings:
         scalar overrides replace only the fields that are present. Unspecified
         fields inherit the global settings.
         """
+        validate_cost_settings(self.cost, "cost")
         override = self.model_override_for(model_key, api_model_id)
         if override is None:
             return self
@@ -218,7 +223,14 @@ class Settings:
             output_tokens=self.cost.output_tokens
             if override.cost.output_tokens is None
             else override.cost.output_tokens,
+            cache_read_percent=self.cost.cache_read_percent
+            if override.cost.cache_read_percent is None
+            else override.cost.cache_read_percent,
+            cache_write_percent=self.cost.cache_write_percent
+            if override.cost.cache_write_percent is None
+            else override.cost.cache_write_percent,
         )
+        validate_cost_settings(cost, "cost")
         routing = RoutingSettings(
             allow_fallbacks=self.routing.allow_fallbacks
             if override.routing.allow_fallbacks is None
@@ -368,6 +380,31 @@ def _expect_decimal_price(value: Any, name: str) -> Decimal:
     if not result.is_finite() or result < 0:
         raise SettingsError(f"{name} must be a non-negative number")
     return result
+
+
+def _expect_percent(value: Any, name: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SettingsError(f"{name} must be a finite number between 0 and 100")
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise SettingsError(f"{name} must be a finite number between 0 and 100") from None
+    if not result.is_finite() or result < 0 or result > 100:
+        raise SettingsError(f"{name} must be between 0 and 100")
+    return result
+
+
+def validate_cost_settings(cost: CostSettings, name: str = "cost") -> None:
+    for field_name, value in (
+        ("cache_read_percent", cost.cache_read_percent),
+        ("cache_write_percent", cost.cache_write_percent),
+    ):
+        if not isinstance(value, Decimal) or not value.is_finite() or value < 0 or value > 100:
+            raise SettingsError(f"{name}.{field_name} must be between 0 and 100")
+    if cost.cache_read_percent + cost.cache_write_percent > 100:
+        raise SettingsError(
+            f"{name}.cache_read_percent + {name}.cache_write_percent must be <= 100"
+        )
 
 
 def _parse_effort(value: Any, name: str) -> str:
@@ -613,7 +650,11 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
         cost_data = raw_value.get("cost", {})
         if not isinstance(cost_data, dict):
             raise SettingsError(f"{prefix}.cost must be a TOML table")
-        _check_unknown(cost_data, {"input_tokens", "output_tokens"}, f"{prefix}.cost")
+        _check_unknown(
+            cost_data,
+            {"input_tokens", "output_tokens", "cache_read_percent", "cache_write_percent"},
+            f"{prefix}.cost",
+        )
         cost_override = CostOverride(
             input_tokens=(
                 _expect_int(cost_data["input_tokens"], f"{prefix}.cost.input_tokens", minimum=0)
@@ -623,6 +664,20 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
             output_tokens=(
                 _expect_int(cost_data["output_tokens"], f"{prefix}.cost.output_tokens", minimum=0)
                 if "output_tokens" in cost_data
+                else None
+            ),
+            cache_read_percent=(
+                _expect_percent(
+                    cost_data["cache_read_percent"], f"{prefix}.cost.cache_read_percent"
+                )
+                if "cache_read_percent" in cost_data
+                else None
+            ),
+            cache_write_percent=(
+                _expect_percent(
+                    cost_data["cache_write_percent"], f"{prefix}.cost.cache_write_percent"
+                )
+                if "cache_write_percent" in cost_data
                 else None
             ),
         )
@@ -798,11 +853,20 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     )
 
     c = _expect_table(data, "cost")
-    _check_unknown(c, {"input_tokens", "output_tokens"}, "cost")
+    _check_unknown(
+        c, {"input_tokens", "output_tokens", "cache_read_percent", "cache_write_percent"}, "cost"
+    )
     cost = CostSettings(
         input_tokens=_expect_int(c.get("input_tokens", 10000), "cost.input_tokens", minimum=0),
         output_tokens=_expect_int(c.get("output_tokens", 2000), "cost.output_tokens", minimum=0),
+        cache_read_percent=_expect_percent(
+            c.get("cache_read_percent", 0), "cost.cache_read_percent"
+        ),
+        cache_write_percent=_expect_percent(
+            c.get("cache_write_percent", 0), "cost.cache_write_percent"
+        ),
     )
+    validate_cost_settings(cost, "cost")
 
     r = _expect_table(data, "routing")
     _check_unknown(r, {"allow_fallbacks", "include_auto_variant"}, "routing")
@@ -815,6 +879,22 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
 
     reasoning = _parse_reasoning_section(_expect_table(data, "reasoning"), "reasoning")
     model_overrides = _parse_model_overrides(data.get("model_overrides", {}))
+    for override_key, override in model_overrides.items():
+        merged_cost = CostSettings(
+            input_tokens=cost.input_tokens
+            if override.cost.input_tokens is None
+            else override.cost.input_tokens,
+            output_tokens=cost.output_tokens
+            if override.cost.output_tokens is None
+            else override.cost.output_tokens,
+            cache_read_percent=cost.cache_read_percent
+            if override.cost.cache_read_percent is None
+            else override.cost.cache_read_percent,
+            cache_write_percent=cost.cache_write_percent
+            if override.cost.cache_write_percent is None
+            else override.cost.cache_write_percent,
+        )
+        validate_cost_settings(merged_cost, f"model_overrides.{override_key}.cost")
 
     ca = _expect_table(data, "cache")
     _check_unknown(ca, {"enabled", "ttl_hours", "allow_stale_updates"}, "cache")

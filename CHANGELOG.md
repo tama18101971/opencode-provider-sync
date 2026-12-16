@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Shared read services (`services.py`): typed `TargetInfo`, `ModelRef`, `RunOverrides` and
+  `Issue` DTOs plus `inspect_target`, `configured_models`, `effective_settings`, `make_client`,
+  `catalog` and `inspect_providers`; CLI and update now use the same client construction,
+  per-model override order (CLI excludes applied once) and endpoint fetch per unique API model id
+  (aliases reuse one response). `list-providers` keeps `listing=True` relaxation while `update`
+  and future GUI use real limits.
+- `update --refresh`: bypasses fresh cache entries, fetches validated metadata once per needed
+  resource, and updates the cache and its timestamp only after a successful checked response;
+  failures keep the previous snapshot and timestamp. `--offline --refresh` is rejected before
+  network or writes; `--dry-run` and `--no-cache` refresh without cache writes.
+- Cache token pricing: `cost.cache_read_percent` and `cost.cache_write_percent` (finite numbers
+  0..100, sum <= 100 after inheritance; default 0) with per-model overrides and Decimal-exact
+  request cost calculation using effective cache read/standard write tariffs. `request_cost` and
+  `priority` use the new estimate (unknown when a required tariff is missing); `--sort cache_read`
+  and `--sort cache_write` sort by effective tariffs with unknown last. `list-providers
+  --cache-prices` adds cache columns (plus a separate 1-hour write column when published) and
+  `cache_read_price_per_million`, `cache_write_price_per_million`,
+  `cache_write_1h_price_per_million` (decimal strings or `null`) inside provider JSON entries;
+  default table/JSON output remains unchanged. `--explain` shows configured shares and missing
+  tariff reasons; all-unknown estimates emit a deterministic-order warning.
+
 ### Changed
 
 - Safe diff/output: `make_redacted_diff` now builds a safe projection from verified

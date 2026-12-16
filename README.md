@@ -149,8 +149,8 @@ settings, or rely on the saved target from a previous successful update.
 | --- | --- |
 | `discover` | List discovered OpenCode configuration files, sources, precedence and target choice |
 | `list-models` | List OpenRouter models (public API/cache); supports `--free-only`, `--exclude-model`, `--json` |
-| `list-providers --model ID [--explain] [--json]` | Show filtered endpoints, selection after `max_providers`, favorites, reasoning capability and why endpoints were excluded/not selected |
-| `update [--explain]` | Compute and apply provider (and optional reasoning) variants for selected configured models |
+| `list-providers --model ID [--explain] [--json] [--cache-prices]` | Show filtered endpoints, selection after `max_providers`, favorites, reasoning capability, cache read/write tariffs and why endpoints were excluded/not selected |
+| `update [--explain] [--refresh]` | Compute and apply provider (and optional reasoning) variants for selected configured models; `--refresh` bypasses fresh cache |
 | `status` | Show target, config validity, ownership state, reasoning mode/limits, backups, cache and schedule status |
 | `validate` | Validate the target OpenCode configuration (JSONC + structural checks) |
 | `backup [--list]` | Create a backup now (skips if current content already has an identical backup) or list backups |
@@ -158,14 +158,17 @@ settings, or rely on the saved target from a previous successful update.
 | `install-schedule` | Install optional daily scheduled update (needs `--yes` in non-interactive mode or confirmation) |
 | `uninstall-schedule` | Remove scheduled update |
 
-Common options: `--config PATH`, `--settings PATH`, `--sort {name,input,output,request_cost,priority}`,
+Common options: `--config PATH`, `--settings PATH`, `--sort {name,input,output,request_cost,priority,cache_read,cache_write}`,
 `--exclude-provider PATTERN` (repeatable), `--dry-run`, `--diff`, `--offline`, `--no-cache`,
 `--allow-stale-cache`, `--verbose`, `--quiet`, `--yes`, `--lock-timeout SECONDS`, `--help`,
 `--version`.
 
 Update/list-model options: `--model ID` (repeatable), `--free-only`, `--exclude-model PATTERN`
-(repeatable), and for `update`: `--add-missing`; both `list-providers` and `update` support
-`--explain` for detailed endpoint decision diagnostics without cluttering the default output.
+(repeatable), and for `update`: `--add-missing` and `--refresh` (ignore fresh cache and fetch
+current OpenRouter metadata; cannot be combined with `--offline`); both `list-providers` and
+`update` support `--explain` for detailed endpoint decision diagnostics without cluttering the
+default output. `list-providers --cache-prices` adds cache read/write tariffs (including a
+separate 1-hour write column when published) to the table and extended provider JSON fields.
 
 ### Examples
 
@@ -301,6 +304,10 @@ include_providers = []
 [cost]
 input_tokens = 10000
 output_tokens = 2000
+# Percent of input tokens read from / written to the standard prompt cache.
+# Both default to 0; their sum must not exceed 100. Example: 99.88 / 0.
+cache_read_percent = 0
+cache_write_percent = 0
 
 [routing]
 allow_fallbacks = false
@@ -367,11 +374,16 @@ All filtering uses only fields returned by the public OpenRouter API; nothing is
   filter is offered.
 
 Sorting: `name`, `input` (input token price), `output` (output token price), `request_cost`
-(default), `priority` (user list first, then request cost). Estimated request cost uses
-`cost.input_tokens` and `cost.output_tokens` (defaults 10 000 / 2 000) and adds the endpoint's
-per-request price if reported. Real cost can differ because of prompt caching, reasoning tokens,
-long-context/tier overrides, images/audio and other tariffs. `list-providers` never claims any
-provider is the fastest or most reliable; it may show API-provided uptime data only.
+(default), `priority` (user list first, then request cost), `cache_read` and `cache_write`
+(effective cache read / standard cache write tariff; unknown prices sort last). Estimated request
+cost uses `cost.input_tokens` and `cost.output_tokens` (defaults 10 000 / 2 000), the optional
+`cost.cache_read_percent` / `cost.cache_write_percent` shares (defaults 0 / 0; the remaining input
+is billed at the regular input price) and adds the endpoint's per-request price if reported.
+A positive share without the required tariff makes the estimate unknown (`n/a`); an hour-long
+cache-write tariff is shown separately and never substitutes for the standard write tariff. Real
+cost can differ because of reasoning tokens, long-context/tier overrides, images/audio and other
+tariffs. `list-providers` never claims any provider is the fastest or most reliable; it may show
+API-provided uptime data only.
 
 ## Choosing provider and reasoning effort together
 
@@ -636,6 +648,11 @@ decisions and reasoning support before updating.
   (or `$XDG_CACHE_HOME/opencode-provider-sync`). Cache contains only public API data.
 - TTL default is 6 hours (`cache.ttl_hours`). Fresh cache is used without network requests;
   `--no-cache` disables cache reads and writes.
+- `update --refresh` bypasses a fresh cache entry, performs validated GET requests and updates the
+  cache and its timestamp only after a successful checked response. A failed refresh keeps the
+  previous cached snapshot and timestamp and never marks old data as fresh. `--refresh` cannot be
+  combined with `--offline`, and `--dry-run` / `--no-cache` perform the refresh without cache
+  writes.
 - `--offline` performs no network requests. With fresh cache it works normally. An **expired**
   cache is used for updates only with explicit permission (`--allow-stale-cache` or
   `cache.allow_stale_updates = true`); otherwise the model is skipped and existing variants stay.
@@ -738,8 +755,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 
 ## Known limitations
 
-- Estimated cost does not model caching discounts, reasoning tokens, long-context overrides or
-  additional tariffs; it is only an estimate for sorting/display.
+- Estimated cost models configured cache read/write input shares and the reported standard cache
+  tariffs, but not reasoning tokens, one-hour cache writes, long-context overrides or additional
+  tariffs; it is only an estimate for sorting/display.
 - OpenRouter's public endpoints API does not expose data-retention/ZDR policy per endpoint.
 - Router/batch/alias models that return an empty `endpoints` list (for example `openrouter/auto`,
   `:batch` variants, some `~...` aliases) get no variants; a warning is shown and existing

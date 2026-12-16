@@ -235,6 +235,8 @@ def test_parser_defines_all_ten_commands_and_exact_defaults() -> None:
         "output",
         "request_cost",
         "priority",
+        "cache_read",
+        "cache_write",
     )
     lock_action = next(a for a in parser._actions if "--lock-timeout" in a.option_strings)
     assert lock_action.type is float
