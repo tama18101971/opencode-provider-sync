@@ -8,6 +8,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Safe diff/output: `make_redacted_diff` now builds a safe projection from verified
+  JSONC ASTs instead of redacting raw lines, preserving only managed variant ids,
+  `body.provider.only`, `allow_fallbacks`, `sort`, `require_parameters` and
+  `settings.reasoning.effort` in known contexts; user variants, unknown fields,
+  comments, arbitrary arrays and secret values are hidden and hidden-area changes
+  are reported as a summary. Invalid JSONC yields a safe summary only, and
+  `UpdateResult` no longer exposes raw old/new configuration text. `setup_logging`
+  and CLI refuse `logging.file` paths that collide with the OpenCode target, tool
+  settings, ownership state, last-target or scheduled log files before opening a
+  file handler (including symlink/normalized-path collisions).
 - Metadata reliability (V2): endpoint responses must identify the requested model, match a
   declared `Content-Length` before decoding, and reject duplicate tags, broken rows, foreign or
   missing IDs; malformed/partial responses are never cached as fresh and stale fallback after a

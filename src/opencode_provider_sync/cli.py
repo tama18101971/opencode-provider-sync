@@ -32,8 +32,10 @@ from .errors import (
 from .logging_utils import (
     read_last_scheduled_log_result,
     redact_secrets_text,
+    safe_diff_unavailable,
     scheduled_log_path,
     setup_logging,
+    validate_log_path,
     write_scheduled_log_result,
     write_scheduled_log_start,
 )
@@ -259,14 +261,64 @@ def _emit(args: argparse.Namespace) -> Any:
     return print
 
 
+def _protected_log_paths(
+    args: argparse.Namespace, settings: Settings | None, paths: AppPaths
+) -> list[Path]:
+    protected: list[Path] = []
+    settings_path = (
+        Path(args.settings).expanduser() if getattr(args, "settings", None) else paths.settings_file
+    )
+    protected.append(settings_path)
+    target_candidates: list[Path] = []
+    if getattr(args, "config", None):
+        target_candidates.append(Path(args.config).expanduser())
+    settings_config = settings.resolved_config_path() if settings is not None else None
+    if settings_config is not None:
+        target_candidates.append(settings_config)
+    try:
+        discovery = discover_configs(paths=paths)
+    except Exception:
+        discovery = None
+    if discovery is not None:
+        for candidate in discovery.candidates:
+            target_candidates.append(candidate.path)
+        if discovery.default_new_path is not None:
+            target_candidates.append(discovery.default_new_path)
+        if discovery.saved_target:
+            saved = Path(discovery.saved_target).expanduser()
+            if not saved.is_absolute():
+                saved = discovery.cwd / saved
+            target_candidates.append(saved)
+    for target in target_candidates:
+        protected.append(target)
+        protected.append(paths.state_file_for_target(target))
+        protected.append(paths.lock_file_for_target(target))
+    return protected
+
+
+def _scheduled_log_is_safe(
+    args: argparse.Namespace, settings: Settings | None, paths: AppPaths
+) -> bool:
+    try:
+        validate_log_path(scheduled_log_path(paths), _protected_log_paths(args, settings, paths))
+    except ToolError:
+        return False
+    return True
+
+
 def _load(args: argparse.Namespace, paths: AppPaths) -> tuple[Settings, logging.Logger]:
     settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
     settings = load_settings(settings_path, paths=paths, explicit=settings_path is not None)
+    protected = _protected_log_paths(args, settings, paths)
+    if not getattr(args, "dry_run", False):
+        validate_log_path(scheduled_log_path(paths), protected)
     logger = setup_logging(
         settings,
         verbose=getattr(args, "verbose", False),
         quiet=getattr(args, "quiet", False),
         dry_run=getattr(args, "dry_run", False),
+        paths=paths,
+        protected_paths=protected,
     )
     return settings, logger
 
@@ -918,7 +970,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             )
         raise
     except Exception as exc:
-        if not dry_run:
+        if not dry_run and _scheduled_log_is_safe(args, settings, paths):
             _write_scheduled_failure_log(
                 paths,
                 settings,
@@ -1176,16 +1228,21 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
     snapshot = take_snapshot(target)
     current_text = ""
+    current_decode_failed = False
     if snapshot.exists:
         try:
             current_text = snapshot.data.decode(detect_codec(snapshot.data))
         except UnicodeDecodeError:
             current_text = ""
+            current_decode_failed = True
     if snapshot.exists and snapshot.data == backup_bytes:
         print(f"Configuration already matches selected backup {selected.name}; nothing to restore.")
         return 0
     if getattr(args, "diff", False):
-        print(make_redacted_diff(current_text, backup_text, target))
+        if current_decode_failed:
+            print(safe_diff_unavailable(target))
+        else:
+            print(make_redacted_diff(current_text, backup_text, target))
     if getattr(args, "dry_run", False):
         print(f"Dry run: would restore backup {selected.name} to {target} (source: {source}).")
         return 0

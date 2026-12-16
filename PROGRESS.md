@@ -5,9 +5,10 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S03 completed per `docs/GUI_PROGRESS.md`
-  (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, and metadata
-  reliability/generation completion).
+- GUI 0.3.0 implementation in progress: S01–S04 completed per `docs/GUI_PROGRESS.md`
+  (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
+  reliability/generation completion, and safe AST-projected diff/output with log path
+  collision protection).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),

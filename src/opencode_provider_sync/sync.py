@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import difflib
 import fnmatch
 import logging
 from collections.abc import Callable
@@ -29,7 +28,8 @@ from .errors import (
     StateError,
     ToolError,
 )
-from .logging_utils import redact_diff_line, redact_secrets_text
+from .logging_utils import make_redacted_diff as _safe_redacted_diff
+from .logging_utils import redact_secrets_text
 from .paths import AppPaths
 from .providers import ModelReasoning, ProviderEndpoint
 from .selection import LONG_VARIANT_LIST_WARNING, SelectionPlan, plan_selection
@@ -151,17 +151,7 @@ def _load_doc_from_snapshot(path: Path, snapshot: FileSnapshot) -> ConfigDocumen
 
 
 def make_redacted_diff(old_text: str, new_text: str, path: Path) -> str:
-    old_lines = old_text.splitlines()
-    new_lines = new_text.splitlines()
-    diff_lines = difflib.unified_diff(
-        old_lines,
-        new_lines,
-        fromfile=f"{path} (current)",
-        tofile=f"{path} (new)",
-        lineterm="",
-        n=3,
-    )
-    return "\n".join(redact_diff_line(line) for line in diff_lines)
+    return _safe_redacted_diff(old_text, new_text, path)
 
 
 def _expected_set_variants(expected: dict[str, Any], model_key: str, variants: list[Any]) -> None:
@@ -1072,8 +1062,9 @@ def _run_update_locked(
                 "Internal error: planned configuration does not match expected result"
             )
     new_text = work_doc.text
-    result.old_text = original_text
-    result.new_text = new_text
+    # Raw document text may contain secrets; never expose it through the result DTO.
+    result.old_text = None
+    result.new_text = None
     result.config_changed = config_changed
     result.state_changed = state_changed
     result.cache_sources = cache_sources
