@@ -65,10 +65,10 @@
 
 - Исходные места — [`cli.py:262–334,436–483,569–635,934–1079`](../src/opencode_provider_sync/cli.py#L262), [`sync.py:168–301`](../src/opencode_provider_sync/sync.py#L168), [`discovery.py`](../src/opencode_provider_sync/discovery.py), [`tests/test_scheduled_log.py`](../tests/test_scheduled_log.py).
 - Создай `services.py`, `tests/test_services.py`. Меняй только [`api.py`](../src/opencode_provider_sync/api.py), [`cli.py`](../src/opencode_provider_sync/cli.py), [`sync.py`](../src/opencode_provider_sync/sync.py), [`tests/test_cli.py`](../tests/test_cli.py), [`tests/test_scheduled_log.py`](../tests/test_scheduled_log.py), `tests/test_security.py` при смене точки mock и общие документы по §9.
-- Выделить DTO и функции §2.1, общую сборку клиента и refresh, единый порядок override. Подключить CLI и sync. Сохранить формат вывода и обработку флагов.
+- Выделить DTO и функции §2.1, общую сборку клиента и refresh, единый порядок override. Подключить CLI и sync. Сохранить формат вывода и обработку флагов. Реализовать update --refresh по §2.3 с обходом TTL и обновлением кеша только после успешной проверки.
 - Соблюдай контракт «listing=True только для списка, GUI и update используют реальные лимиты». Без Qt, вывода, записи при inspection и автообновления на старте.
-- Проверь сценарии — один endpoint при min=2, aliases, legacy, reference, free_only, dry-run, no-cache, offline и refresh, mock status. Основной риск — двойной exclude и потеря monkeypatch.
-- Выполни K и `python -m pytest -q tests/test_services.py tests/test_cli.py tests/test_discovery.py tests/test_security.py tests/test_scheduled_log.py`. Приёмка — контрольный JSON совпал, список и update различаются только документированно.
+- Проверь сценарии — один endpoint при min=2, aliases, legacy, reference, free_only, dry-run, no-cache, offline и refresh, mock status. Основной риск — двойной exclude и потеря monkeypatch. Дополнительно выполнить P01–P02 из §8.2 в части этапа.
+- Выполни K и `python -m pytest -q tests/test_services.py tests/test_cli.py tests/test_discovery.py tests/test_security.py tests/test_scheduled_log.py`. Приёмка — контрольный JSON совпал, список и update различаются только документированно. Ручной update по умолчанию сохраняет TTL.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись.
 
@@ -79,10 +79,10 @@
 
 - Исходные места — [`sync.py:43–109,304–532,584–847`](../src/opencode_provider_sync/sync.py#L43), `services.py`, [`settings.py:946–972`](../src/opencode_provider_sync/settings.py#L946), [`tests/test_sync.py`](../tests/test_sync.py).
 - Создай `tests/test_update_plan.py`. Меняй только [`sync.py`](../src/opencode_provider_sync/sync.py), `services.py`, [`settings.py`](../src/opencode_provider_sync/settings.py), [`errors.py`](../src/opencode_provider_sync/errors.py), [`cli.py`](../src/opencode_provider_sync/cli.py) и общие документы по §9.
-- Вынести разбор байтов TOML, расчёт и ModelDelta из _run_update_locked. Ввести §2.2, отпечатки §3.1 и накопление Issue, включая предупреждения, ранее уходившие только в logger. Перевести dry-run и внутренний расчёт apply на один путь. Включить VariantDecision с причинами по §3.2, запретить подготовку по невалидному TOML.
+- Вынести разбор байтов TOML, расчёт и ModelDelta из _run_update_locked. Ввести §2.2, отпечатки §3.1 и накопление Issue, включая предупреждения, ранее уходившие только в logger. Перевести dry-run и внутренний расчёт apply на один путь. Включить VariantDecision с причинами по §3.2, запретить подготовку по невалидному TOML. Включить refresh в UpdateOptions и расчёт §2.3. Пересчитывать выбор при смене цен и скидок.
 - Соблюдай контракт «prepare_update не пишет, не спрашивает, не печатает. run_update сохраняет сигнатуру и старый вывод». Не иметь двух реализаций _plan_model. Не хешировать сетевые timestamp и mutable repr.
-- Проверь сценарии — T5 и E7–E8 §8.1 в части ядра, паритет, state-only, пустая область, 404, сбои одной модели, reorder, mismatch alias, изменение исходных списков, одинаковые данные с разным временем. Основной риск — изменяемые вложенные коллекции.
-- Выполни K и `python -m pytest -q tests/test_update_plan.py tests/test_sync.py tests/test_cli.py tests/test_limits.py`. Приёмка — байты и counts воспроизводимы, dry-run не создаёт даже lock.
+- Проверь сценарии — T5 и E7–E8 §8.1 в части ядра, паритет, state-only, пустая область, 404, сбои одной модели, reorder, mismatch alias, изменение исходных списков, одинаковые данные с разным временем. Основной риск — изменяемые вложенные коллекции. Дополнительно выполнить P03 из §8.2 в части этапа.
+- Выполни K и `python -m pytest -q tests/test_update_plan.py tests/test_sync.py tests/test_cli.py tests/test_limits.py`. Приёмка — байты и counts воспроизводимы, dry-run не создаёт даже lock. Новые цены влияют на отбор через plan_selection.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись.
 
@@ -93,10 +93,10 @@
 
 - Исходные места — [`sync.py:541–584,855–928`](../src/opencode_provider_sync/sync.py#L541), [`transaction.py`](../src/opencode_provider_sync/transaction.py), [`state.py`](../src/opencode_provider_sync/state.py), [`backup.py`](../src/opencode_provider_sync/backup.py), `tests/test_write_races.py`.
 - Создай `recovery.py`, `tests/test_update_commit.py`. Меняй только [`sync.py`](../src/opencode_provider_sync/sync.py), [`cli.py`](../src/opencode_provider_sync/cli.py), [`state.py`](../src/opencode_provider_sync/state.py), [`transaction.py`](../src/opencode_provider_sync/transaction.py), [`backup.py`](../src/opencode_provider_sync/backup.py), `tests/test_sync.py` при переносе точек подмены и общие документы по §9.
-- Выделить внутренний commit для CLI и apply_update для GUI. Повторно проверить входы, ввести защиту пары и маркер §3.3, проверять backup. Ввести структурированный status вместо анализа строк.
+- Выделить внутренний commit для CLI и apply_update для GUI. Повторно проверить входы, ввести защиту пары и маркер §3.3, проверять backup. Ввести структурированный status вместо анализа строк. Выполнить проверку цен и порядка по §2.3, разделить изменение метаданных и изменение массива вариантов.
 - Соблюдай контракт «Одно подтверждение, один commit, один lock цели. Никакого повторного GET у --yes». Не брать lock дважды. Не применять изменившийся план. Не нарушать старые внедрения StateStore.save.
-- Проверь сценарии — E7 §8.1 при перепроверке, два процесса, изменение каждого входа, cache TTL, новые цены, изменённый state-only, ENOSPC, сбой после replace, аварийное прерывание между файлами, no-op. Основной риск — сбой post-write, взаимная блокировка.
-- Выполни K и `python -m pytest -q tests/test_update_commit.py tests/test_write_races.py tests/test_sync.py tests/test_scheduled_log.py`. Приёмка — все гонки дают stale/отказ либо согласованную пару. Внешние изменения сохранены.
+- Проверь сценарии — E7 §8.1 при перепроверке, два процесса, изменение каждого входа, cache TTL, новые цены, изменённый state-only, ENOSPC, сбой после replace, аварийное прерывание между файлами, no-op. Основной риск — сбой post-write, взаимная блокировка. Дополнительно выполнить P03–P04 из §8.2 в части этапа.
+- Выполни K и `python -m pytest -q tests/test_update_commit.py tests/test_write_races.py tests/test_sync.py tests/test_scheduled_log.py`. Приёмка — все гонки дают stale/отказ либо согласованную пару. Внешние изменения сохранены. При неизменном массиве нет записи JSONC и новой копии.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись.
 
@@ -219,7 +219,7 @@
 
 - Исходные места — `gui/draft.py`, [`settings.py`](../src/opencode_provider_sync/settings.py), [`examples/config.toml`](../examples/config.toml), `gui/window.py`.
 - Создай `gui/controls.py`, `gui/settings_page.py`, `tests/gui/test_gui_settings.py`. Меняй только `gui/window.py`, `gui/overview.py` и общие документы по §9.
-- Привязать все строки §5 к global/model. Общие списки и подформы, скрываемые расширенные поля, конфликт override, сброс, диалоги сохранения, выбор пути. При ошибке В1 вывести путь и причину, защитить рабочую копию от формы. Исправление в текстовом режиме относится к S17.
+- Привязать все строки §5 к global/model. Общие списки и подформы, скрываемые расширенные поля, конфликт override, сброс, диалоги сохранения, выбор пути. При ошибке В1 вывести путь и причину, защитить рабочую копию от формы. Исправление в текстовом режиме относится к S17. Для schedule.time на этом этапе оставить одиночное время. Список добавляется в S24 по §6.1.
 - Соблюдай контракт «Форма создаёт точечный patch с tuple пути. Значения по умолчанию не материализуются при открытии». Не вводить новый TOML-путь. Дублировать бизнес-валидацию запрещено.
 - Проверь сценарии — T2 §8.1, параметризация каждой строки, 0/false/[], наследование и возврат, bounds, alias, дублирующий include, смена цели. Основной риск — циклы сигналов и потеря explicit false.
 - Выполни K + G и `python -m pytest -q tests/gui/test_gui_settings.py tests/gui/test_draft_save.py tests/test_settings.py`. Приёмка — каждый поддержанный параметр меняется без текстового режима и читается ядром.
@@ -261,10 +261,10 @@
 
 - Исходные места — [`selection.py`](../src/opencode_provider_sync/selection.py), [`providers.py`](../src/opencode_provider_sync/providers.py), [`variants.py`](../src/opencode_provider_sync/variants.py), `gui/tables.py`, `gui/models.py`, [`tests/test_reasoning.py`](../tests/test_reasoning.py).
 - Создай `tests/gui/test_gui_providers.py`. Меняй только `gui/tables.py`, `gui/models.py`, `gui/controls.py`, [`providers.py`](../src/opencode_provider_sync/providers.py), [`selection.py`](../src/opencode_provider_sync/selection.py) и общие документы по §9.
-- Добавить правую часть §6, все колонки, точные списки, причины, лимиты, избранное, калькулятор, поддержку effort и Auto. Дать менять настройки через общие контролы.
+- Добавить правую часть §6, все колонки, точные списки, причины, лимиты, избранное, калькулятор, поддержку effort и Auto. Дать менять настройки через общие контролы. Показать раздельные источник, время, возраст и свежесть цен каталога и endpoint по §2.3, пересчитывать выбор после ответа.
 - Соблюдай контракт «Показывать все diagnostics, выбранные, specs и после S20 accepted. Расчёт только через ядро». Локальный sort не меняет порядок sync. Не угадывать статус, цену и возможности.
-- Проверь сценарии — Decimal order, приоритет, Q2/Q4/8, unknown last, дубли имён, missing tag, matrix/truncation, conflict и discount+request. Основной риск — перепутанные selected и реально записанные варианты.
-- Выполни K + G и `python -m pytest -q tests/gui/test_gui_providers.py tests/test_limits.py tests/test_endpoint_tags.py tests/test_reasoning.py`. Приёмка — результат соответствует SelectionPlan, все исключения объяснимы.
+- Проверь сценарии — Decimal order, приоритет, Q2/Q4/8, unknown last, дубли имён, missing tag, matrix/truncation, conflict и discount+request. Основной риск — перепутанные selected и реально записанные варианты. Дополнительно выполнить P05 из §8.2 в части этапа.
+- Выполни K + G и `python -m pytest -q tests/gui/test_gui_providers.py tests/test_limits.py tests/test_endpoint_tags.py tests/test_reasoning.py`. Приёмка — результат соответствует SelectionPlan, все исключения объяснимы. Смена TTL видна без сетевого запроса.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись.
 
@@ -275,10 +275,10 @@
 
 - Исходные места — [`sync.py`](../src/opencode_provider_sync/sync.py), `gui/window.py`, `gui/jobs.py`, `gui/models.py`, `tests/test_update_commit.py`.
 - Создай `gui/sync_page.py`, `tests/gui/test_gui_sync.py`. Меняй только `gui/window.py`, `gui/models.py`, `gui/overview.py` и общие документы по §9.
-- Соединить три независимых действия, область и режимы источников, refresh, сводку и redacted diff, явную фиксацию, invalidation и повторное чтение. Отобразить реальные accepted и причины удаления, сохранения и пропуска из VariantDecision. При ошибке TOML заблокировать preview и apply, сбросить подтверждение.
+- Соединить три независимых действия, область и режимы источников, refresh, сводку и redacted diff, явную фиксацию, invalidation и повторное чтение. Отобразить реальные accepted и причины удаления, сохранения и пропуска из VariantDecision. При ошибке TOML заблокировать preview и apply, сбросить подтверждение. Подключить принудительное обновление по §2.3 с защитой В2 и сбросом preview.
 - Соблюдай контракт «Один активный PreparedUpdate в закрытом поле, кнопка только при can_apply и совпадении поколения». Не парсить stdout и не повторять run_update для GUI. Не запускать update при сохранении.
-- Проверь сценарии — T5 и E8 §8.1, паритет CLI, смена настроек/цели/метаданных, stale, offline, refresh, частичный успех, отмена и повторная синхронизация. Основной риск — устаревший сигнал активирует кнопку повторно.
-- Выполни K + G и `python -m pytest -q tests/gui/test_gui_sync.py tests/test_update_plan.py tests/test_update_commit.py tests/test_safe_output.py`. Приёмка — записано только подтверждённое, повтор без изменений.
+- Проверь сценарии — T5 и E8 §8.1, паритет CLI, смена настроек/цели/метаданных, stale, offline, refresh, частичный успех, отмена и повторная синхронизация. Основной риск — устаревший сигнал активирует кнопку повторно. Дополнительно выполнить P05 из §8.2 в части этапа.
+- Выполни K + G и `python -m pytest -q tests/gui/test_gui_sync.py tests/test_update_plan.py tests/test_update_commit.py tests/test_safe_output.py`. Приёмка — записано только подтверждённое, повтор без изменений. После ошибки видно время прежних цен.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись.
 
@@ -316,11 +316,11 @@
 Выполни только S23 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §2, 6, 7](GUI_SPEC.md), [карточку S23](GUI_IMPLEMENTATION_PLAN.md#s23), [контракт §7](GUI_IMPLEMENTATION_PLAN.md#build), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S05, S11. Подготовлены фейки трёх платформ. Проверь git status и решения В1/В2 до правок.
 
 - Исходные места — [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), [`cli.py:1241–1289`](../src/opencode_provider_sync/cli.py#L1241), [`scripts/install.ps1`](../scripts/install.ps1), [`tests/test_scheduler.py`](../tests/test_scheduler.py).
-- Создай `tests/test_schedule_identity.py`. Меняй только [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), [`cli.py`](../src/opencode_provider_sync/cli.py), [`tests/test_scheduler.py`](../tests/test_scheduler.py) и общие документы по §9.
-- Ввести проверку принадлежности перед изменениями, безопасные имя и пути, timeout с повторным status. Выделить выбор существующего Python CLI и соседнего frozen EXE. Сохранить настройки Windows и декодирование.
+- Создай `tests/test_schedule_identity.py`. Меняй только [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), [`cli.py`](../src/opencode_provider_sync/cli.py), [`tests/test_scheduler.py`](../tests/test_scheduler.py), `settings.py`, `examples/config.toml` и общие документы по §9.
+- Ввести проверку принадлежности перед изменениями, безопасные имя и пути, timeout с повторным status. Выделить выбор существующего Python CLI и соседнего frozen EXE. Сохранить настройки Windows и декодирование. Реализовать §6.1 и §2.3 для расписания. Поддержать строку и массив schedule.time, повторяемый --time, update --yes --quiet --refresh и миграцию трёх платформ по подтверждению.
 - Соблюдай контракт «build_scheduled_command с прежними kwargs и необязательным явным launcher, argv по §7. ScheduleResult.installed допускает None». Только run_fn/mock. Никаких реальных команд даже для status. Не выбирать PATH вместо frozen CLI.
-- Проверь сценарии — неоднозначная/чужая задача, повтор, переименование, AccessDenied, CP866, cron collision, launchd label, pythonw, frozen с пробелами. Основной риск — отличия прежнего .cmd и EXE, старое имя.
-- Выполни K + G и `python -m pytest -q tests/test_schedule_identity.py tests/test_scheduler.py tests/test_cli.py`. Приёмка — нет записи при сомнении, команда не запускает GUI.
+- Проверь сценарии — неоднозначная/чужая задача, повтор, переименование, AccessDenied, CP866, cron collision, launchd label, pythonw, frozen с пробелами. Основной риск — отличия прежнего .cmd и EXE, старое имя. Дополнительно выполнить P06–P08 из §8.2 в части этапа.
+- Выполни K + G и `python -m pytest -q tests/test_schedule_identity.py tests/test_scheduler.py tests/test_cli.py`. Приёмка — нет записи при сомнении, команда не запускает GUI. Два запуска внутри TTL получают новые данные, старые команды работают.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись.
 
@@ -330,11 +330,11 @@
 Выполни только S24 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.1, 6, 7](GUI_SPEC.md), [карточку S24](GUI_IMPLEMENTATION_PLAN.md#s24), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S22, S23. Контракт проверки принадлежности готов. Проверь git status и решения В1/В2 до правок.
 
 - Исходные места — [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), `gui/overview.py`, `gui/settings_page.py`, `tests/test_schedule_identity.py`.
-- Создай `gui/schedule.py`, `tests/gui/test_gui_schedule.py`. Меняй только `gui/overview.py`, `gui/window.py` и общие документы по §9.
-- Подключить статус и отдельные явные действия установки/снятия, показать местное время, цель и команду. Проверить dirty и влияние переноса EXE, смены имени и профиля.
+- Создай `gui/schedule.py`, `tests/gui/test_gui_schedule.py`. Меняй только `gui/overview.py`, `gui/window.py`, `gui/settings_page.py`, `gui/controls.py` и общие документы по §9.
+- Подключить статус и отдельные явные действия установки/снятия, показать местное время, цель и команду. Проверить dirty и влияние переноса EXE, смены имени и профиля. По §6.1 добавить общий список времени в форму и диалог, показать все запуски и необходимость переустановки старой задачи для --refresh.
 - Соблюдай контракт «Статус снова читать после действия, различать unknown и отсутствует». Не вызывать CLI, не менять задачу при save/close. Никогда не запрашивать повышение прав.
-- Проверь сценарии — FakeScheduler, отказ, отмена, ошибка доступа, изменённый путь, смена имени, повтор, отсутствие EXE, закрытие. Основной риск — ошибочное отображение желаемого времени как фактического.
-- Выполни K + G и `python -m pytest -q tests/gui/test_gui_schedule.py tests/test_schedule_identity.py tests/test_scheduler.py`. Приёмка — только явное подтверждение вызывает изменение в fake.
+- Проверь сценарии — FakeScheduler, отказ, отмена, ошибка доступа, изменённый путь, смена имени, повтор, отсутствие EXE, закрытие. Основной риск — ошибочное отображение желаемого времени как фактического. Дополнительно выполнить P07 из §8.2 в части этапа.
+- Выполни K + G и `python -m pytest -q tests/gui/test_gui_schedule.py tests/test_schedule_identity.py tests/test_scheduler.py`. Приёмка — только явное подтверждение вызывает изменение в fake. Доступны добавление и удаление времени, сохранение TOML не меняет задачу ОС.
 
 Работай только с временным профилем, mock API и Scheduler. Не меняй реальные конфиги, задачи, GUI_SPEC и чужие файлы. Без коммитов и публикации. Запиши команды, результаты и нерешённые риски в GUI_PROGRESS.md, отчитайся о diff и остановись. Перед продолжением рекомендован контроль D · Проследить от GUI до записи и восстановления, проверить секреты, конкуренцию, идентичность задач и отсутствие побочных эффектов.
 
