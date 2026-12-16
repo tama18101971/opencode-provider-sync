@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Local user OpenCode configurations and secrets (never commit real configs)
+opencode.json
+opencode.jsonc
+.opencode/
+.env
+.env.*
+*.key
+*.pem
+secrets/
+*.secret
+
+# Tool state, backups, cache and logs
+.openprovidersync/
+state/
+backups/
+cache/
+logs/
+*.bak
+*.bak.*
+*.log
+*.err.log
+last_target.json
+state-*.json
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+*~

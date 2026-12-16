@@ -1,0 +1,662 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import opencode_provider_sync.cli as cli
+import opencode_provider_sync.sync as sync
+from conftest import (
+    FakeClient,
+    IsolatedEnv,
+    make_endpoint,
+    make_endpoints,
+    make_model_info,
+)
+from opencode_provider_sync.api import normalize_endpoints_payload
+from opencode_provider_sync.backup import BackupManager
+from opencode_provider_sync.config import ConfigDocument
+from opencode_provider_sync.paths import AppPaths
+from opencode_provider_sync.scheduler import ScheduleResult
+from opencode_provider_sync.state import StateStore
+
+MODEL = "deepseek/test-model"
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="")
+
+
+def _read(path: Path) -> str:
+    return path.read_bytes().decode("utf-8")
+
+
+def _config(model: str = MODEL, extra: str = "") -> str:
+    return (
+        "{\n"
+        '  "$schema": "https://opencode.ai/config.json",\n'
+        f'  "model": "openrouter/{model}",\n'
+        '  "providers": {"acme": {"apiKey": "sk-acme-secret-123456"}},\n'
+        f"{extra}"
+        "}\n"
+    )
+
+
+def _endpoints(model: str = MODEL) -> list:
+    return make_endpoints(
+        model,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+        make_endpoint("together/fp8", "Together", prompt="0.000002", completion="0.000001"),
+    )
+
+
+def _patch_fake(monkeypatch: pytest.MonkeyPatch, fake: FakeClient) -> None:
+    monkeypatch.setattr(cli, "OpenRouterClient", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(sync, "OpenRouterClient", lambda *args, **kwargs: fake)
+
+
+def _variants(target: Path, model: str = MODEL) -> list[dict]:
+    doc = ConfigDocument.load(target)
+    models = doc.openrouter_models_v2()
+    value = models.get(model, {}).get("variants", [])
+    return list(value) if isinstance(value, list) else []
+
+
+def _state(env: IsolatedEnv, target: Path):
+    state, _ = StateStore(env.paths, target).load()
+    return state
+
+
+class FakeScheduler:
+    instances: list[FakeScheduler] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        FakeScheduler.instances.append(self)
+
+    def install(self, **kwargs: Any) -> ScheduleResult:
+        self.calls.append(("install", kwargs))
+        return ScheduleResult(
+            True, "fake", "install", f"Fake installed {kwargs['task_name']} at {kwargs['time']}"
+        )
+
+    def uninstall(self, **kwargs: Any) -> ScheduleResult:
+        self.calls.append(("uninstall", kwargs))
+        return ScheduleResult(True, "fake", "uninstall", f"Fake uninstalled {kwargs['task_name']}")
+
+    def status(self, **kwargs: Any) -> ScheduleResult:
+        self.calls.append(("status", kwargs))
+        return ScheduleResult(
+            True, "fake", "status", f"Fake schedule status for {kwargs['task_name']}"
+        )
+
+
+@pytest.fixture
+def env(isolated_env: IsolatedEnv) -> IsolatedEnv:
+    return isolated_env
+
+
+# --------------------------------------------------------------------------- #
+# Help / version / discover / validate
+# --------------------------------------------------------------------------- #
+def test_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--version"])
+    assert info.value.code == 0
+    assert "0.1.0" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as info2:
+        cli.main(["--help"])
+    assert info2.value.code == 0
+    help_text = capsys.readouterr().out
+    for command in (
+        "discover",
+        "list-models",
+        "list-providers",
+        "update",
+        "status",
+        "validate",
+        "backup",
+        "restore",
+        "install-schedule",
+        "uninstall-schedule",
+    ):
+        assert command in help_text
+
+
+def test_discover_outputs_paths_and_json(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    global_file = env.xdg / "opencode" / "opencode.jsonc"
+    _write(global_file, '{"model": "openrouter/a/b"}\n')
+    rc = cli.main(["discover"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Global configuration directory" in out
+    assert str(global_file) in out
+    assert "Selected target:" in out
+    rc2 = cli.main(["discover", "--json"])
+    assert rc2 == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["writable"][0]["path"] == str(global_file.absolute())
+    assert payload["default_new_path"]
+
+
+def test_discover_ambiguous_does_not_choose(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(env.xdg / "opencode" / "opencode.jsonc", "{}")
+    project_file = env.project / "opencode.jsonc"
+    _write(project_file, "{}")
+    assert cli.main(["discover"]) == 0
+    out = capsys.readouterr().out
+    assert "Refusing to choose silently" in out
+    assert cli.main(["discover", "--config", str(project_file)]) == 0
+    out2 = capsys.readouterr().out
+    assert f"Selected target: {project_file.absolute()}" in out2
+
+
+def test_validate_command(env: IsolatedEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, '{\n  // c\n  "model": "openrouter/a/b",\n}\n')
+    assert cli.main(["validate", "--config", str(target)]) == 0
+    assert "OK:" in capsys.readouterr().out
+
+    _write(target, '{"providers": {')
+    assert cli.main(["validate", "--config", str(target)]) == 1
+    assert "INVALID" in capsys.readouterr().err
+
+    _write(target, '{"providers": {"openrouter": {"models": {"a/b": {"variants": {}}}}}}')
+    assert cli.main(["validate", "--config", str(target)]) == 1
+    assert "variants must be an array" in capsys.readouterr().err
+
+    missing = env.project / "missing.jsonc"
+    assert cli.main(["validate", "--config", str(missing)]) == 1
+    assert "not found" in capsys.readouterr().err
+
+    # Legacy provider variants produce a warning but remain valid.
+    _write(
+        target,
+        '{"provider": {"openrouter": {"models": {"a/b": {"variants": {"Old": {"provider": {"only": ["x"]}}}}}}}}',
+    )
+    assert cli.main(["validate", "--config", str(target)]) == 0
+    out = capsys.readouterr().out
+    assert "OK:" in out and "legacy" in out.lower()
+
+
+# --------------------------------------------------------------------------- #
+# list-models / list-providers
+# --------------------------------------------------------------------------- #
+def test_list_models_filters_json_and_stale_warning(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    free = make_model_info("meta/free-model", prompt="0", completion="0")
+    paid = make_model_info("deepseek/paid-model", prompt="0.000001", completion="0.000002")
+    fake = FakeClient(models=[free, paid])
+    _patch_fake(monkeypatch, fake)
+    assert cli.main(["list-models"]) == 0
+    out = capsys.readouterr().out
+    assert "meta/free-model" in out and "deepseek/paid-model" in out
+    assert cli.main(["list-models", "--free-only"]) == 0
+    out2 = capsys.readouterr().out
+    assert "meta/free-model" in out2 and "deepseek/paid-model" not in out2
+    assert cli.main(["list-models", "--exclude-model", "meta/*"]) == 0
+    out3 = capsys.readouterr().out
+    assert "meta/free-model" not in out3 and "deepseek/paid-model" in out3
+    assert cli.main(["list-models", "--json", "--free-only"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data[0]["id"] == "meta/free-model" and data[0]["free"] is True
+    assert data[0]["prompt_price_per_million"] == "0"
+
+    stale = FakeClient(models=[free], source="cache-stale", warning="old")
+    _patch_fake(monkeypatch, stale)
+    assert cli.main(["list-models"]) == 0
+    captured = capsys.readouterr()
+    assert "stale" in captured.err.lower()
+
+
+def test_list_providers_table_json_sort_and_filters(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = FakeClient({MODEL: _endpoints()})
+    _patch_fake(monkeypatch, fake)
+    assert cli.main(["list-providers", "--model", MODEL]) == 0
+    out = capsys.readouterr().out
+    assert MODEL in out
+    assert "Provider: Venice" in out and "Provider: Together" in out
+    assert "venice/fp8" in out and "Est $10000in/2000out" in out
+    lines = [line for line in out.splitlines() if "Provider: " in line]
+    assert "Provider: Venice" in lines[0] and "Provider: Together" in lines[1]
+
+    assert cli.main(["list-providers", "--model", MODEL, "--sort", "output"]) == 0
+    out2 = capsys.readouterr().out
+    rows = [line for line in out2.splitlines() if "Provider: " in line]
+    assert "Provider: Together" in rows[0] and "Provider: Venice" in rows[1]
+
+    assert cli.main(["list-providers", "--model", MODEL, "--exclude-provider", "together"]) == 0
+    out3 = capsys.readouterr().out
+    assert "Provider: Venice" in out3 and "Provider: Together" not in out3
+
+    assert cli.main(["list-providers", "--model", MODEL, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[0]["model"] == MODEL
+    assert {p["tag"] for p in payload[0]["providers"]} == {"venice/fp8", "together/fp8"}
+    assert payload[0]["providers"][0]["estimated_request_cost_usd"]
+
+
+def test_list_providers_filters_from_settings_and_errors(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings_file = env.root / "settings.toml"
+    settings_file.write_text(
+        "[filters]\nrequire_tools = true\nmax_output_price_per_million = 1.5\n",
+        encoding="utf-8",
+    )
+    endpoints = make_endpoints(
+        MODEL,
+        make_endpoint(
+            "a/p", "A", prompt="0.000001", completion="0.000001", supported_parameters=["tools"]
+        ),
+        make_endpoint(
+            "b/p", "B", prompt="0.000001", completion="0.000001", supported_parameters=[]
+        ),
+        make_endpoint(
+            "c/p", "C", prompt="0.000001", completion="0.000003", supported_parameters=["tools"]
+        ),
+    )
+    _patch_fake(monkeypatch, FakeClient({MODEL: endpoints}))
+    assert (
+        cli.main(["list-providers", "--model", MODEL, "--settings", str(settings_file), "--json"])
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert [p["tag"] for p in payload[0]["providers"]] == ["a/p"]
+
+    assert cli.main(["list-providers", "--model", "bad/id/extra"]) == 1
+    assert "error:" in capsys.readouterr().err
+
+    _patch_fake(monkeypatch, FakeClient({MODEL: RuntimeError("unexpected")}))
+    # Tool errors are handled; unknown exceptions are not swallowed by CLI.
+    with pytest.raises(RuntimeError):
+        cli.main(["list-providers", "--model", MODEL])
+
+    from opencode_provider_sync.errors import NetworkError
+
+    _patch_fake(monkeypatch, FakeClient({MODEL: NetworkError("no network")}))
+    assert cli.main(["list-providers", "--model", MODEL]) == 1
+    assert "no network" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# update
+# --------------------------------------------------------------------------- #
+def test_update_dry_run_diff_and_no_yes_refusal(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config(
+        extra='  "providers_extra": {"headers": {"Authorization": "Bearer header-secret-abcdef"}},\n'
+    )
+    _write(target, original)
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert cli.main(["update", "--config", str(target), "--dry-run", "--diff", "--verbose"]) == 0
+    captured = capsys.readouterr()
+    assert "Provider: Venice" in captured.out
+    assert "Dry run: no files were modified." in captured.out
+    assert _read(target) == original
+    assert not env.paths.state_dir.exists()
+    assert not env.paths.backup_dir.exists()
+    assert not env.paths.cache_dir.exists()
+    combined = captured.out + captured.err
+    assert "sk-acme-secret-123456" not in combined
+    assert "header-secret-abcdef" not in combined
+
+    # Non-interactive without --yes refuses before network/writes.
+    assert cli.main(["update", "--config", str(target)]) == 1
+    err = capsys.readouterr().err
+    assert "--yes" in err
+    assert _read(target) == original
+
+
+def test_update_yes_idempotent_status_and_saved_target(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    FakeScheduler.instances.clear()
+    monkeypatch.setattr(cli, "Scheduler", FakeScheduler)
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "Model deepseek/test-model: +3 variant(s)" in out
+    assert "Updated" in out and "Backup:" in out
+    assert [v["id"] for v in _variants(target)] == [
+        "Provider: Venice",
+        "Provider: Together",
+        "Provider: Auto (OpenRouter)",
+    ]
+    state = _state(env, target)
+    assert MODEL in state.models
+    backups = BackupManager(env.paths.backups_dir_for_target(target)).list_backups()
+    assert len(backups) == 1
+    config_after = _read(target)
+
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+    out2 = capsys.readouterr().out
+    assert "No changes" in out2
+    assert _read(target) == config_after
+    assert len(BackupManager(env.paths.backups_dir_for_target(target)).list_backups()) == 1
+
+    # status uses FakeScheduler and reports details without hitting network.
+    assert cli.main(["status", "--config", str(target)]) == 0
+    status_out = capsys.readouterr().out
+    assert "Target:" in status_out
+    assert "Configuration: valid JSONC" in status_out
+    assert "Ownership state: 1 model(s), 3 managed variant record(s)" in status_out
+    assert "Backups: 1" in status_out
+    assert "Fake schedule status" in status_out
+
+    # With global + project configs and a saved target, update uses the saved target.
+    _write(env.xdg / "opencode" / "opencode.jsonc", '{"theme": "global"}\n')
+    assert cli.main(["update", "--yes"]) == 0
+    saved_out = capsys.readouterr().out
+    assert "No changes" in saved_out or "Updated" in saved_out
+    # Ambiguous target without saved state would fail; test with a fresh app home for ambiguity.
+    env2 = AppPaths.resolve(env=env.env, platform="win32")
+    assert env2.state_dir.exists()
+
+
+def test_update_model_free_only_excludes_and_ambiguous_target(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = "qwen/test-model-2"
+    target = env.project / "opencode.jsonc"
+    text = (
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{}},\n'
+        f'    "{other}": {{}}\n'
+        "  }}}\n"
+        "}\n"
+    )
+    _write(target, text)
+    fake = FakeClient(
+        {MODEL: _endpoints(MODEL), other: _endpoints(other)},
+        models=[
+            make_model_info(MODEL, prompt="0", completion="0"),
+            make_model_info(other, prompt="0.000001", completion="0.000002"),
+        ],
+    )
+    _patch_fake(monkeypatch, fake)
+    assert cli.main(["update", "--config", str(target), "--free-only", "--yes"]) == 0
+    assert _variants(target, MODEL) and _variants(target, other) == []
+    assert fake.endpoint_calls == [MODEL]
+
+    assert cli.main(["update", "--config", str(target), "--model", other, "--yes"]) == 0
+    assert _variants(target, other)
+    assert cli.main(["update", "--config", str(target), "--model", "missing/model", "--yes"]) == 1
+    assert "not configured" in capsys.readouterr().err
+    assert (
+        cli.main(
+            [
+                "update",
+                "--config",
+                str(target),
+                "--model",
+                "missing/model",
+                "--add-missing",
+                "--yes",
+            ]
+        )
+        == 0
+    )
+
+    # Ambiguous discovery (global + project, no saved target) refuses to choose.
+    env.paths.last_target_file.unlink(missing_ok=True)
+    _write(env.xdg / "opencode" / "opencode.jsonc", '{"model": "openrouter/a/b"}\n')
+    assert cli.main(["update", "--yes"]) == 1
+    assert "Refusing to choose silently" in capsys.readouterr().err
+    # Explicit --config resolves the ambiguity.
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+
+
+def test_update_offline_stale_cache_requires_explicit_permission(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+    capsys.readouterr()
+    before = _read(target)
+
+    # Put a STALE cache entry for endpoints with only one provider (would remove variants if used).
+    cache_dir = env.paths.cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    normalized = normalize_endpoints_payload(
+        {
+            "data": {
+                "id": MODEL,
+                "endpoints": [
+                    make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002")
+                ],
+            }
+        },
+        MODEL,
+    )
+    key = f"endpoints:{MODEL}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    (cache_dir / f"{digest}.json").write_text(
+        json.dumps(
+            {"schema": 1, "key": key, "fetched_at": time.time() - 10 * 3600, "data": normalized}
+        ),
+        encoding="utf-8",
+    )
+    # Real client (not patched) in offline mode: stale cache is not allowed for updates.
+    monkeypatch.undo()
+    # monkeypatch.undo also reverts env; restore env/chdir via isolated env values
+    import os
+
+    for k, v in env.env.items():
+        os.environ[k] = v
+    os.chdir(env.project)
+    assert cli.main(["update", "--config", str(target), "--yes", "--offline"]) == 1
+    assert _read(target) == before
+    err = capsys.readouterr().err
+    assert "stale" in err.lower() or "Stale" in err
+
+    assert (
+        cli.main(["update", "--config", str(target), "--yes", "--offline", "--allow-stale-cache"])
+        == 0
+    )
+    after = _variants(target)
+    assert [v["id"] for v in after] == [
+        "Provider: Auto (OpenRouter)"
+    ] or "Provider: Together" not in [v["id"] for v in after]
+    assert _read(target) != before
+
+
+def test_update_schedule_mocked_and_confirmation(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    FakeScheduler.instances.clear()
+    monkeypatch.setattr(cli, "Scheduler", FakeScheduler)
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    # Non-interactive install/uninstall without --yes refuses and never touches scheduler.
+    assert cli.main(["install-schedule", "--config", str(target)]) == 1
+    assert "--yes" in capsys.readouterr().err
+    assert all(instance.calls == [] for instance in FakeScheduler.instances)
+
+    assert cli.main(["install-schedule", "--config", str(target), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Fake installed" in out
+    inst = FakeScheduler.instances[-1].calls[-1]
+    assert inst[0] == "install"
+    assert inst[1]["dry_run"] is True
+    assert inst[1]["time"] == "08:00"
+    assert inst[1]["task_name"] == "OpenCodeProviderSync"
+    command = inst[1]["command"]
+    assert "update" in command and "--yes" in command and "--config" in command
+    assert str(target.absolute()) in command
+
+    assert cli.main(["install-schedule", "--config", str(target), "--yes", "--time", "09:15"]) == 0
+    inst2 = FakeScheduler.instances[-1].calls[-1]
+    assert inst2[1]["time"] == "09:15" and inst2[1]["dry_run"] is False
+    capsys.readouterr()
+
+    assert (
+        cli.main(["install-schedule", "--config", str(target), "--time", "99:99", "--dry-run"]) == 1
+    )
+    assert "HH:MM" in capsys.readouterr().err
+
+    assert cli.main(["uninstall-schedule"]) == 1
+    assert "--yes" in capsys.readouterr().err
+    assert cli.main(["uninstall-schedule", "--yes", "--dry-run"]) == 0
+    un = FakeScheduler.instances[-1].calls[-1]
+    assert un[0] == "uninstall" and un[1]["dry_run"] is True
+
+
+def test_settings_file_config_path_and_exit_codes(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    settings_file = env.root / "my-settings.toml"
+    settings_file.write_text(
+        f'config_path = "{target.as_posix()}"\n'
+        'sort = "name"\n'
+        "min_providers = 1\n"
+        "[backups]\nkeep = 2\n"
+        "[routing]\ninclude_auto_variant = false\n",
+        encoding="utf-8",
+    )
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert cli.main(["update", "--settings", str(settings_file), "--yes"]) == 0
+    assert [v["id"] for v in _variants(target)] == ["Provider: Together", "Provider: Venice"]
+    assert cli.main(["update", "--settings", str(env.root / "missing.toml"), "--yes"]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# backup / restore
+# --------------------------------------------------------------------------- #
+def test_backup_and_restore_commands(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    # No backups yet.
+    assert cli.main(["backup", "--config", str(target), "--list"]) == 0
+    assert "No backups found" in capsys.readouterr().out
+
+    # Update creates pre-update backup of original.
+    assert cli.main(["update", "--config", str(target), "--yes"]) == 0
+    capsys.readouterr()
+    updated = _read(target)
+    manager = BackupManager(env.paths.backups_dir_for_target(target))
+    backups = manager.list_backups()
+    assert len(backups) == 1
+    assert backups[0].path.read_bytes() == original.encode("utf-8")
+
+    # Manual backup of current updated config; repeat is deduped.
+    assert cli.main(["backup", "--config", str(target)]) == 0
+    out = capsys.readouterr().out
+    assert "Created backup" in out
+    assert cli.main(["backup", "--config", str(target)]) == 0
+    assert "No new backup created" in capsys.readouterr().out
+    backups = manager.list_backups()
+    assert len(backups) == 2
+    assert cli.main(["backup", "--config", str(target), "--list"]) == 0
+    list_out = capsys.readouterr().out
+    assert backups[0].name in list_out
+    assert cli.main(["restore", "--config", str(target), "--list"]) == 0
+    assert "Name" in capsys.readouterr().out
+
+    # Restore newest backup (currently updated config) is a no-op.
+    assert cli.main(["restore", "--config", str(target), "--latest", "--yes"]) == 0
+    assert "already matches" in capsys.readouterr().out
+    assert _read(target) == updated
+
+    # Dry run restore of pre-update backup does not write.
+    assert (
+        cli.main(["restore", "--config", str(target), backups[1].name, "--dry-run", "--diff"]) == 0
+    )
+    dry_out = capsys.readouterr().out
+    assert "Dry run" in dry_out
+    assert _read(target) == updated
+
+    # Non-interactive restore without --yes refuses.
+    assert cli.main(["restore", "--config", str(target), backups[1].name]) == 1
+    assert "--yes" in capsys.readouterr().err
+    assert _read(target) == updated
+
+    # Restore pre-update backup; creates safety backup of current config; restores old state.
+    assert cli.main(["restore", "--config", str(target), backups[1].name, "--yes"]) == 0
+    restore_out = capsys.readouterr().out
+    assert "Restored backup" in restore_out and "Safety backup" in restore_out
+    assert _read(target) == original
+    state = _state(env, target)
+    assert state.models == {}
+
+    # Corrupt backup integrity check aborts without touching config.
+    corrupted = manager.list_backups()[0]
+    original_bytes = corrupted.path.read_bytes()
+    corrupted.path.write_bytes(b'{"corrupted": true}')
+    before = _read(target)
+    assert cli.main(["restore", "--config", str(target), corrupted.name, "--yes"]) == 1
+    assert "integrity" in capsys.readouterr().err.lower()
+    assert _read(target) == before
+    corrupted.path.write_bytes(original_bytes)
+
+    # Unknown backup / missing backup / no backups.
+    assert cli.main(["restore", "--config", str(target), "does-not-exist", "--yes"]) == 1
+    assert "not found" in capsys.readouterr().err.lower()
+
+
+def test_restore_with_invalid_backup_content_and_no_backups(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    assert cli.main(["restore", "--config", str(target), "--yes", "--latest"]) in (0, 1)
+    err = capsys.readouterr().err
+    assert "No backups" in err or "error" in err.lower()
+    manager = BackupManager(env.paths.backups_dir_for_target(target))
+    info, _ = manager.create(b'{"broken": ', target_path=str(target), reason="manual")
+    before = _read(target)
+    assert cli.main(["restore", "--config", str(target), info.name, "--yes"]) == 1
+    assert "valid" in capsys.readouterr().err.lower()
+    assert _read(target) == before
+    assert cli.main(["backup", "--config", str(target), "--list"]) == 0
+    assert info.name in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# offline / no-cache CLI smoke with real client
+# --------------------------------------------------------------------------- #
+def test_global_flags_accepted_before_subcommand(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    assert cli.main(["--config", str(target), "--yes", "--quiet", "update"]) == 0
+    assert _variants(target)
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_offline_without_cache_fails_cleanly(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["list-models", "--offline"]) == 1
+    assert "offline" in capsys.readouterr().err.lower()
+    assert cli.main(["list-providers", "--model", MODEL, "--offline", "--no-cache"]) == 1
+    assert "offline" in capsys.readouterr().err.lower()

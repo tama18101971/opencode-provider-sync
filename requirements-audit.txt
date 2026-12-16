@@ -1,0 +1,4 @@
+# Runtime dependencies of opencode-provider-sync that are not in the standard library.
+# On Python 3.11+ this list is empty (tomllib is part of the standard library).
+# Used by the CI dependency-audit job (pip-audit).
+tomli>=2.0.1; python_version < "3.11"

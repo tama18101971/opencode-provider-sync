@@ -1,0 +1,330 @@
+"""Ownership state, last-target memory and cross-platform file locking.
+
+State lives outside the OpenCode configuration so no unsupported fields are
+written into ``opencode.json(c)``. Without a matching snapshot in the state file
+an existing variant is always considered user-owned and is never overwritten.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .errors import LockError, StateError
+from .paths import AppPaths, normalize_target_path, target_id
+
+STATE_SCHEMA = 1
+
+
+@dataclass
+class VariantRecord:
+    tag: str | None
+    provider_name: str | None
+    spec: dict[str, Any]
+
+    def to_json(self) -> dict[str, Any]:
+        return {"tag": self.tag, "provider_name": self.provider_name, "spec": self.spec}
+
+    @classmethod
+    def from_json(cls, data: Any) -> VariantRecord | None:
+        if not isinstance(data, dict) or not isinstance(data.get("spec"), dict):
+            return None
+        tag = data.get("tag") if isinstance(data.get("tag"), str) else None
+        provider_name = (
+            data.get("provider_name") if isinstance(data.get("provider_name"), str) else None
+        )
+        return cls(tag=tag, provider_name=provider_name, spec=data["spec"])
+
+
+@dataclass
+class ModelRecord:
+    api_model_id: str
+    variants: dict[str, VariantRecord] = field(default_factory=dict)
+    created_model_entry: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "api_model_id": self.api_model_id,
+            "created_model_entry": self.created_model_entry,
+            "variants": {vid: rec.to_json() for vid, rec in self.variants.items()},
+        }
+
+    @classmethod
+    def from_json(cls, data: Any) -> ModelRecord | None:
+        if not isinstance(data, dict) or not isinstance(data.get("variants"), dict):
+            return None
+        raw_api_model_id = data.get("api_model_id")
+        api_model_id: str = raw_api_model_id if isinstance(raw_api_model_id, str) else ""
+        variants: dict[str, VariantRecord] = {}
+        for variant_id, raw in data["variants"].items():
+            if not isinstance(variant_id, str):
+                continue
+            rec = VariantRecord.from_json(raw)
+            if rec is not None:
+                variants[variant_id] = rec
+        return cls(
+            api_model_id=api_model_id,
+            variants=variants,
+            created_model_entry=bool(data.get("created_model_entry", False)),
+        )
+
+
+@dataclass
+class TargetState:
+    target: str
+    models: dict[str, ModelRecord] = field(default_factory=dict)
+    updated_at: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema": STATE_SCHEMA,
+            "target": self.target,
+            "tool_version": __version__,
+            "updated_at": self.updated_at,
+            "models": {key: rec.to_json() for key, rec in self.models.items()},
+        }
+
+    def copy(self) -> TargetState:
+        copied_models: dict[str, ModelRecord] = {}
+        for key, record in self.models.items():
+            copied = ModelRecord.from_json(record.to_json())
+            if copied is not None:
+                copied_models[key] = copied
+        return TargetState(target=self.target, models=copied_models, updated_at=self.updated_at)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _atomic_write_json(path: Path, payload: Any, *, private: bool = True) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        encoded = (
+            json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if private and os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_path, path)
+            tmp_path = ""
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    except OSError as exc:
+        raise StateError(f"Cannot write state file {path}: {exc}") from None
+
+
+class StateStore:
+    def __init__(self, paths: AppPaths, target: str | os.PathLike[str]) -> None:
+        self.paths = paths
+        self.target = os.path.abspath(os.path.expanduser(os.fspath(target)))
+        self.path = paths.state_file_for_target(self.target)
+
+    def load(self) -> tuple[TargetState, list[str]]:
+        warnings: list[str] = []
+        if not self.path.exists():
+            return TargetState(target=self.target), warnings
+        try:
+            if self.path.stat().st_size > 10 * 1024 * 1024:
+                raise ValueError("state file is too large")
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            warnings.append(
+                f"Ownership state {self.path.name} is unreadable ({exc}); "
+                "existing variants are treated as user-owned"
+            )
+            return TargetState(target=self.target), warnings
+        if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA:
+            warnings.append(
+                f"Ownership state {self.path.name} has an unsupported format; "
+                "existing variants are treated as user-owned"
+            )
+            return TargetState(target=self.target), warnings
+        stored_target = data.get("target")
+        if isinstance(stored_target, str) and normalize_target_path(
+            stored_target
+        ) != normalize_target_path(self.target):
+            warnings.append("Ownership state belongs to a different target path; ignoring it")
+            return TargetState(target=self.target), warnings
+        models_raw = data.get("models")
+        if not isinstance(models_raw, dict):
+            warnings.append("Ownership state has invalid models field; ignoring it")
+            return TargetState(target=self.target), warnings
+        models: dict[str, ModelRecord] = {}
+        for model_key, raw in models_raw.items():
+            if not isinstance(model_key, str):
+                continue
+            rec = ModelRecord.from_json(raw)
+            if rec is not None:
+                models[model_key] = rec
+        return (
+            TargetState(
+                target=self.target,
+                models=models,
+                updated_at=data.get("updated_at")
+                if isinstance(data.get("updated_at"), str)
+                else None,
+            ),
+            warnings,
+        )
+
+    def save(self, state: TargetState) -> None:
+        state.target = self.target
+        state.updated_at = _now_iso()
+        _atomic_write_json(self.path, state.to_json(), private=True)
+
+
+class LastTargetStore:
+    def __init__(self, paths: AppPaths) -> None:
+        self.path = paths.last_target_file
+
+    def load(self) -> str | None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        if isinstance(data, dict):
+            target = data.get("target")
+            if isinstance(target, str) and target.strip():
+                return target
+        return None
+
+    def save(self, target: str | os.PathLike[str]) -> None:
+        try:
+            _atomic_write_json(
+                self.path,
+                {"schema": 1, "target": os.path.abspath(os.path.expanduser(os.fspath(target)))},
+                private=True,
+            )
+        except StateError:
+            # Remembering the last target is a convenience, not critical.
+            return
+
+
+class FileLock:
+    """Advisory inter-process lock file.
+
+    Windows: ``msvcrt.locking`` on one byte; POSIX: ``fcntl.flock``.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        timeout: float = 10.0,
+        poll_interval: float = 0.1,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.path = path
+        self.timeout = max(0.0, float(timeout))
+        self.poll_interval = max(0.01, float(poll_interval))
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._handle: Any = None
+        self._locked = False
+
+    def acquire(self) -> None:
+        if self._locked:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise LockError(f"Cannot create lock directory {self.path.parent}: {exc}") from None
+        try:
+            handle = open(self.path, "a+b")
+        except OSError as exc:
+            raise LockError(f"Cannot open lock file {self.path}: {exc}") from None
+        deadline = self._monotonic() + self.timeout
+        while True:
+            try:
+                self._try_lock(handle)
+                self._handle = handle
+                self._locked = True
+                return
+            except OSError:
+                if self._monotonic() >= deadline:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                    raise LockError(
+                        f"Another opencode-provider-sync instance is already updating this configuration "
+                        f"(lock timeout {self.timeout:.1f}s)"
+                    ) from None
+                self._sleep(self.poll_interval)
+
+    @staticmethod
+    def _try_lock(handle: Any) -> None:
+        if sys.platform.startswith("win"):
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def release(self) -> None:
+        if not self._locked or self._handle is None:
+            return
+        try:
+            if sys.platform.startswith("win"):
+                import msvcrt
+
+                self._handle.seek(0)
+                try:
+                    msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._handle = None
+            self._locked = False
+
+    def __enter__(self) -> FileLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def state_target_id(target: str | os.PathLike[str]) -> str:
+    return target_id(target)

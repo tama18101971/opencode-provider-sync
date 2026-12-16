@@ -1,0 +1,930 @@
+"""Command line interface for opencode-provider-sync."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from . import TOOL_NAME, __version__
+from .api import OpenRouterClient, validate_model_id
+from .backup import BackupInfo, BackupManager
+from .cache import ApiCache
+from .config import (
+    ConfigDocument,
+    check_config_structure,
+    detect_codec,
+)
+from .discovery import DiscoveryResult, choose_write_target, discover_configs
+from .errors import (
+    BackupError,
+    ConfigError,
+    StateError,
+    ToolError,
+)
+from .logging_utils import redact_secrets_text, setup_logging
+from .paths import AppPaths
+from .providers import (
+    ModelInfo,
+    filter_endpoints,
+    format_price_per_million,
+    format_usd,
+    sort_endpoints,
+    typical_request_cost,
+)
+from .scheduler import Scheduler, build_scheduled_command, validate_time
+from .settings import Settings, load_settings
+from .state import FileLock, StateStore
+from .sync import UpdateOptions, make_redacted_diff, run_update
+from .transaction import atomic_write_bytes, take_snapshot
+from .variants import build_variant_specs
+
+_LOGGER = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Argument parser
+# --------------------------------------------------------------------------- #
+def _add_common(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
+    def default(value: Any) -> Any:
+        return argparse.SUPPRESS if suppress else value
+
+    parser.add_argument(
+        "--config", default=default(None), help="Path to OpenCode configuration file"
+    )
+    parser.add_argument("--settings", default=default(None), help="Path to tool TOML settings file")
+    parser.add_argument(
+        "--sort",
+        choices=("name", "input", "output", "request_cost", "priority"),
+        default=default(None),
+        help="Provider sort order (default from settings: request_cost)",
+    )
+    parser.add_argument(
+        "--exclude-provider",
+        action="append",
+        default=default([]),
+        metavar="PATTERN",
+        help="Exclude provider by name or endpoint tag slug (repeatable)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=default(False),
+        help="Show plan without changing config, backups, state or cache",
+    )
+    parser.add_argument(
+        "--diff",
+        action="store_true",
+        default=default(False),
+        help="Show redacted unified diff of configuration changes",
+    )
+    parser.add_argument(
+        "--allow-stale-cache",
+        action="store_true",
+        default=default(False),
+        help="Explicitly allow stale cache to be used for updates (including removals)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        default=default(False),
+        help="Do not use the network; use only cached API data",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        default=default(False),
+        help="Disable reading and writing the API cache",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        default=default(False),
+        help="Assume yes for confirmations (required in non-interactive mode)",
+    )
+    parser.add_argument(
+        "--verbose", action="store_true", default=default(False), help="Verbose logging"
+    )
+    parser.add_argument(
+        "--quiet", action="store_true", default=default(False), help="Quiet normal output"
+    )
+    parser.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=default(None),
+        metavar="SECONDS",
+        help="Seconds to wait for another running instance",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description="Safely manage OpenRouter provider-choice variants in OpenCode configuration.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    _add_common(parser, suppress=False)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    p_discover = sub.add_parser("discover", help="Discover OpenCode configuration files and target")
+    _add_common(p_discover, suppress=True)
+    p_discover.add_argument("--json", action="store_true", help="Print discovery result as JSON")
+    p_discover.set_defaults(func=cmd_discover)
+
+    p_list_models = sub.add_parser(
+        "list-models", help="List OpenRouter models from public API/cache"
+    )
+    _add_common(p_list_models, suppress=True)
+    p_list_models.add_argument("--free-only", action="store_true", help="Only show free models")
+    p_list_models.add_argument(
+        "--exclude-model",
+        action="append",
+        default=[],
+        metavar="MODEL",
+        help="Exclude model id/pattern (repeatable)",
+    )
+    p_list_models.add_argument("--json", action="store_true", help="Print as JSON")
+    p_list_models.set_defaults(func=cmd_list_models)
+
+    p_list_providers = sub.add_parser("list-providers", help="List providers/endpoints for a model")
+    _add_common(p_list_providers, suppress=True)
+    p_list_providers.add_argument(
+        "--model",
+        action="append",
+        required=True,
+        metavar="MODEL",
+        help="OpenRouter model id (author/model), repeatable",
+    )
+    p_list_providers.add_argument("--json", action="store_true", help="Print as JSON")
+    p_list_providers.set_defaults(func=cmd_list_providers)
+
+    p_update = sub.add_parser("update", help="Update managed provider variants in OpenCode config")
+    _add_common(p_update, suppress=True)
+    p_update.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="MODEL",
+        help="Update only this OpenRouter model (repeatable)",
+    )
+    p_update.add_argument(
+        "--free-only", action="store_true", help="Update only free OpenRouter models"
+    )
+    p_update.add_argument(
+        "--exclude-model",
+        action="append",
+        default=[],
+        metavar="MODEL",
+        help="Exclude model id/pattern (repeatable)",
+    )
+    p_update.add_argument(
+        "--add-missing",
+        action="store_true",
+        help="Allow adding explicitly selected models that are not configured yet",
+    )
+    p_update.set_defaults(func=cmd_update)
+
+    p_status = sub.add_parser(
+        "status", help="Show target config, ownership, backup, cache and schedule status"
+    )
+    _add_common(p_status, suppress=True)
+    p_status.set_defaults(func=cmd_status)
+
+    p_validate = sub.add_parser("validate", help="Validate the target OpenCode configuration")
+    _add_common(p_validate, suppress=True)
+    p_validate.set_defaults(func=cmd_validate)
+
+    p_backup = sub.add_parser("backup", help="Create or list configuration backups")
+    _add_common(p_backup, suppress=True)
+    p_backup.add_argument(
+        "--list", action="store_true", dest="list_backups", help="List available backups"
+    )
+    p_backup.set_defaults(func=cmd_backup)
+
+    p_restore = sub.add_parser("restore", help="Restore a configuration backup")
+    _add_common(p_restore, suppress=True)
+    p_restore.add_argument("backup", nargs="?", help="Backup file name or stem to restore")
+    p_restore.add_argument(
+        "--list", action="store_true", dest="list_backups", help="List available backups"
+    )
+    p_restore.add_argument("--latest", action="store_true", help="Restore the newest backup")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_install = sub.add_parser("install-schedule", help="Install optional daily scheduled update")
+    _add_common(p_install, suppress=True)
+    p_install.add_argument(
+        "--time", default=None, metavar="HH:MM", help="Local time (default 08:00)"
+    )
+    p_install.add_argument("--task-name", default=None, help="Scheduled task name")
+    p_install.set_defaults(func=cmd_install_schedule)
+
+    p_uninstall = sub.add_parser("uninstall-schedule", help="Remove scheduled update")
+    _add_common(p_uninstall, suppress=True)
+    p_uninstall.add_argument("--task-name", default=None, help="Scheduled task name")
+    p_uninstall.set_defaults(func=cmd_uninstall_schedule)
+    return parser
+
+
+# --------------------------------------------------------------------------- #
+# Shared helpers
+# --------------------------------------------------------------------------- #
+def _emit(args: argparse.Namespace) -> Any:
+    if getattr(args, "quiet", False):
+        return lambda _message: None
+    return print
+
+
+def _load(args: argparse.Namespace, paths: AppPaths) -> tuple[Settings, logging.Logger]:
+    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+    settings = load_settings(settings_path, paths=paths, explicit=settings_path is not None)
+    logger = setup_logging(
+        settings,
+        verbose=getattr(args, "verbose", False),
+        quiet=getattr(args, "quiet", False),
+        dry_run=getattr(args, "dry_run", False),
+    )
+    return settings, logger
+
+
+def _apply_common_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
+    updates: dict[str, Any] = {}
+    if getattr(args, "sort", None):
+        updates["sort"] = args.sort
+    cli_excludes = list(getattr(args, "exclude_provider", []) or [])
+    if cli_excludes and getattr(args, "command", "") in ("update", "list-providers"):
+        updates["exclude_providers"] = list(settings.exclude_providers) + cli_excludes
+    if getattr(args, "lock_timeout", None) is not None:
+        updates["lock_timeout_seconds"] = float(args.lock_timeout)
+    return replace(settings, **updates) if updates else settings
+
+
+def _make_client(
+    args: argparse.Namespace,
+    settings: Settings,
+    paths: AppPaths,
+    logger: logging.Logger,
+    *,
+    dry_run: bool = False,
+) -> OpenRouterClient:
+    no_cache = bool(getattr(args, "no_cache", False))
+    cache = ApiCache(
+        paths.cache_dir,
+        ttl_seconds=settings.cache.ttl_seconds,
+        enabled=settings.cache.enabled and not no_cache,
+        logger=logger,
+    )
+    return OpenRouterClient(
+        settings,
+        cache,
+        offline=bool(getattr(args, "offline", False)),
+        no_cache=no_cache or not settings.cache.enabled,
+        dry_run=dry_run or bool(getattr(args, "dry_run", False)),
+        logger=logger,
+    )
+
+
+def _select_target(
+    args: argparse.Namespace,
+    settings: Settings,
+    paths: AppPaths,
+    *,
+    allow_prompt: bool = True,
+) -> tuple[Path, str, DiscoveryResult]:
+    discovery = discover_configs(paths=paths)
+    interactive = allow_prompt and sys.stdin.isatty() and not bool(getattr(args, "yes", False))
+    target, source = choose_write_target(
+        discovery,
+        cli_config=getattr(args, "config", None),
+        settings_config=settings.resolved_config_path(),
+        interactive=interactive,
+        print_fn=print,
+    )
+    return target, source, discovery
+
+
+def _backup_manager(settings: Settings, paths: AppPaths, target: Path) -> BackupManager:
+    backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
+    return BackupManager(backup_dir, keep=settings.backups.keep)
+
+
+def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for index, value in enumerate(row):
+            if index < len(widths):
+                widths[index] = max(widths[index], len(value))
+    print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip())
+    for row in rows:
+        print("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(row)).rstrip())
+
+
+def _print_backups(backups: Sequence[BackupInfo]) -> None:
+    if not backups:
+        print("No backups found.")
+        return
+    rows = [
+        [
+            info.name,
+            info.created_at,
+            str(info.size),
+            info.sha256[:12],
+            info.reason,
+        ]
+        for info in backups
+    ]
+    _print_table(["Name", "Created", "Bytes", "SHA-256", "Reason"], rows)
+
+
+def _validate_and_decode_backup(target: Path, backup_bytes: bytes) -> tuple[ConfigDocument, str]:
+    encoding = detect_codec(backup_bytes)
+    try:
+        text = backup_bytes.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise BackupError(f"Backup cannot be decoded: {exc}") from None
+    try:
+        doc = ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
+    except ConfigError as exc:
+        raise BackupError(f"Backup is not a valid OpenCode configuration: {exc}") from None
+    return doc, text
+
+
+def _model_excluded_by(args: argparse.Namespace, settings: Settings, model: ModelInfo) -> bool:
+    import fnmatch
+
+    patterns = list(settings.exclude_models) + list(getattr(args, "exclude_model", []) or [])
+    for pattern in patterns:
+        needle = pattern.strip().casefold()
+        if not needle:
+            continue
+        value = model.id.casefold()
+        if needle == value or (
+            any(c in needle for c in "*?[") and fnmatch.fnmatchcase(value, needle)
+        ):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+def cmd_discover(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    discovery = discover_configs(paths=paths)
+    if getattr(args, "json", False):
+        print(json.dumps(discovery.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    print(f"Working directory: {discovery.cwd}")
+    print(f"Global configuration directory: {discovery.global_dir}")
+    print("Configuration sources (OpenCode load order, lowest to highest precedence):")
+    if not discovery.candidates:
+        print("  (no configuration files found)")
+    for candidate in discovery.candidates:
+        writable = "writable" if candidate.writable else "read-only"
+        state = "exists" if candidate.exists else "missing"
+        extra = f" [{candidate.read_only_reason}]" if candidate.read_only_reason else ""
+        note = f" ({candidate.note})" if candidate.note else ""
+        print(
+            f"  [{candidate.kind}, {writable}, {state}, precedence {candidate.precedence}] "
+            f"{candidate.path} <- {candidate.source}{extra}{note}"
+        )
+    for note in discovery.notes:
+        print(f"Note: {note}")
+    if discovery.saved_target:
+        print(f"Saved target from previous runs: {discovery.saved_target}")
+    if discovery.default_new_path:
+        print(f"Default new global config path: {discovery.default_new_path}")
+    try:
+        target, source = choose_write_target(
+            discovery,
+            cli_config=getattr(args, "config", None),
+            settings_config=settings.resolved_config_path(),
+            interactive=False,
+            allow_prompt=False,
+        )
+        print(f"Selected target: {target} ({source})")
+    except ToolError as exc:
+        print(f"Target selection: {exc}")
+    return 0
+
+
+def cmd_list_models(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    client = _make_client(args, settings, paths, logger, dry_run=bool(args.dry_run))
+    result = client.get_models(allow_stale=True)
+    if result.source == "cache-stale":
+        logger.warning("Using stale cached model list")
+    models = [
+        model
+        for model in result.data
+        if not _model_excluded_by(args, settings, model)
+        and (not getattr(args, "free_only", False) or model.is_free)
+    ]
+    models.sort(key=lambda model: model.id.casefold())
+    if getattr(args, "json", False):
+        payload = [
+            {
+                "id": model.id,
+                "name": model.name,
+                "context_length": model.context_length,
+                "prompt_price_per_million": format_price_per_million(model.prompt_price),
+                "completion_price_per_million": format_price_per_million(model.completion_price),
+                "free": model.is_free,
+            }
+            for model in models
+        ]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    _emit(args)(f"OpenRouter models ({len(models)}, source: {result.source}):")
+    if not models:
+        _emit(args)("No models matched the filters.")
+        return 0
+    if getattr(args, "quiet", False):
+        return 0
+    rows = [
+        [
+            model.id,
+            "yes" if model.is_free else "no",
+            "-" if model.context_length is None else str(model.context_length),
+            format_price_per_million(model.prompt_price),
+            format_price_per_million(model.completion_price),
+            model.name,
+        ]
+        for model in models
+    ]
+    _print_table(["ID", "Free", "Context", "In $/M", "Out $/M", "Name"], rows)
+    return 0
+
+
+def cmd_list_providers(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    client = _make_client(args, settings, paths, logger, dry_run=bool(args.dry_run))
+    exit_code = 0
+    json_payload: list[dict[str, Any]] = []
+    for raw_model in args.model:
+        model_id = validate_model_id(raw_model.strip())
+        try:
+            result = client.get_endpoints(model_id, allow_stale=True)
+        except ToolError as exc:
+            print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+            exit_code = 1
+            continue
+        if result.source == "cache-stale":
+            logger.warning("Using stale cached endpoints for %s", model_id)
+        filtered = filter_endpoints(
+            result.data,
+            settings.filters,
+            exclude_providers=settings.exclude_providers,
+        )
+        sorted_eps = sort_endpoints(
+            filtered,
+            args.sort or settings.sort,
+            preferred_providers=settings.preferred_providers,
+            cost=settings.cost,
+        )
+        label_settings = replace(
+            settings,
+            min_providers=1,
+            routing=replace(settings.routing, include_auto_variant=False),
+        )
+        specs = build_variant_specs(sorted_eps, label_settings)
+        labels = {spec.tag: spec.id for spec in specs if spec.tag}
+        if getattr(args, "json", False):
+            json_payload.append(
+                {
+                    "model": model_id,
+                    "source": result.source,
+                    "providers": [
+                        {
+                            "variant": labels.get(ep.tag, ep.tag),
+                            "provider": ep.provider_name,
+                            "tag": ep.tag,
+                            "quantization": ep.quantization,
+                            "context_length": ep.context_length,
+                            "input_price_per_million": format_price_per_million(ep.input_price),
+                            "output_price_per_million": format_price_per_million(ep.output_price),
+                            "estimated_request_cost_usd": format_usd(
+                                typical_request_cost(ep, settings.cost)
+                            ),
+                            "tools": ep.supports_tools,
+                            "reasoning": ep.supports_reasoning,
+                            "status": ep.status,
+                            "service_tier": ep.service_tier,
+                            "uptime_last_1d": ep.uptime_last_1d,
+                        }
+                        for ep in sorted_eps
+                    ],
+                }
+            )
+            continue
+        emit = _emit(args)
+        emit(
+            f"Model: {model_id} - {len(sorted_eps)} provider endpoint(s) after filters "
+            f"(source: {result.source})"
+        )
+        if not sorted_eps:
+            emit("  No providers matched the configured filters.")
+            continue
+        if getattr(args, "quiet", False):
+            continue
+        rows = []
+        for ep in sorted_eps:
+            rows.append(
+                [
+                    labels.get(ep.tag, ep.tag),
+                    ep.provider_name,
+                    ep.tag,
+                    ep.quantization or "-",
+                    "-" if ep.context_length is None else str(ep.context_length),
+                    format_price_per_million(ep.input_price),
+                    format_price_per_million(ep.output_price),
+                    format_usd(typical_request_cost(ep, settings.cost)),
+                    "yes" if ep.supports_tools else "no",
+                    "yes" if ep.supports_reasoning else "no",
+                    "-" if ep.status is None else str(ep.status),
+                    "-" if ep.uptime_last_1d is None else f"{ep.uptime_last_1d:.1f}",
+                ]
+            )
+        _print_table(
+            [
+                "Variant",
+                "Provider",
+                "Tag",
+                "Quant",
+                "Context",
+                "In $/M",
+                "Out $/M",
+                f"Est ${settings.cost.input_tokens}in/{settings.cost.output_tokens}out",
+                "Tools",
+                "Reason",
+                "Status",
+                "Uptime1d%",
+            ],
+            rows,
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(json_payload, ensure_ascii=False, indent=2))
+    return exit_code
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
+    options = UpdateOptions(
+        dry_run=bool(args.dry_run),
+        show_diff=bool(args.diff),
+        assume_yes=bool(args.yes),
+        offline=bool(args.offline),
+        no_cache=bool(args.no_cache),
+        allow_stale_cache=bool(args.allow_stale_cache),
+        free_only=bool(args.free_only),
+        cli_models=list(args.model or []),
+        exclude_models=list(args.exclude_model or []),
+        exclude_providers=list(args.exclude_provider or []),
+        add_missing=bool(args.add_missing),
+        sort=args.sort,
+    )
+    emit = _emit(args)
+    result = run_update(
+        target,
+        source,
+        settings,
+        options,
+        paths,
+        interactive=sys.stdin.isatty(),
+        assume_yes=bool(args.yes),
+        print_fn=emit,
+        logger=logger,
+    )
+    return result.exit_code
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
+    if not target.is_file():
+        print(f"Configuration not found: {target}", file=sys.stderr)
+        return 1
+    try:
+        doc = ConfigDocument.load(target, strict=False)
+    except ConfigError as exc:
+        print(f"INVALID: {target}: {exc}", file=sys.stderr)
+        return 1
+    problems = check_config_structure(doc.data)
+    if problems:
+        print(f"INVALID: {target}", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+    models = doc.openrouter_models_v2()
+    variant_count = sum(
+        len(cfg.get("variants", []))
+        for cfg in models.values()
+        if isinstance(cfg.get("variants"), list)
+    )
+    print(
+        f"OK: {target} is valid JSONC ({doc.encoding}, {len(doc.text)} chars, "
+        f"{len(models)} OpenRouter model entry/entries, {variant_count} configured variant(s)); source: {source}"
+    )
+    legacy = doc.has_legacy_provider_variants()
+    if legacy:
+        print(
+            "Warning: deprecated legacy provider.openrouter.models variants found for: "
+            + ", ".join(legacy)
+            + " (left untouched by this tool; OpenCode may ignore them when providers.openrouter.models exists)"
+        )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
+    print(f"Target: {target} ({source})")
+    if target.is_file():
+        try:
+            doc = ConfigDocument.load(target, strict=False)
+            problems = check_config_structure(doc.data)
+            if problems:
+                print(f"Configuration: invalid ({len(problems)} structural problem(s))")
+            else:
+                v2_models = doc.openrouter_models_v2()
+                v2_variants = sum(
+                    len(cfg.get("variants", []))
+                    for cfg in v2_models.values()
+                    if isinstance(cfg.get("variants"), list)
+                )
+                print(
+                    f"Configuration: valid JSONC, {len(v2_models)} OpenRouter model entry/entries, "
+                    f"{v2_variants} v2 variant(s)"
+                )
+            legacy = doc.has_legacy_provider_variants()
+            if legacy:
+                print(f"Legacy variants (untouched): {', '.join(legacy)}")
+        except ConfigError as exc:
+            print(f"Configuration: invalid ({redact_secrets_text(str(exc))})")
+    else:
+        print("Configuration: file does not exist yet")
+
+    store = StateStore(paths, target)
+    state, warnings = store.load()
+    managed = sum(len(model.variants) for model in state.models.values())
+    print(
+        f"Ownership state: {len(state.models)} model(s), {managed} managed variant record(s), "
+        f"last update: {state.updated_at or 'never'}"
+    )
+    for warning in warnings:
+        print(f"Warning: {warning}")
+
+    backups = _backup_manager(settings, paths, target).list_backups()
+    latest = f", latest: {backups[0].name} ({backups[0].created_at})" if backups else ""
+    print(f"Backups: {len(backups)}{latest}")
+
+    cache = ApiCache(
+        paths.cache_dir, ttl_seconds=settings.cache.ttl_seconds, enabled=settings.cache.enabled
+    )
+    stats = cache.stats()
+    print(
+        f"API cache: {stats['entries']} entry/entries ({stats['fresh']} fresh, {stats['stale']} stale), "
+        f"TTL {settings.cache.ttl_seconds / 3600:g}h"
+    )
+    scheduler = Scheduler(paths=paths)
+    try:
+        schedule = scheduler.status(task_name=settings.schedule.task_name)
+        print(f"Schedule: {schedule.detail}")
+    except ToolError as exc:
+        print(f"Schedule: status unavailable ({redact_secrets_text(str(exc))})")
+    print(
+        f"Offline mode: {'yes' if args.offline else 'no'}; cache disabled: {'yes' if args.no_cache else 'no'}"
+    )
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
+    manager = _backup_manager(settings, paths, target)
+    if getattr(args, "list_backups", False):
+        _print_backups(manager.list_backups())
+        return 0
+    if not target.is_file():
+        print(f"error: configuration not found: {target}", file=sys.stderr)
+        return 1
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        print(f"error: cannot read configuration {target}: {exc}", file=sys.stderr)
+        return 1
+    store = StateStore(paths, target)
+    try:
+        state_bytes = store.path.read_bytes() if store.path.is_file() else None
+    except OSError:
+        state_bytes = None
+    info, created = manager.create(
+        data,
+        target_path=str(target),
+        reason="manual",
+        state_data=state_bytes,
+    )
+    if created:
+        print(f"Created backup: {info.path}")
+    else:
+        print(
+            f"No new backup created: latest backup already matches current configuration ({info.name})"
+        )
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
+    manager = _backup_manager(settings, paths, target)
+    backups = manager.list_backups()
+    if getattr(args, "list_backups", False):
+        _print_backups(backups)
+        return 0
+    if not backups:
+        raise BackupError("No backups found for this target")
+    if getattr(args, "latest", False):
+        selected = backups[0]
+    elif args.backup:
+        selected = manager.resolve(args.backup)
+    else:
+        if not sys.stdin.isatty() or getattr(args, "yes", False):
+            raise BackupError("Specify a backup name or --latest (use --list to view backups)")
+        print("Available backups:")
+        for index, info in enumerate(backups, start=1):
+            print(f"  {index}. {info.name}  {info.created_at}  {info.reason}")
+        answer = input("Select backup number to restore: ").strip()
+        if not answer.isdigit() or not (1 <= int(answer) <= len(backups)):
+            raise BackupError("Invalid backup selection; nothing was changed")
+        selected = backups[int(answer) - 1]
+
+    backup_bytes = manager.verify(selected)
+    state_bytes = manager.verify_state(selected)
+    if state_bytes is not None:
+        try:
+            parsed_state = json.loads(state_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise BackupError(
+                "Ownership state stored in the backup is invalid; refusing to restore"
+            ) from None
+        if not isinstance(parsed_state, dict):
+            raise BackupError(
+                "Ownership state stored in the backup is invalid; refusing to restore"
+            )
+    _backup_doc, backup_text = _validate_and_decode_backup(target, backup_bytes)
+
+    snapshot = take_snapshot(target)
+    current_text = ""
+    if snapshot.exists:
+        try:
+            current_text = snapshot.data.decode(detect_codec(snapshot.data))
+        except UnicodeDecodeError:
+            current_text = ""
+    if snapshot.exists and snapshot.data == backup_bytes:
+        print(f"Configuration already matches selected backup {selected.name}; nothing to restore.")
+        return 0
+    if getattr(args, "diff", False):
+        print(make_redacted_diff(current_text, backup_text, target))
+    if getattr(args, "dry_run", False):
+        print(f"Dry run: would restore backup {selected.name} to {target} (source: {source}).")
+        return 0
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            raise ToolError("Refusing to restore without --yes in non-interactive mode")
+        answer = input(f"Restore backup {selected.name} over {target}? [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Aborted; nothing was written.")
+            return 0
+
+    with FileLock(paths.lock_file_for_target(target), timeout=settings.lock_timeout_seconds):
+        snapshot = take_snapshot(target)
+        if snapshot.exists and snapshot.data == backup_bytes:
+            print(
+                "Configuration changed and now already matches the selected backup; nothing to restore."
+            )
+            return 0
+        state_store = StateStore(paths, target)
+        safety_name: str | None = None
+        if snapshot.exists:
+            try:
+                current_state_bytes = (
+                    state_store.path.read_bytes() if state_store.path.is_file() else None
+                )
+            except OSError:
+                current_state_bytes = None
+            safety, _created = manager.create(
+                snapshot.data,
+                target_path=str(target),
+                reason="pre-restore",
+                state_data=current_state_bytes,
+            )
+            safety_name = safety.name
+        atomic_write_bytes(target, backup_bytes, expected=snapshot)
+        if selected.state_present is False:
+            if state_store.path.exists():
+                try:
+                    state_store.path.unlink()
+                except OSError as exc:
+                    raise StateError(
+                        f"Configuration restored, but ownership state could not be removed: {exc}"
+                    ) from None
+        elif state_bytes is not None:
+            state_snapshot = take_snapshot(state_store.path)
+            atomic_write_bytes(state_store.path, state_bytes, expected=state_snapshot)
+        print(f"Restored backup {selected.name} to {target}")
+        if safety_name:
+            print(f"Safety backup of previous configuration: {safety_name}")
+    return 0
+
+
+def cmd_install_schedule(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    settings = _apply_common_overrides(settings, args)
+    target, _source, _discovery = _select_target(args, settings, paths, allow_prompt=False)
+    schedule_time = args.time or settings.schedule.time
+    validate_time(schedule_time)
+    task_name = args.task_name or settings.schedule.task_name
+    settings_file = Path(args.settings).expanduser().absolute() if args.settings else None
+    command = build_scheduled_command(config_path=target, settings_file=settings_file)
+    scheduler = Scheduler(paths=paths)
+    dry_run = bool(args.dry_run)
+    if not dry_run and not args.yes:
+        if not sys.stdin.isatty():
+            raise ToolError(
+                "Refusing to install a scheduled task without --yes in non-interactive mode"
+            )
+        print(f"Task: {task_name}")
+        print(f"Schedule: daily at {schedule_time} (local time)")
+        print(f"Command: {' '.join(command)}")
+        answer = input("Install this scheduled task? [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Aborted; scheduled task was not installed.")
+            return 0
+    result = scheduler.install(
+        task_name=task_name, time=schedule_time, command=command, dry_run=dry_run
+    )
+    print(result.detail)
+    return 0
+
+
+def cmd_uninstall_schedule(args: argparse.Namespace) -> int:
+    paths = AppPaths.resolve()
+    settings, _logger = _load(args, paths)
+    task_name = args.task_name or settings.schedule.task_name
+    scheduler = Scheduler(paths=paths)
+    dry_run = bool(args.dry_run)
+    if not dry_run and not args.yes:
+        if not sys.stdin.isatty():
+            raise ToolError(
+                "Refusing to remove a scheduled task without --yes in non-interactive mode"
+            )
+        answer = input(f"Remove scheduled task {task_name}? [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Aborted; scheduled task was not changed.")
+            return 0
+    result = scheduler.uninstall(task_name=task_name, dry_run=dry_run)
+    print(result.detail)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except ToolError as exc:
+        print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    except OSError as exc:
+        print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

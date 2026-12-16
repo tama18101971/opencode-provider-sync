@@ -1,0 +1,76 @@
+// Illustrative OpenCode configuration AFTER running opencode-provider-sync.
+// Provider names/tags below are examples; actual variants depend on the live
+// OpenRouter endpoints response and on your filters/sort settings.
+// Comments, formatting, trailing commas, third-party providers, user variants
+// and all other sections are preserved.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/deepseek/deepseek-v3.2",
+  "disabled_providers": ["some-provider"],
+  "enabled_providers": ["openrouter", "acme"],
+
+  "providers": {
+    // Third-party provider: untouched.
+    "acme": {
+      "settings": {
+        "apiKey": "{env:ACME_API_KEY}",
+      },
+      "models": {
+        "coder": {
+          "name": "Acme Coder",
+        },
+      },
+    },
+
+    "openrouter": {
+      "models": {
+        "deepseek/deepseek-v3.2": {
+          "limit": {
+            "context": 163840,
+            "output": 32768,
+          },
+          "variants": [
+            // User-defined reasoning variant: untouched.
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high",
+              },
+            },
+            // Tool-owned variants (tracked in the separate ownership state file).
+            {
+              "id": "Provider: Venice",
+              "body": {
+                "provider": {
+                  "only": ["venice/fp8"],
+                  "allow_fallbacks": false,
+                },
+              },
+            },
+            {
+              "id": "Provider: Together",
+              "body": {
+                "provider": {
+                  "only": ["together"],
+                  "allow_fallbacks": false,
+                },
+              },
+            },
+            {
+              "id": "Provider: Auto (OpenRouter)",
+              "body": {
+                "provider": {
+                  "sort": "price",
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+  },
+
+  "mcp": {
+    "servers": {},
+  },
+}

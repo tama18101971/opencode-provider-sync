@@ -1,0 +1,105 @@
+# opencode-provider-sync configuration example
+#
+# Default locations:
+#   Windows: %LOCALAPPDATA%\opencode-provider-sync\config.toml
+#   Linux:   $XDG_CONFIG_HOME/opencode-provider-sync/config.toml (or ~/.config/...)
+#   macOS:   ~/.config/opencode-provider-sync/config.toml
+# Copy this file there, or pass an explicit path with: --settings PATH
+# Relative paths below are resolved relative to the directory of this file.
+
+# Optional explicit path to the OpenCode configuration file to update.
+# When empty, OpenCode configuration files are discovered automatically and you
+# are asked to choose (or must pass --config) if several candidates exist.
+# config_path = "C:/Users/you/.config/opencode/opencode.jsonc"
+
+# Optional list of OpenRouter model IDs managed by this tool. When empty, all
+# configured OpenRouter models are updated. Models that are not configured in
+# OpenCode are skipped unless allow_new_models = true.
+models = []
+
+# Exclude models by exact ID or glob pattern (e.g. "deepseek/*", "*:batch").
+exclude_models = []
+# Exclude providers by display name or endpoint tag/base slug (e.g. "Together",
+# "venice", "deepinfra/turbo"). Matched case-insensitively.
+exclude_providers = []
+
+# Provider priority for sort = "priority" (names or endpoint tag/base slugs).
+preferred_providers = ["venice", "together"]
+
+# Provider order inside a model's variants array:
+#   "name" | "input" | "output" | "request_cost" | "priority"
+sort = "request_cost"
+
+# Add explicitly selected models that are not yet present in OpenCode config.
+# Default false: only already configured models are touched.
+allow_new_models = false
+
+# Only create variants when at least this many provider endpoints pass filters.
+min_providers = 2
+
+# Seconds to wait for another running instance updating the same config.
+lock_timeout_seconds = 10.0
+
+[filters]
+# Only endpoints with a known context_length >= this value.
+# min_context = 32000
+# Maximum effective price in USD per 1M input/output tokens (discount applied).
+# max_input_price_per_million = 2.0
+# max_output_price_per_million = 10.0
+require_tools = false
+require_reasoning = false
+# Endpoint must support all listed parameters (e.g. ["tools", "response_format"]).
+require_parameters = []
+# Allowed quantization values, e.g. ["fp8", "fp16", "bf16"]. Empty = any.
+quantizations = []
+# By default endpoints with API status != 0 are skipped. Set true to include them.
+include_unavailable = false
+# Optional provider allow-list (names or endpoint tag/base slugs). Empty = all.
+include_providers = []
+
+[cost]
+# Typical request used for estimated cost sorting and list-providers output.
+# Caching, reasoning tokens, long-context overrides and other tariffs are not included.
+input_tokens = 10000
+output_tokens = 2000
+
+[routing]
+# false pins the exact endpoint (only + allow_fallbacks=false).
+# true keeps the chosen endpoint first but lets OpenRouter fall back if it is down.
+allow_fallbacks = false
+# Adds "Provider: Auto (OpenRouter)" with {"provider": {"sort": "price"}}.
+include_auto_variant = true
+
+[cache]
+enabled = true
+# Cache TTL in hours. Fresh cache is used without network requests.
+ttl_hours = 6.0
+# Stale cache is never used for updates/removals unless explicitly allowed
+# (here or with --allow-stale-cache). --offline + --allow-stale-cache does this.
+allow_stale_updates = false
+
+[network]
+timeout_seconds = 20.0
+# Retries after the first attempt for timeouts, network errors, HTTP 429/5xx.
+retries = 3
+backoff_base_seconds = 1.0
+backoff_max_seconds = 30.0
+# Parallel endpoint requests (also limits concurrency).
+max_concurrency = 4
+
+[backups]
+# Number of timestamped backups kept per configuration file.
+keep = 10
+# Optional custom backup directory. Default is a private per-user tool directory.
+# dir = ""
+
+[logging]
+# DEBUG | INFO | WARNING | ERROR
+level = "INFO"
+# Optional log file. Secrets are redacted; logs are disabled in --dry-run.
+# file = ""
+
+[schedule]
+# Local time used by install-schedule (24-hour HH:MM).
+time = "08:00"
+task_name = "OpenCodeProviderSync"

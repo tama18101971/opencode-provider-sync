@@ -1,0 +1,47 @@
+// Illustrative OpenCode configuration BEFORE running opencode-provider-sync.
+// Replace model ids and provider names with values relevant to your setup.
+// No real API keys are included; environment substitution is used.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/deepseek/deepseek-v3.2",
+  "disabled_providers": ["some-provider"],
+  "enabled_providers": ["openrouter", "acme"],
+
+  "providers": {
+    // Third-party provider: must be preserved byte-for-byte.
+    "acme": {
+      "settings": {
+        "apiKey": "{env:ACME_API_KEY}",
+      },
+      "models": {
+        "coder": {
+          "name": "Acme Coder",
+        },
+      },
+    },
+
+    "openrouter": {
+      "models": {
+        "deepseek/deepseek-v3.2": {
+          "limit": {
+            "context": 163840,
+            "output": 32768,
+          },
+          // User-defined reasoning variant: must be preserved and never overwritten.
+          "variants": [
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high",
+              },
+            },
+          ],
+        },
+      },
+    },
+  },
+
+  "mcp": {
+    "servers": {},
+  },
+}

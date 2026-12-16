@@ -1,0 +1,791 @@
+"""Update orchestration: selection, fetching, ownership, dry-run, backup, atomic write."""
+
+from __future__ import annotations
+
+import copy
+import difflib
+import fnmatch
+import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .api import FetchResult, OpenRouterClient, validate_model_id
+from .backup import BackupManager
+from .cache import ApiCache
+from .config import SCHEMA_URL, ConfigDocument, VariantItemInfo, openrouter_model_map
+from .errors import (
+    ConfigError,
+    EmptyEndpointsError,
+    ModelNotFoundError,
+    StateError,
+    ToolError,
+)
+from .logging_utils import redact_diff_line
+from .paths import AppPaths
+from .providers import ProviderEndpoint, filter_endpoints, sort_endpoints
+from .settings import Settings
+from .state import FileLock, ModelRecord, StateStore, TargetState, VariantRecord
+from .transaction import (
+    FileSnapshot,
+    atomic_write_bytes,
+    ensure_unchanged,
+    take_snapshot,
+)
+from .variants import VariantSpec, build_variant_specs
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class UpdateOptions:
+    dry_run: bool = False
+    show_diff: bool = False
+    assume_yes: bool = False
+    offline: bool = False
+    no_cache: bool = False
+    allow_stale_cache: bool = False
+    free_only: bool = False
+    cli_models: list[str] = field(default_factory=list)
+    exclude_models: list[str] = field(default_factory=list)
+    exclude_providers: list[str] = field(default_factory=list)
+    add_missing: bool = False
+    sort: str | None = None
+
+
+@dataclass
+class UpdateResult:
+    exit_code: int = 0
+    lines: list[str] = field(default_factory=list)
+    diff: str = ""
+    config_changed: bool = False
+    state_changed: bool = False
+    applied: bool = False
+    target: str = ""
+    target_source: str = ""
+    models_processed: int = 0
+    variants_added: int = 0
+    variants_updated: int = 0
+    variants_removed: int = 0
+    conflicts: list[str] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    backup_name: str | None = None
+    new_text: str | None = None
+    old_text: str | None = None
+
+
+@dataclass
+class _ModelPlan:
+    model_key: str
+    api_model_id: str
+    status: str  # ok | not_found | failed | conflict
+    accepted: list[VariantSpec] = field(default_factory=list)
+    owned_ids: set[str] = field(default_factory=set)
+    config_changed: bool = False
+    final_variants_expected: list[Any] = field(default_factory=list)
+    old_variants_in_config: list[Any] = field(default_factory=list)
+    existing_items: list[VariantItemInfo] = field(default_factory=list)
+    user_items: list[VariantItemInfo] = field(default_factory=list)
+    added: int = 0
+    updated: int = 0
+    removed: int = 0
+    conflict_lines: list[str] = field(default_factory=list)
+    error: str | None = None
+    warning_source: str | None = None
+    cache_source: str | None = None
+
+
+def _model_matches(pattern: str, model_key: str, api_model_id: str) -> bool:
+    needle = pattern.strip().casefold()
+    if not needle:
+        return False
+    key = model_key.casefold()
+    api = api_model_id.casefold()
+    if needle in (key, api):
+        return True
+    if any(ch in needle for ch in "*?["):
+        return fnmatch.fnmatchcase(key, needle) or fnmatch.fnmatchcase(api, needle)
+    return False
+
+
+def _load_doc_from_snapshot(path: Path, snapshot: FileSnapshot) -> ConfigDocument:
+    if not snapshot.exists:
+        return ConfigDocument.load(path)
+    from .config import detect_codec
+
+    encoding = detect_codec(snapshot.data)
+    try:
+        text = snapshot.data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Cannot decode configuration {path}: {exc}") from None
+    return ConfigDocument.from_text(path, text, exists=True, encoding=encoding)
+
+
+def make_redacted_diff(old_text: str, new_text: str, path: Path) -> str:
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    diff_lines = difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=f"{path} (current)",
+        tofile=f"{path} (new)",
+        lineterm="",
+        n=3,
+    )
+    return "\n".join(redact_diff_line(line) for line in diff_lines)
+
+
+def _expected_set_variants(expected: dict[str, Any], model_key: str, variants: list[Any]) -> None:
+    providers = expected.setdefault("providers", {})
+    if not isinstance(providers, dict):  # pragma: no cover - structure already validated
+        raise ConfigError("providers is not an object")
+    openrouter = providers.setdefault("openrouter", {})
+    if not isinstance(openrouter, dict):  # pragma: no cover
+        raise ConfigError("providers.openrouter is not an object")
+    models = openrouter.setdefault("models", {})
+    if not isinstance(models, dict):  # pragma: no cover
+        raise ConfigError("providers.openrouter.models is not an object")
+    entry = models.setdefault(model_key, {})
+    if not isinstance(entry, dict):  # pragma: no cover
+        raise ConfigError(f"providers.openrouter.models.{model_key} is not an object")
+    entry["variants"] = variants
+
+
+def _build_client(
+    settings: Settings,
+    paths: AppPaths,
+    options: UpdateOptions,
+    logger: logging.Logger,
+) -> OpenRouterClient:
+    cache = ApiCache(
+        paths.cache_dir,
+        ttl_seconds=settings.cache.ttl_seconds,
+        enabled=settings.cache.enabled and not options.no_cache,
+        logger=logger,
+    )
+    return OpenRouterClient(
+        settings,
+        cache,
+        offline=options.offline,
+        no_cache=options.no_cache or not settings.cache.enabled,
+        dry_run=options.dry_run,
+        logger=logger,
+    )
+
+
+def _fetch_all_endpoints(
+    client: Any,
+    selected: dict[str, str],
+    *,
+    allow_stale: bool,
+    max_concurrency: int = 4,
+) -> dict[str, tuple[str, Any]]:
+    """Fetch endpoints for all selected models; returns key -> (status, payload)."""
+
+    def fetch_one(key: str, api_id: str) -> tuple[str, tuple[str, Any]]:
+        try:
+            result: FetchResult[list[ProviderEndpoint]] = client.get_endpoints(
+                api_id, allow_stale=allow_stale
+            )
+            return key, ("ok", result)
+        except ModelNotFoundError as exc:
+            return key, ("not_found", str(exc))
+        except EmptyEndpointsError as exc:
+            return key, ("empty", str(exc))
+        except ToolError as exc:
+            return key, ("failed", str(exc))
+
+    if not selected:
+        return {}
+    workers = max(1, min(len(selected), max(1, max_concurrency)))
+    results: dict[str, tuple[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openrouter") as executor:
+        futures = [executor.submit(fetch_one, key, api_id) for key, api_id in selected.items()]
+        for future in futures:
+            key, outcome = future.result()
+            results[key] = outcome
+    return results
+
+
+def _select_models(
+    doc: ConfigDocument,
+    state: TargetState,
+    settings: Settings,
+    options: UpdateOptions,
+    client: Any,
+    *,
+    allow_stale: bool,
+    warnings: list[str],
+) -> dict[str, str]:
+    configured_map, legacy_warnings = openrouter_model_map(doc)
+    warnings.extend(legacy_warnings)
+    all_map = dict(configured_map)
+    for model_key, record in state.models.items():
+        if model_key not in all_map and record.api_model_id:
+            all_map[model_key] = record.api_model_id
+    known_api_ids = set(all_map.values())
+    for api_id in doc.openrouter_model_references():
+        if api_id not in known_api_ids:
+            all_map[api_id] = api_id
+            known_api_ids.add(api_id)
+
+    def find_key(api_id: str) -> str | None:
+        if api_id in all_map and all_map[api_id] == api_id:
+            return api_id
+        for key, value in all_map.items():
+            if value == api_id:
+                return key
+        return None
+
+    selected: dict[str, str] = {}
+    if options.cli_models:
+        for raw in options.cli_models:
+            api_id = validate_model_id(raw.strip())
+            key = find_key(api_id)
+            if key is None:
+                if options.add_missing or settings.allow_new_models:
+                    key = api_id
+                    all_map[key] = api_id
+                else:
+                    raise ToolError(
+                        f"Model {api_id!r} is not configured in OpenCode. "
+                        "Add it to providers.openrouter.models, or pass --add-missing "
+                        "(or set allow_new_models = true in tool settings)."
+                    )
+            selected[key] = all_map[key]
+    elif settings.models:
+        for raw in settings.models:
+            api_id = validate_model_id(raw.strip())
+            key = find_key(api_id)
+            if key is None:
+                if settings.allow_new_models:
+                    key = api_id
+                    all_map[key] = api_id
+                else:
+                    warnings.append(
+                        f"Model {api_id!r} from tool settings 'models' is not configured in OpenCode; "
+                        "skipped (set allow_new_models = true to add it)"
+                    )
+                    continue
+            selected[key] = all_map[key]
+    else:
+        selected = dict(all_map)
+
+    exclude_patterns = list(settings.exclude_models) + list(options.exclude_models)
+    for key, api_id in list(selected.items()):
+        if any(_model_matches(pattern, key, api_id) for pattern in exclude_patterns):
+            del selected[key]
+
+    if options.free_only and selected:
+        models_result: FetchResult[Any] = client.get_models(allow_stale=allow_stale)
+        free_ids = {model.id for model in models_result.data if model.is_free}
+        dropped = [api for key, api in selected.items() if api not in free_ids]
+        for key, api_id in list(selected.items()):
+            if api_id not in free_ids:
+                del selected[key]
+        if dropped:
+            warnings.append(
+                f"--free-only skipped {len(dropped)} non-free or unknown model(s): {', '.join(sorted(dropped)[:8])}"
+                + (" ..." if len(dropped) > 8 else "")
+            )
+    return selected
+
+
+def _plan_model(
+    model_key: str,
+    api_id: str,
+    outcome_status: str,
+    outcome_payload: Any,
+    *,
+    doc: ConfigDocument,
+    state: TargetState,
+    settings: Settings,
+    options: UpdateOptions,
+    logger: logging.Logger,
+) -> _ModelPlan:
+    if outcome_status == "empty":
+        # Preserve everything, including ownership, when OpenRouter advertises no endpoints.
+        return _ModelPlan(
+            model_key=model_key, api_model_id=api_id, status="empty", error=str(outcome_payload)
+        )
+    st_model = state.models.get(model_key)
+    info = doc.get_variant_info(model_key) if doc.exists else doc.get_variant_info(model_key)
+    if info.model_exists and info.variants_present and not info.variants_is_array:
+        return _ModelPlan(
+            model_key=model_key,
+            api_model_id=api_id,
+            status="conflict",
+            error=f"Model {model_key}: existing variants value is not an array (user-owned); skipped",
+        )
+
+    existing_items = info.items
+    id_counts: dict[str, int] = {}
+    for item in existing_items:
+        if item.id is not None:
+            id_counts[item.id] = id_counts.get(item.id, 0) + 1
+
+    owned_records = st_model.variants if st_model is not None else {}
+    owned_ids: set[str] = set()
+    user_items: list[VariantItemInfo] = []
+    conflict_lines: list[str] = []
+    for item in existing_items:
+        if item.id is None:
+            user_items.append(item)
+            continue
+        if id_counts.get(item.id, 0) > 1:
+            user_items.append(item)
+            if item.id in owned_records:
+                conflict_lines.append(
+                    f"Model {model_key}: duplicate variant id {item.id!r} found; leaving all copies untouched"
+                )
+            continue
+        record = owned_records.get(item.id)
+        if record is not None and _semantic_equal(record.spec, item.data):
+            owned_ids.add(item.id)
+        else:
+            if record is not None:
+                conflict_lines.append(
+                    f"Model {model_key}: variant {item.id!r} was modified by the user; leaving it untouched"
+                )
+            user_items.append(item)
+
+    if outcome_status in ("failed", "empty"):
+        plan = _ModelPlan(
+            model_key=model_key,
+            api_model_id=api_id,
+            status=outcome_status,
+            error=str(outcome_payload),
+            owned_ids=owned_ids,
+            existing_items=existing_items,
+            user_items=user_items,
+            conflict_lines=conflict_lines,
+        )
+        return plan
+
+    specs: list[VariantSpec] = []
+    if outcome_status == "ok":
+        fetch_result: FetchResult[list[ProviderEndpoint]] = outcome_payload
+        endpoints = fetch_result.data
+        if not endpoints:
+            return _ModelPlan(
+                model_key=model_key,
+                api_model_id=api_id,
+                status="empty",
+                error="OpenRouter returned an empty provider list; existing variants kept",
+                owned_ids=owned_ids,
+                existing_items=existing_items,
+                user_items=user_items,
+                conflict_lines=conflict_lines,
+            )
+        exclude = list(settings.exclude_providers) + list(options.exclude_providers)
+        filtered = filter_endpoints(endpoints, settings.filters, exclude_providers=exclude)
+        sorted_eps = sort_endpoints(
+            filtered,
+            options.sort or settings.sort,
+            preferred_providers=settings.preferred_providers,
+            cost=settings.cost,
+        )
+        specs = build_variant_specs(sorted_eps, settings)
+
+    user_ids = {item.id for item in user_items if item.id is not None}
+    accepted: list[VariantSpec] = []
+    for spec in specs:
+        if spec.id in user_ids:
+            conflict_lines.append(
+                f"Model {model_key}: variant name conflict {spec.id!r} already exists as a user variant; skipped"
+            )
+            continue
+        accepted.append(spec)
+
+    desired_configs = [spec.to_config() for spec in accepted]
+    existing_data = [item.data for item in existing_items]
+    final_expected = [item.data for item in user_items] + desired_configs
+    config_changed = not _semantic_equal(existing_data, final_expected)
+
+    old_owned_data = {
+        item.id: item.data
+        for item in existing_items
+        if item.id is not None and item.id in owned_ids and id_counts.get(item.id, 0) == 1
+    }
+    desired_ids = {spec.id for spec in accepted}
+    added = sum(1 for spec in accepted if spec.id not in old_owned_data)
+    updated = sum(
+        1
+        for spec in accepted
+        if spec.id in old_owned_data
+        and not _semantic_equal(old_owned_data[spec.id], spec.to_config())
+    )
+    removed = sum(1 for vid in old_owned_data if vid not in desired_ids)
+
+    source = None
+    cache_source = None
+    if outcome_status == "ok":
+        cache_source = outcome_payload.source
+        if outcome_payload.source == "cache-stale":
+            conflict_lines.append(
+                f"Model {model_key}: {outcome_payload.warning or 'using stale cache (explicitly allowed)'}"
+            )
+    plan = _ModelPlan(
+        model_key=model_key,
+        api_model_id=api_id,
+        status="ok" if outcome_status == "ok" else "not_found",
+        accepted=accepted,
+        owned_ids=owned_ids,
+        config_changed=config_changed,
+        final_variants_expected=final_expected,
+        old_variants_in_config=existing_data,
+        existing_items=existing_items,
+        user_items=user_items,
+        added=added,
+        updated=updated,
+        removed=removed,
+        conflict_lines=conflict_lines,
+        warning_source=str(source) if source else None,
+        cache_source=cache_source,
+    )
+    return plan
+
+
+def _semantic_equal(left: Any, right: Any) -> bool:
+    from .jsonc import semantic_equal
+
+    return semantic_equal(left, right)
+
+
+def run_update(
+    target: Path,
+    target_source: str,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: AppPaths,
+    *,
+    interactive: bool = False,
+    assume_yes: bool = False,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    logger: logging.Logger | None = None,
+    client: Any | None = None,
+) -> UpdateResult:
+    log = logger or _LOGGER
+    result = UpdateResult(target=str(target), target_source=target_source)
+
+    if not options.dry_run and not (assume_yes or options.assume_yes) and not interactive:
+        raise ToolError("Refusing to modify configuration without --yes in non-interactive mode")
+
+    def acquire_and_run() -> UpdateResult:
+        return _run_update_locked(
+            target,
+            target_source,
+            settings,
+            options,
+            paths,
+            result=result,
+            interactive=interactive,
+            assume_yes=assume_yes or options.assume_yes,
+            input_fn=input_fn,
+            print_fn=print_fn,
+            log=log,
+            client=client,
+        )
+
+    if options.dry_run:
+        return acquire_and_run()
+    lock = FileLock(paths.lock_file_for_target(target), timeout=settings.lock_timeout_seconds)
+    with lock:
+        return acquire_and_run()
+
+
+def _run_update_locked(
+    target: Path,
+    target_source: str,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: AppPaths,
+    *,
+    result: UpdateResult,
+    interactive: bool,
+    assume_yes: bool,
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+    log: logging.Logger,
+    client: Any | None,
+) -> UpdateResult:
+    snapshot = take_snapshot(target)
+    doc = _load_doc_from_snapshot(target, snapshot)
+    original_text = doc.text
+
+    store = StateStore(paths, target)
+    state, state_warnings = store.load()
+    for warning in state_warnings:
+        log.warning(warning)
+
+    allow_stale = options.allow_stale_cache or settings.cache.allow_stale_updates
+    api_client = client if client is not None else _build_client(settings, paths, options, log)
+
+    selection_warnings: list[str] = []
+    selected = _select_models(
+        doc,
+        state,
+        settings,
+        options,
+        api_client,
+        allow_stale=allow_stale,
+        warnings=selection_warnings,
+    )
+    for warning in selection_warnings:
+        log.warning(warning)
+
+    if not selected:
+        result.lines.append("No OpenRouter models selected for update; nothing to do.")
+        print_fn(result.lines[-1])
+        return result
+
+    outcomes = _fetch_all_endpoints(
+        api_client,
+        selected,
+        allow_stale=allow_stale,
+        max_concurrency=settings.network.max_concurrency,
+    )
+
+    plans: list[_ModelPlan] = []
+    for model_key, api_id in selected.items():
+        status, payload = outcomes[model_key]
+        plan = _plan_model(
+            model_key,
+            api_id,
+            status,
+            payload,
+            doc=doc,
+            state=state,
+            settings=settings,
+            options=options,
+            logger=log,
+        )
+        plans.append(plan)
+
+    # Compute the new document in memory, one model at a time so offsets stay valid.
+    work_doc = doc if doc.exists else ConfigDocument.for_new_file(target)
+    expected_data = copy.deepcopy(doc.data) if doc.exists else {"$schema": SCHEMA_URL}
+    new_state = state.copy()
+    new_models: dict[str, ModelRecord] = {}
+    config_changed = False
+
+    for plan in plans:
+        result.models_processed += 1
+        result.conflicts.extend(plan.conflict_lines)
+        if plan.status == "failed":
+            result.failures.append(f"Model {plan.model_key}: {plan.error}")
+            if plan.model_key in state.models:
+                new_models[plan.model_key] = state.models[plan.model_key]
+            continue
+        if plan.status == "empty":
+            result.lines.append(
+                f"Model {plan.model_key}: OpenRouter reports no endpoints; existing variants kept"
+            )
+            if plan.model_key in state.models:
+                new_models[plan.model_key] = state.models[plan.model_key]
+            continue
+        if plan.status == "conflict":
+            result.conflicts.append(plan.error or f"Model {plan.model_key}: conflict")
+            if plan.model_key in state.models:
+                new_models[plan.model_key] = state.models[plan.model_key]
+            continue
+
+        desired_configs = [spec.to_config() for spec in plan.accepted]
+        if plan.status == "not_found":
+            desired_configs = []
+        result.variants_added += plan.added
+        result.variants_updated += plan.updated
+        result.variants_removed += plan.removed
+
+        if plan.config_changed:
+            info_now = work_doc.get_variant_info(plan.model_key)
+            keep_items = [
+                item for item in info_now.items if item.id is None or item.id not in plan.owned_ids
+            ]
+            new_text = work_doc.build_model_variants_update(
+                plan.model_key,
+                plan.owned_ids,
+                desired_configs,
+                keep_items=keep_items,
+            )
+            work_doc = work_doc.with_text(new_text)
+            expected_variants = [item.data for item in keep_items] + desired_configs
+            _expected_set_variants(expected_data, plan.model_key, expected_variants)
+            config_changed = True
+
+        if plan.accepted:
+            old_record = state.models.get(plan.model_key)
+            created_entry = not plan.existing_items and not (
+                state.models.get(plan.model_key) is not None
+            )
+            new_models[plan.model_key] = ModelRecord(
+                api_model_id=plan.api_model_id,
+                variants={
+                    spec.id: VariantRecord(
+                        tag=spec.tag,
+                        provider_name=spec.provider_name,
+                        spec=spec.to_config(),
+                    )
+                    for spec in plan.accepted
+                },
+                created_model_entry=bool(
+                    old_record.created_model_entry if old_record else created_entry
+                ),
+            )
+        # If no accepted variants remain, the state record is intentionally dropped.
+
+        if plan.config_changed or plan.added or plan.updated or plan.removed or plan.conflict_lines:
+            parts = []
+            if plan.added:
+                parts.append(f"+{plan.added}")
+            if plan.updated:
+                parts.append(f"~{plan.updated}")
+            if plan.removed:
+                parts.append(f"-{plan.removed}")
+            if not parts and plan.config_changed:
+                parts.append("reordered")
+            if parts:
+                result.lines.append(f"Model {plan.model_key}: {' '.join(parts)} variant(s)")
+
+    # Preserve state records for models that were not part of this selection.
+    processed_keys = {plan.model_key for plan in plans}
+    for key, record in state.models.items():
+        if key not in processed_keys:
+            new_models[key] = record
+    new_state.models = new_models
+
+    state_changed = not _semantic_equal(
+        {k: v.to_json() for k, v in state.models.items()},
+        {k: v.to_json() for k, v in new_state.models.items()},
+    )
+
+    if config_changed:
+        if not _semantic_equal(work_doc.data, expected_data):
+            raise ConfigError(
+                "Internal error: planned configuration does not match expected result"
+            )
+    new_text = work_doc.text
+    result.old_text = original_text
+    result.new_text = new_text
+    result.config_changed = config_changed
+    result.state_changed = state_changed
+    result.diff = make_redacted_diff(original_text, new_text, target) if config_changed else ""
+
+    for plan in plans:
+        if plan.status == "not_found":
+            result.lines.append(
+                f"Model {plan.model_key}: not found in OpenRouter (HTTP 404); tool-owned variants removed"
+            )
+    for conflict in result.conflicts:
+        log.warning(conflict)
+
+    if not config_changed and not state_changed:
+        result.lines.append("No changes: configuration is already up to date.")
+        for line in result.lines:
+            print_fn(line)
+        if result.failures:
+            result.exit_code = 1
+            for failure in result.failures:
+                log.error(failure)
+        return result
+
+    if config_changed:
+        result.lines.append(f"Configuration: {target} ({target_source})")
+    if result.diff and options.show_diff:
+        print_fn(result.diff)
+
+    for line in result.lines:
+        print_fn(line)
+
+    if options.dry_run:
+        result.lines.append("Dry run: no files were modified.")
+        print_fn(result.lines[-1])
+        if result.failures:
+            result.exit_code = 1
+        return result
+
+    if not assume_yes:
+        answer = input_fn("Apply these changes? [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            result.lines.append("Aborted; nothing was written.")
+            print_fn(result.lines[-1])
+            return result
+
+    if config_changed:
+        ensure_unchanged(target, snapshot)
+        new_bytes = work_doc.encode_text(new_text)
+        backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
+        backup_mgr = BackupManager(backup_dir, keep=settings.backups.keep)
+        backup_info = None
+        if snapshot.exists:
+            try:
+                state_bytes = store.path.read_bytes() if store.path.is_file() else None
+            except OSError:
+                state_bytes = None
+            backup_info, created = backup_mgr.create(
+                snapshot.data,
+                target_path=str(target),
+                reason="pre-update",
+                state_data=state_bytes,
+            )
+            if created:
+                log.info("Backup created: %s", backup_info.path)
+            else:
+                log.info("Latest backup already contains identical content: %s", backup_info.path)
+        atomic_write_bytes(target, new_bytes, expected=snapshot)
+        result.backup_name = backup_info.name if backup_info else None
+        result.applied = True
+        try:
+            store.save(new_state)
+        except StateError:
+            _rollback_after_state_failure(target, snapshot, new_bytes)
+            raise
+        if result.backup_name:
+            result.lines.append(f"Backup: {result.backup_name}")
+            print_fn(result.lines[-1])
+    else:
+        store.save(new_state)
+        result.applied = True
+
+    try:
+        from .state import LastTargetStore
+
+        last_store = LastTargetStore(paths)
+        if last_store.load() != str(target):
+            last_store.save(target)
+    except Exception:  # pragma: no cover - convenience only
+        pass
+
+    result.lines.append(f"Updated {target}")
+    print_fn(result.lines[-1])
+    if result.failures:
+        result.exit_code = 1
+        for failure in result.failures:
+            log.error(failure)
+    return result
+
+
+def _rollback_after_state_failure(
+    target: Path, snapshot: FileSnapshot, written_bytes: bytes
+) -> None:
+    try:
+        current = take_snapshot(target)
+        if snapshot.exists:
+            atomic_write_bytes(target, snapshot.data, expected=current)
+        else:
+            if current.exists:
+                if current.data != written_bytes:
+                    raise TransactionErrorRollback("configuration changed during rollback")
+                target.unlink()
+    except Exception as exc:
+        raise StateError(
+            "State could not be saved and automatic rollback of the configuration failed "
+            f"({exc}). The original configuration bytes are preserved in the pre-update backup."
+        ) from exc
+
+
+class TransactionErrorRollback(Exception):
+    pass
