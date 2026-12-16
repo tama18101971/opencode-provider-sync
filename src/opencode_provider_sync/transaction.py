@@ -72,9 +72,12 @@ def _replace_with_retries(
     retries: int,
     retry_delay: float,
     sleep: Callable[[float], None],
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     attempts = max(1, retries)
     for attempt in range(attempts):
+        if before_replace is not None:
+            before_replace()
         if expected is not None:
             ensure_unchanged(destination, expected)
         try:
@@ -145,10 +148,6 @@ def atomic_write_bytes(
                     raise TransactionError("Temporary configuration file verification failed")
             if expected is not None:
                 ensure_unchanged(target, expected)
-            if before_replace is not None:
-                before_replace()
-            if expected is not None:
-                ensure_unchanged(target, expected)
             _replace_with_retries(
                 tmp_path,
                 os.fspath(target),
@@ -156,6 +155,7 @@ def atomic_write_bytes(
                 retries=retries,
                 retry_delay=retry_delay,
                 sleep=sleep,
+                before_replace=before_replace,
             )
             tmp_path = None
         finally:

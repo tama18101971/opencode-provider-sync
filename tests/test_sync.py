@@ -755,12 +755,12 @@ def test_atomic_write_failure_leaves_original_and_state_unchanged(
     target = env.project / "opencode.jsonc"
     original = _config_text()
     _write(target, original)
-    import opencode_provider_sync.sync as sync_module
+    import opencode_provider_sync.recovery as recovery_module
 
     def failing_write(*_args, **_kwargs):
         raise TransactionError("simulated disk failure")
 
-    monkeypatch.setattr(sync_module, "atomic_write_bytes", failing_write)
+    monkeypatch.setattr(recovery_module, "atomic_write_bytes", failing_write)
     with pytest.raises(TransactionError):
         _run(env, target, FakeClient({MODEL: _two_providers()}))
     assert _read_text(target) == original

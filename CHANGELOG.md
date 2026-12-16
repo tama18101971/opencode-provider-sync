@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Protected pair commit (`recovery.py`): `commit_pair`/`CommitResult`, private crash-recovery
+  marker (`check_recovery`, `recovery_marker_path`) and `apply_update` for confirmed GUI plans.
+  The commit re-verifies target/state snapshots under the single target lock, verifies the
+  pre-update backup bytes and ownership-state snapshot (including duplicate backups), refuses to
+  overwrite unreadable/unsupported ownership state, writes a private marker only for paired
+  config/state transitions, verifies the final pair, rolls back only exact own writes when state
+  fails, preserves external changes, and returns structured `recovery_required`/`stale` statuses.
+  Crash markers for a complete old or new pair are cleared by the next writer; mixed or unknown
+  pairs block normal updates. CLI `--yes` uses the same internal commit with a single GET, and
+  `UpdateResult.status`/scheduled logs use structured status instead of scanning output lines.
+  `StateStore.prepare_state_bytes`/`write_prepared_bytes`/`validate_state_bytes` prepare exact
+  state bytes once and keep existing `StateStore.save` fault-injection points working;
+  `atomic_write_bytes` runs `before_replace` before every replace attempt.
 - Read-only update planning: `prepare_update` builds a deterministic `PreparedUpdate`/`Preview`
   with `ModelDelta`, `VariantDecision` reason codes, safe `Issue` diagnostics, `Progress`
   callbacks, cancellation (`OperationCancelled`) and plan identity fingerprints covering file
@@ -40,6 +53,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Update application now commits configuration and ownership state as one protected pair: no
+  JSONC write or backup is created when the variant array is unchanged (state-only updates write
+  only state), changed plans/prices/cache TTL invalidate GUI confirmation, and price/order
+  changes are re-evaluated before commit. `PreparedUpdate` carries the state snapshot and
+  unreadable state files are reported as errors instead of being treated as absent.
 - Safe diff/output: `make_redacted_diff` now builds a safe projection from verified
   JSONC ASTs instead of redacting raw lines, preserving only managed variant ids,
   `body.provider.only`, `allow_fallbacks`, `sort`, `require_parameters` and

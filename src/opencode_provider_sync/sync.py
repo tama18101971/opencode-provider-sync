@@ -9,7 +9,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -29,27 +29,35 @@ from .errors import (
     ApiError,
     ConfigError,
     EmptyEndpointsError,
+    LockError,
     ModelNotFoundError,
     OperationCancelled,
     PlanChanged,
     SettingsError,
     StateError,
     ToolError,
+    TransactionError,
 )
 from .logging_utils import make_redacted_diff as _safe_redacted_diff
 from .logging_utils import redact_secrets_text
 from .paths import AppPaths, normalize_target_path
 from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_for_all
+from .recovery import (
+    CommitResult,
+    RecoveryRequiredError,
+    check_recovery,
+    commit_pair,
+)
 from .selection import LONG_VARIANT_LIST_WARNING, SelectionPlan, plan_selection
 from .services import FileVersion, Issue
 from .settings import Settings, parse_settings_bytes
 from .state import FileLock, ModelRecord, StateStore, TargetState, VariantRecord
 from .transaction import (
     FileSnapshot,
-    atomic_write_bytes,
     sha256_bytes,
     take_snapshot,
 )
+from .transaction import atomic_write_bytes as atomic_write_bytes
 from .variants import AUTO_VARIANT_ID, VariantSpec
 
 _LOGGER = logging.getLogger(__name__)
@@ -76,6 +84,7 @@ class UpdateOptions:
 @dataclass
 class UpdateResult:
     exit_code: int = 0
+    status: str = ""
     lines: list[str] = field(default_factory=list)
     diff: str = ""
     config_changed: bool = False
@@ -284,6 +293,7 @@ class PreparedUpdate:
     preview: Preview
     _request: UpdateRequest = field(repr=False, compare=False)
     _target_snapshot: FileSnapshot = field(repr=False, compare=False)
+    _state_snapshot: FileSnapshot = field(repr=False, compare=False)
     _settings_version: FileVersion = field(repr=False, compare=False)
     _state_version: FileVersion = field(repr=False, compare=False)
     _new_bytes: bytes | None = field(repr=False, compare=False)
@@ -1714,8 +1724,8 @@ def _prepare_update_impl(
     store = StateStore(paths, target)
     try:
         state_snapshot = take_snapshot(store.path)
-    except Exception:
-        state_snapshot = FileSnapshot(store.path, store.path.exists(), b"", "", 0, None)
+    except Exception as exc:
+        raise StateError(f"Cannot read ownership state {store.path}: {exc}") from None
     state_version = FileVersion.from_snapshot(store.path, state_snapshot)
     state, state_warnings = store.load()
     _emit_progress(progress, "read", 1, 1)
@@ -1889,6 +1899,7 @@ def _prepare_update_impl(
             preview=preview,
             _request=request,
             _target_snapshot=target_snapshot,
+            _state_snapshot=state_snapshot,
             _settings_version=settings_version,
             _state_version=state_version,
             _new_bytes=None,
@@ -2203,6 +2214,7 @@ def _prepare_update_impl(
         preview=preview,
         _request=request,
         _target_snapshot=target_snapshot,
+        _state_snapshot=state_snapshot,
         _settings_version=settings_version,
         _state_version=state_version,
         _new_bytes=new_bytes if config_changed else None,
@@ -2320,7 +2332,13 @@ def _run_update_locked(
     explicit_settings: bool = False,
     settings_version: FileVersion | None = None,
 ) -> UpdateResult:
-    store = StateStore(paths, target)
+    if not options.dry_run:
+        recovery_check = check_recovery(paths, target, cleanup=True)
+        if recovery_check.status == "recovery_required":
+            raise RecoveryRequiredError(
+                recovery_check.message
+                or "Recovery is required before updating this configuration target"
+            )
     api_client = client if client is not None else _build_client(settings, paths, options, log)
     request = UpdateRequest(
         target=target,
@@ -2345,13 +2363,12 @@ def _run_update_locked(
         log.warning(warning)
 
     if prepared._no_models_selected:
+        result.status = "no_changes"
         result.lines.append("No OpenRouter models selected for update; nothing to do.")
         print_fn(result.lines[-1])
         return result
 
     plans = prepared._plans
-    snapshot = prepared._target_snapshot
-    new_state = prepared._new_state
     config_changed = prepared.preview.config_changed
     state_changed = prepared.preview.state_changed
 
@@ -2421,6 +2438,7 @@ def _run_update_locked(
             result.lines.append(f"Failure: {failure}")
 
     if not config_changed and not state_changed:
+        result.status = "no_changes"
         result.lines.append("No changes: configuration is already up to date.")
         for line in result.lines:
             print_fn(line)
@@ -2439,6 +2457,7 @@ def _run_update_locked(
         print_fn(line)
 
     if options.dry_run:
+        result.status = "dry_run"
         result.lines.append("Dry run: no files were modified.")
         print_fn(result.lines[-1])
         if result.failures:
@@ -2448,57 +2467,37 @@ def _run_update_locked(
     if not assume_yes:
         answer = input_fn("Apply these changes? [y/N]: ").strip().lower()
         if answer not in ("y", "yes"):
+            result.status = "aborted"
             result.lines.append("Aborted; nothing was written.")
             print_fn(result.lines[-1])
             return result
 
     _verify_prepared_unchanged(prepared)
+    commit = _commit_prepared_update(prepared, paths=paths, settings=settings)
+    if commit.status == "no_changes":
+        result.status = "no_changes"
+        result.config_changed = False
+        result.state_changed = False
+        result.lines.append("No changes: configuration is already up to date.")
+        print_fn(result.lines[-1])
+        if result.failures:
+            result.exit_code = 1
+            for failure in result.failures:
+                log.error(failure)
+        return result
+    if not commit.applied:
+        error = commit._error
+        if error is not None:
+            raise error
+        raise TransactionError(f"Update failed with status {commit.status}")
 
-    if config_changed:
-        new_bytes = prepared._new_bytes
-        assert new_bytes is not None
-        backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
-        backup_mgr = BackupManager(backup_dir, keep=settings.backups.keep, target_path=str(target))
-        backup_info = None
-        if snapshot.exists:
-            try:
-                state_bytes = store.path.read_bytes() if store.path.is_file() else None
-            except OSError:
-                state_bytes = None
-            backup_info, created = backup_mgr.create(
-                snapshot.data,
-                target_path=str(target),
-                reason="pre-update",
-                state_data=state_bytes,
-            )
-            if created:
-                log.info("Backup created: %s", backup_info.path)
-            else:
-                log.info("Latest backup already contains identical content: %s", backup_info.path)
-        atomic_write_bytes(target, new_bytes, expected=snapshot)
-        result.backup_name = backup_info.name if backup_info else None
-        result.applied = True
-        try:
-            store.save(new_state)
-        except StateError:
-            _rollback_after_state_failure(target, snapshot, new_bytes)
-            raise
-        if result.backup_name:
-            result.lines.append(f"Backup: {result.backup_name}")
-            print_fn(result.lines[-1])
-    else:
-        store.save(new_state)
-        result.applied = True
-
-    try:
-        from .state import LastTargetStore
-
-        last_store = LastTargetStore(paths)
-        if last_store.load() != str(target):
-            last_store.save(target)
-    except Exception:  # pragma: no cover - convenience only
-        pass
-
+    result.applied = True
+    result.backup_name = commit.backup_name
+    if result.backup_name:
+        log.debug("Backup verified: %s", result.backup_name)
+        result.lines.append(f"Backup: {result.backup_name}")
+        print_fn(result.lines[-1])
+    result.status = "partial" if result.failures else "applied"
     result.lines.append(f"Updated {target}")
     print_fn(result.lines[-1])
     if result.failures:
@@ -2508,35 +2507,182 @@ def _run_update_locked(
     return result
 
 
-def _rollback_after_state_failure(
-    target: Path, snapshot: FileSnapshot, written_bytes: bytes
-) -> None:
-    try:
-        current = take_snapshot(target)
-        if current.exists and current.data != written_bytes:
-            raise TransactionErrorRollback(
-                "configuration was modified externally after writing; rollback skipped"
-            )
-        if snapshot.exists:
-            if not current.exists:
-                raise TransactionErrorRollback(
-                    "configuration was removed externally after writing; rollback skipped"
-                )
-            atomic_write_bytes(target, snapshot.data, expected=current)
-        else:
-            if current.exists:
-                target.unlink()
-    except Exception as exc:
-        backup_note = (
-            " The original configuration bytes are preserved in the pre-update backup."
-            if snapshot.exists
-            else ""
+def _commit_prepared_update(
+    prepared: PreparedUpdate,
+    *,
+    paths: AppPaths,
+    settings: Settings,
+    reason: str = "pre-update",
+) -> CommitResult:
+    target = Path(prepared.preview.target)
+    store = StateStore(paths, target)
+    state_before = prepared._state_snapshot
+    if prepared.preview.state_changed:
+        state_after: bytes | None = store.prepare_state_bytes(prepared._new_state)
+    else:
+        state_after = state_before.data if state_before.exists else None
+    if prepared._new_bytes is not None:
+        after = prepared._new_bytes
+    else:
+        after = prepared._target_snapshot.data if prepared._target_snapshot.exists else b""
+    backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
+    manager = BackupManager(backup_dir, keep=settings.backups.keep, target_path=str(target))
+    result = commit_pair(
+        target,
+        prepared._target_snapshot,
+        after,
+        state_before,
+        state_after,
+        paths=paths,
+        manager=manager,
+        reason=reason,
+    )
+    combined_issues = tuple(prepared.preview.issues) + tuple(result.issues)
+    return replace(
+        result,
+        issues=combined_issues,
+        counts=prepared.preview.counts,
+    )
+
+
+def apply_update(
+    prepared: PreparedUpdate,
+    *,
+    confirmed_id: str,
+    client: Any | None = None,
+    progress: ProgressFn | None = None,
+    cancelled: CancelFn | None = None,
+) -> CommitResult:
+    """Apply a confirmed GUI update plan after re-verifying all inputs."""
+    preview = prepared.preview
+    if confirmed_id != preview.plan_id:
+        error = PlanChanged("Update plan confirmation does not match the prepared plan")
+        return CommitResult(
+            status="stale",
+            exit_code=1,
+            issues=(_issue("plan_changed", "error", str(error)),),
+            counts=preview.counts,
+            _error=error,
         )
-        raise StateError(
-            "State could not be saved and automatic rollback of the configuration failed "
-            f"({exc}). External changes were left untouched.{backup_note}"
-        ) from exc
-
-
-class TransactionErrorRollback(Exception):
-    pass
+    if cancelled is not None and cancelled():
+        return CommitResult(
+            status="cancelled",
+            exit_code=130,
+            counts=preview.counts,
+        )
+    if not preview.can_apply:
+        return CommitResult(
+            status="no_changes",
+            applied=False,
+            exit_code=0,
+            issues=preview.issues,
+            counts=preview.counts,
+        )
+    request = prepared._request
+    try:
+        candidate = prepare_update(
+            request,
+            client=client,
+            progress=progress,
+            cancelled=cancelled,
+        )
+    except OperationCancelled:
+        return CommitResult(
+            status="cancelled",
+            exit_code=130,
+            counts=preview.counts,
+        )
+    except (PlanChanged, SettingsError, ConfigError) as exc:
+        return CommitResult(
+            status="stale",
+            exit_code=1,
+            issues=(_issue("plan_changed", "error", str(exc)),),
+            counts=preview.counts,
+            _error=exc,
+        )
+    except ToolError as exc:
+        return CommitResult(
+            status="failed",
+            exit_code=1,
+            issues=(_issue("recheck_failed", "error", str(exc)),),
+            counts=preview.counts,
+            _error=exc,
+        )
+    if candidate.preview.plan_id != preview.plan_id:
+        plan_error = PlanChanged("Update plan changed during re-verification; confirm the new plan")
+        return CommitResult(
+            status="stale",
+            exit_code=1,
+            issues=(_issue("plan_changed", "error", str(plan_error)),),
+            counts=preview.counts,
+            _error=plan_error,
+        )
+    if not candidate.preview.can_apply:
+        return CommitResult(
+            status="no_changes",
+            applied=False,
+            exit_code=0,
+            issues=candidate.preview.issues,
+            counts=candidate.preview.counts,
+        )
+    settings = request.settings if request.settings is not None else Settings()
+    target = Path(candidate.preview.target)
+    try:
+        lock = FileLock(
+            request.paths.lock_file_for_target(target),
+            timeout=settings.lock_timeout_seconds,
+        )
+        with lock:
+            recovery_check = check_recovery(request.paths, target, cleanup=True)
+            if recovery_check.status == "recovery_required":
+                recovery_error = RecoveryRequiredError(
+                    recovery_check.message
+                    or "Recovery is required before updating this configuration target"
+                )
+                return CommitResult(
+                    status="recovery_required",
+                    exit_code=1,
+                    backup_name=recovery_check.backup_name,
+                    issues=tuple(candidate.preview.issues) + recovery_check.issues,
+                    counts=candidate.preview.counts,
+                    _error=recovery_error,
+                )
+            try:
+                _verify_prepared_unchanged(candidate)
+            except PlanChanged as exc:
+                return CommitResult(
+                    status="stale",
+                    exit_code=1,
+                    issues=tuple(candidate.preview.issues)
+                    + (_issue("plan_changed", "error", str(exc)),),
+                    counts=candidate.preview.counts,
+                    _error=exc,
+                )
+            if cancelled is not None and cancelled():
+                raise OperationCancelled("Update cancelled")
+            _emit_progress(progress, "commit", 0, 1)
+            commit = _commit_prepared_update(
+                candidate,
+                paths=request.paths,
+                settings=settings,
+            )
+            _emit_progress(progress, "commit", 1, 1)
+    except OperationCancelled:
+        return CommitResult(
+            status="cancelled",
+            exit_code=130,
+            counts=candidate.preview.counts,
+        )
+    except LockError as exc:
+        return CommitResult(
+            status="failed",
+            exit_code=1,
+            issues=(_issue("lock_error", "error", str(exc)),),
+            counts=preview.counts,
+            _error=exc,
+        )
+    if commit.status == "applied" and commit.counts is not None:
+        failures = int(getattr(commit.counts, "failures", 0))
+        if failures > 0:
+            return replace(commit, status="partial", exit_code=1)
+    return commit

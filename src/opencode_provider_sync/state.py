@@ -18,11 +18,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import __version__
-from .errors import LockError, StateError
+from . import __version__, transaction
+from .errors import LockError, StateError, TransactionError
 from .paths import AppPaths, normalize_target_path, target_id
+from .transaction import FileSnapshot
 
 STATE_SCHEMA = 1
+
+
+def atomic_write_bytes(*args: Any, **kwargs: Any) -> None:
+    """Call through the transaction module so test fault injection can patch either place."""
+    transaction.atomic_write_bytes(*args, **kwargs)
+
+
+def _encode_state_json(payload: Any) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
+        "utf-8"
+    )
 
 
 @dataclass
@@ -110,6 +122,26 @@ class TargetState:
         return TargetState(target=self.target, models=copied_models, updated_at=self.updated_at)
 
 
+def validate_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str | None:
+    """Return a reason when existing state bytes cannot be safely overwritten."""
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "unreadable JSON"
+    if not isinstance(payload, dict):
+        return "not a JSON object"
+    if type(payload.get("schema")) is not int or payload.get("schema") != STATE_SCHEMA:
+        return "unsupported schema"
+    stored_target = payload.get("target")
+    if not isinstance(stored_target, str) or not stored_target.strip():
+        return "missing target"
+    if normalize_target_path(stored_target) != normalize_target_path(target):
+        return "different target"
+    if not isinstance(payload.get("models"), dict):
+        return "invalid models field"
+    return None
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -117,9 +149,7 @@ def _now_iso() -> str:
 def _atomic_write_json(path: Path, payload: Any, *, private: bool = True) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = (
-            json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        ).encode("utf-8")
+        encoded = _encode_state_json(payload)
         fd, tmp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -143,11 +173,19 @@ def _atomic_write_json(path: Path, payload: Any, *, private: bool = True) -> Non
         raise StateError(f"Cannot write state file {path}: {exc}") from None
 
 
+@dataclass(frozen=True)
+class _PreparedStateWrite:
+    data: bytes
+    expected: FileSnapshot | None = None
+    before_replace: Callable[[], None] | None = None
+
+
 class StateStore:
     def __init__(self, paths: AppPaths, target: str | os.PathLike[str]) -> None:
         self.paths = paths
         self.target = os.path.abspath(os.path.expanduser(os.fspath(target)))
         self.path = paths.state_file_for_target(self.target)
+        self._prepared_write: _PreparedStateWrite | None = None
 
     def load(self) -> tuple[TargetState, list[str]]:
         warnings: list[str] = []
@@ -213,10 +251,68 @@ class StateStore:
             warnings,
         )
 
-    def save(self, state: TargetState) -> None:
+    def prepare_state_bytes(self, state: TargetState) -> bytes:
+        """Assign target/timestamp once and return the exact bytes to commit."""
         state.target = self.target
         state.updated_at = _now_iso()
-        _atomic_write_json(self.path, state.to_json(), private=True)
+        return _encode_state_json(state.to_json())
+
+    def _write_bytes(
+        self,
+        data: bytes,
+        *,
+        expected: FileSnapshot | None = None,
+        before_replace: Callable[[], None] | None = None,
+    ) -> None:
+        try:
+            atomic_write_bytes(
+                self.path,
+                data,
+                expected=expected,
+                before_replace=before_replace,
+            )
+        except (TransactionError, OSError) as exc:
+            raise StateError(f"Cannot write state file {self.path}: {exc}") from None
+
+    def write_prepared_bytes(
+        self,
+        data: bytes,
+        *,
+        expected: FileSnapshot | None = None,
+        before_replace: Callable[[], None] | None = None,
+    ) -> None:
+        """Write exact prepared state bytes while preserving ``save`` overrides."""
+        self._prepared_write = _PreparedStateWrite(
+            data=data,
+            expected=expected,
+            before_replace=before_replace,
+        )
+        try:
+            self.save(TargetState(target=self.target))
+        finally:
+            self._prepared_write = None
+
+    def save(
+        self,
+        state: TargetState,
+        *,
+        expected: FileSnapshot | None = None,
+        data: bytes | None = None,
+        before_replace: Callable[[], None] | None = None,
+    ) -> None:
+        pending = self._prepared_write
+        if pending is not None and expected is None and data is None and before_replace is None:
+            self._prepared_write = None
+            self._write_bytes(
+                pending.data,
+                expected=pending.expected,
+                before_replace=pending.before_replace,
+            )
+            return
+        state.target = self.target
+        state.updated_at = _now_iso()
+        encoded = data if data is not None else _encode_state_json(state.to_json())
+        self._write_bytes(encoded, expected=expected, before_replace=before_replace)
 
 
 class LastTargetStore:

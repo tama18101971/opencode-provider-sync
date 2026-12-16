@@ -5,11 +5,12 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S06 completed per `docs/GUI_PROGRESS.md`
+- GUI 0.3.0 implementation in progress: S01–S07 completed per `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
   reliability/generation completion, safe AST-projected diff/output with log path collision
   protection, shared read services/client configuration with metadata refresh and cache
-  token pricing, and read-only update plan preparation with fingerprints/decisions/issues).
+  token pricing, read-only update plan preparation with fingerprints/decisions/issues, and
+  protected pair commit with crash-recovery marker, backup verification and GUI `apply_update`).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -132,6 +133,21 @@
 - [x] Tests: new `tests/test_update_plan.py` (17 tests covering T5, E7–E8 core, parity,
   state-only, 404, partial failure, reorder, alias mismatch, changed inputs, P03 and K07);
   targeted suite 93 passed; full K suite 504 passed / 3 deselected (see `docs/GUI_PROGRESS.md`).
+
+### GUI 0.3.0 - S07 confirmed plan commit
+- [x] Added `recovery.py` with `commit_pair`/`CommitResult`, private recovery marker and
+  `check_recovery`; verified backups, protected config/state pair writes, bounded rollback that
+  preserves external edits, unknown-schema state refusal and structured stale/failed/
+  recovery_required statuses.
+- [x] Added GUI `apply_update` (confirmation id, read-only re-prepare, plan fingerprint compare,
+  single target lock, under-lock version/recovery check, partial status) and routed CLI
+  `run_update` through the same internal commit without a second GET; added structured
+  `UpdateResult.status` and state preparation/validation helpers; `atomic_write_bytes` now runs
+  `before_replace` before every replace attempt.
+- [x] Tests: new `tests/test_update_commit.py` (19 tests covering E7 recheck, cache TTL, P03–P04,
+  K07, state-only, ENOSPC/post-replace failure, crash markers, backup verification, unknown state,
+  cancellation, cross-process lock and direct commit); targeted suite 68 passed; full K suite
+  523 passed / 3 deselected (see `docs/GUI_PROGRESS.md`).
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

@@ -913,8 +913,13 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
 def _scheduled_result_status(result: Any) -> str:
     if result.exit_code != 0:
         return "failed"
-    if any("Aborted" in line for line in result.lines):
+    status = getattr(result, "status", "")
+    if status == "aborted":
         return "aborted"
+    if status == "cancelled":
+        return "cancelled"
+    if status in ("no_changes", "dry_run"):
+        return "no_changes"
     if not result.config_changed and not result.state_changed and not result.failures:
         return "no_changes"
     return "success"
