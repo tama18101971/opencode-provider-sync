@@ -16,6 +16,14 @@ Linux и macOS).
 
 > English version: [README.md](README.md)
 
+## Как это выглядит
+
+![Выбор провайдера OpenRouter и reasoning effort в OpenCode](docs/screen0.jpg)
+
+Программа позволяет выбирать провайдера OpenRouter и уровень reasoning effort непосредственно в
+интерфейсе OpenCode, без ручного редактирования JSON-конфигурации. На скриншоте показан режим
+reasoning matrix с выбранным вариантом провайдера и уровня reasoning effort.
+
 ## Чем отличается от оригинала
 
 | Область | Оригинальный проект | Этот форк |

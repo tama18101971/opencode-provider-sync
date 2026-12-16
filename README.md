@@ -15,6 +15,14 @@ safety, security and predictable behaviour on Windows 11 (with Linux/macOS suppo
 
 > Русская версия: [README.ru.md](README.ru.md)
 
+## Preview
+
+![OpenCode provider and reasoning effort selector](docs/screen0.jpg)
+
+The tool lets you select the OpenRouter provider and reasoning effort level directly in the
+OpenCode interface, without manually editing the JSON configuration. The screenshot shows
+reasoning matrix mode with a provider and effort variant selected.
+
 ## Why a fork?
 
 The original tool can be useful, but it has correctness and safety problems on modern OpenCode:
