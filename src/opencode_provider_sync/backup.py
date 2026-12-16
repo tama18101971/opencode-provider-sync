@@ -8,7 +8,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -169,11 +169,18 @@ class BackupManager:
         target_path: str,
         reason: str,
         state_data: bytes | None = None,
+        refresh_duplicate_state: bool = True,
+        prune: bool = True,
     ) -> tuple[BackupInfo, bool]:
         """Create a backup. Returns ``(info, created)``; skips identical latest content.
 
         ``state_data`` (ownership state bytes, if any) is stored in the manifest so
-        restoring a backup can restore matching ownership information.
+        restoring a backup can restore matching ownership information. When only the
+        state snapshot changed for identical configuration bytes, the latest manifest
+        is refreshed in place by default (historical behavior); callers that must not
+        mutate an existing copy (manual backup) can pass ``refresh_duplicate_state=False``
+        to create a separate copy instead. ``prune=False`` defers retention until a
+        caller confirms a protected operation succeeded.
         """
         digest = sha256_bytes(data)
         state_digest = sha256_bytes(state_data) if state_data is not None else None
@@ -187,9 +194,14 @@ class BackupManager:
                 except OSError:
                     same_content = False
                 if same_content:
-                    # Never duplicate a copy with identical configuration bytes. If only the
-                    # ownership state snapshot changed, refresh the manifest in place.
-                    if latest.state_sha256 != state_digest or latest.state_present != state_present:
+                    same_state = (
+                        latest.state_sha256 == state_digest
+                        and latest.state_present == state_present
+                    )
+                    if same_state:
+                        return latest, False
+                    if refresh_duplicate_state:
+                        # Refresh the ownership state snapshot in place (legacy dedupe).
                         try:
                             existing_meta = json.loads(latest.meta_path.read_text(encoding="utf-8"))
                         except (OSError, ValueError, UnicodeDecodeError) as exc:
@@ -225,7 +237,9 @@ class BackupManager:
                             state_sha256=state_digest,
                             state_present=state_present,
                         )
-                    return latest, False
+                        return latest, False
+                    # Otherwise fall through and create a separate copy without touching
+                    # the existing manifest/state snapshot.
         self._ensure_dir()
         now = self._now()
         target = Path(target_path)
@@ -276,14 +290,23 @@ class BackupManager:
             state_sha256=state_digest,
             state_present=state_present,
         )
-        self.prune()
+        if prune:
+            self.prune(protected={info.name})
         return info, True
 
-    def prune(self) -> list[BackupInfo]:
-        """Keep the newest ``keep`` backups; return removed backup infos."""
+    def prune(self, *, protected: Collection[str] = ()) -> list[BackupInfo]:
+        """Keep the newest ``keep`` backups; never remove protected names."""
         infos = self.list_backups()
+        protected_names = set(protected)
         removed: list[BackupInfo] = []
-        for info in infos[self.keep :]:
+        kept = 0
+        for info in infos:
+            if info.name in protected_names:
+                kept += 1
+                continue
+            if kept < self.keep:
+                kept += 1
+                continue
             try:
                 info.path.unlink()
             except OSError:
@@ -304,10 +327,16 @@ class BackupManager:
             or "\\" in identifier
         ):
             raise BackupError("Backup identifier must be a plain file name")
-        for info in self.list_backups():
-            if info.name == identifier or info.path.stem == identifier:
-                return info
-        raise BackupError(f"Backup not found: {identifier}")
+        matches = [
+            info
+            for info in self.list_backups()
+            if info.name == identifier or info.path.stem == identifier
+        ]
+        if not matches:
+            raise BackupError(f"Backup not found: {identifier}")
+        if len(matches) > 1:
+            raise BackupError("Ambiguous backup identifier; specify the full backup file name")
+        return matches[0]
 
     def verify(self, info: BackupInfo) -> bytes:
         """Validate manifest and SHA-256 of a backup; return its bytes."""

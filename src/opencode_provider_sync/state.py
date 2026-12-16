@@ -142,6 +142,39 @@ def validate_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str 
     return None
 
 
+def validate_backup_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str | None:
+    """Strictly validate ownership state restored from a backup manifest.
+
+    In addition to the schema/target checks used for overwriting live state, every
+    model record and variant entry must be valid so a backup cannot silently drop
+    ownership information.
+    """
+    base_problem = validate_state_bytes(data, target=target)
+    if base_problem is not None:
+        return base_problem
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "unreadable JSON"
+    models_raw = payload.get("models")
+    if not isinstance(models_raw, dict):
+        return "invalid models field"
+    for model_key, raw in models_raw.items():
+        if not isinstance(model_key, str) or not model_key.strip():
+            return "invalid model key"
+        if not isinstance(raw, dict):
+            return f"invalid record for {model_key!r}"
+        record = ModelRecord.from_json(raw)
+        if record is None:
+            return f"invalid record for {model_key!r}"
+        raw_variants = raw.get("variants")
+        if not isinstance(raw_variants, dict):
+            return f"invalid variants for {model_key!r}"
+        if len(record.variants) != len(raw_variants):
+            return f"invalid variant entries for {model_key!r}"
+    return None
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 

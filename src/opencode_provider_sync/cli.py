@@ -20,20 +20,17 @@ from .cache import ApiCache
 from .config import (
     ConfigDocument,
     check_config_structure,
-    detect_codec,
 )
 from .discovery import DiscoveryResult, choose_write_target, discover_configs
 from .errors import (
     BackupError,
     ConfigError,
     SettingsError,
-    StateError,
     ToolError,
 )
 from .logging_utils import (
     read_last_scheduled_log_result,
     redact_secrets_text,
-    safe_diff_unavailable,
     scheduled_log_path,
     setup_logging,
     validate_log_path,
@@ -50,12 +47,18 @@ from .providers import (
     sort_endpoints,
     typical_request_cost,
 )
+from .recovery import (
+    CopyRow,
+    apply_restore,
+    create_copy,
+    list_copies,
+    prepare_restore,
+)
 from .scheduler import Scheduler, build_scheduled_command, validate_time
 from .selection import SelectionPlan
 from .settings import SORT_CHOICES, CostSettings, Settings, load_settings, parse_settings_bytes
-from .state import FileLock, StateStore
-from .sync import FileVersion, UpdateOptions, make_redacted_diff, run_update
-from .transaction import atomic_write_bytes, take_snapshot
+from .state import StateStore
+from .sync import FileVersion, UpdateOptions, run_update
 from .variants import build_variant_specs
 
 _LOGGER = logging.getLogger(__name__)
@@ -448,17 +451,20 @@ def _print_backups(backups: Sequence[BackupInfo]) -> None:
     _print_table(["Name", "Created", "Bytes", "SHA-256", "Reason"], rows)
 
 
-def _validate_and_decode_backup(target: Path, backup_bytes: bytes) -> tuple[ConfigDocument, str]:
-    encoding = detect_codec(backup_bytes)
-    try:
-        text = backup_bytes.decode(encoding)
-    except UnicodeDecodeError as exc:
-        raise BackupError(f"Backup cannot be decoded: {exc}") from None
-    try:
-        doc = ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
-    except ConfigError as exc:
-        raise BackupError(f"Backup is not a valid OpenCode configuration: {exc}") from None
-    return doc, text
+def _print_copy_rows(rows: Sequence[CopyRow]) -> None:
+    infos = [row.info for row in rows if row.info is not None]
+    _print_backups(infos)
+    for row in rows:
+        for issue in row.issues:
+            print(f"warning: {issue.message}", file=sys.stderr)
+
+
+def _print_restore_issues(issues: Sequence[Any], *, skip_codes: Sequence[str] = ()) -> None:
+    skipped = set(skip_codes)
+    for issue in issues:
+        if issue.code in skipped:
+            continue
+        print(f"warning: {issue.message}", file=sys.stderr)
 
 
 def _model_excluded_by(args: argparse.Namespace, settings: Settings, model: ModelInfo) -> bool:
@@ -1230,163 +1236,112 @@ def cmd_backup(args: argparse.Namespace) -> int:
     paths = AppPaths.resolve()
     settings, _logger = _load(args, paths)
     settings = _apply_common_overrides(settings, args)
-    target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
-    manager = _backup_manager(settings, paths, target)
+    target, _source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
     if getattr(args, "list_backups", False):
-        _print_backups(manager.list_backups())
+        rows = list_copies(target, settings, paths)
+        _print_copy_rows(rows)
         return 0
-    if not target.is_file():
-        print(f"error: configuration not found: {target}", file=sys.stderr)
-        return 1
-    try:
-        data = target.read_bytes()
-    except OSError as exc:
-        print(f"error: cannot read configuration {target}: {exc}", file=sys.stderr)
-        return 1
+    result = create_copy(
+        target,
+        settings,
+        paths,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    for issue in result.issues:
+        print(f"warning: {issue.message}", file=sys.stderr)
+    info = result.info
     if getattr(args, "dry_run", False):
-        existing = manager.list_backups()
-        identical = False
-        if existing:
-            try:
-                identical = existing[0].path.read_bytes() == data
-            except OSError:
-                identical = False
-        if identical:
+        if result.status == "no_change" and info is not None:
             print(
                 "Dry run: no new backup copy would be created: latest backup already matches "
-                f"current configuration ({existing[0].name})"
+                f"current configuration ({info.name})"
             )
         else:
             print(f"Dry run: would create backup of {target} (no files were written).")
         return 0
-    store = StateStore(paths, target)
-    try:
-        state_bytes = store.path.read_bytes() if store.path.is_file() else None
-    except OSError:
-        state_bytes = None
-    info, created = manager.create(
-        data,
-        target_path=str(target),
-        reason="manual",
-        state_data=state_bytes,
-    )
-    if created:
+    if result.status == "created" and info is not None:
         print(f"Created backup: {info.path}")
-    else:
+    elif info is not None:
         print(
-            f"No new backup created: latest backup already matches current configuration ({info.name})"
+            "No new backup created: latest backup already matches current configuration "
+            f"({info.name})"
         )
     return 0
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
     paths = AppPaths.resolve()
-    settings, _logger = _load(args, paths)
+    settings, _logger, _settings_path, _explicit, settings_version = _load_update_settings(
+        args, paths
+    )
     settings = _apply_common_overrides(settings, args)
     target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
-    manager = _backup_manager(settings, paths, target)
-    backups = manager.list_backups()
+    rows = list_copies(target, settings, paths)
+    infos = [row.info for row in rows if row.info is not None]
     if getattr(args, "list_backups", False):
-        _print_backups(backups)
+        _print_copy_rows(rows)
         return 0
-    if not backups:
+    if not infos:
         raise BackupError("No backups found for this target")
+    selected_name: str
     if getattr(args, "latest", False):
-        selected = backups[0]
+        selected_name = infos[0].name
     elif args.backup:
-        selected = manager.resolve(args.backup)
+        selected_name = str(args.backup)
     else:
         if not sys.stdin.isatty() or getattr(args, "yes", False):
             raise BackupError("Specify a backup name or --latest (use --list to view backups)")
         print("Available backups:")
-        for index, info in enumerate(backups, start=1):
+        for index, info in enumerate(infos, start=1):
             print(f"  {index}. {info.name}  {info.created_at}  {info.reason}")
         answer = input("Select backup number to restore: ").strip()
-        if not answer.isdigit() or not (1 <= int(answer) <= len(backups)):
+        if not answer.isdigit() or not (1 <= int(answer) <= len(infos)):
             raise BackupError("Invalid backup selection; nothing was changed")
-        selected = backups[int(answer) - 1]
+        selected_name = infos[int(answer) - 1].name
 
-    backup_bytes = manager.verify(selected)
-    state_bytes = manager.verify_state(selected)
-    if state_bytes is not None:
-        try:
-            parsed_state = json.loads(state_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            raise BackupError(
-                "Ownership state stored in the backup is invalid; refusing to restore"
-            ) from None
-        if not isinstance(parsed_state, dict):
-            raise BackupError(
-                "Ownership state stored in the backup is invalid; refusing to restore"
-            )
-    _backup_doc, backup_text = _validate_and_decode_backup(target, backup_bytes)
-
-    snapshot = take_snapshot(target)
-    current_text = ""
-    current_decode_failed = False
-    if snapshot.exists:
-        try:
-            current_text = snapshot.data.decode(detect_codec(snapshot.data))
-        except UnicodeDecodeError:
-            current_text = ""
-            current_decode_failed = True
-    if snapshot.exists and snapshot.data == backup_bytes:
-        print(f"Configuration already matches selected backup {selected.name}; nothing to restore.")
+    prepared = prepare_restore(
+        target,
+        selected_name,
+        settings,
+        paths,
+        settings_version=settings_version,
+    )
+    if prepared.no_change:
+        print(f"Configuration already matches selected backup {prepared.name}; nothing to restore.")
+        _print_restore_issues(prepared.issues, skip_codes=("replaces_configuration",))
         return 0
+    _print_restore_issues(prepared.issues)
     if getattr(args, "diff", False):
-        if current_decode_failed:
-            print(safe_diff_unavailable(target))
-        else:
-            print(make_redacted_diff(current_text, backup_text, target))
+        print(prepared.redacted_diff)
     if getattr(args, "dry_run", False):
-        print(f"Dry run: would restore backup {selected.name} to {target} (source: {source}).")
+        print(f"Dry run: would restore backup {prepared.name} to {target} (source: {source}).")
         return 0
     if not getattr(args, "yes", False):
         if not sys.stdin.isatty():
             raise ToolError("Refusing to restore without --yes in non-interactive mode")
-        answer = input(f"Restore backup {selected.name} over {target}? [y/N]: ").strip().lower()
+        answer = input(f"Restore backup {prepared.name} over {target}? [y/N]: ").strip().lower()
         if answer not in ("y", "yes"):
             print("Aborted; nothing was written.")
             return 0
 
-    with FileLock(paths.lock_file_for_target(target), timeout=settings.lock_timeout_seconds):
-        snapshot = take_snapshot(target)
-        if snapshot.exists and snapshot.data == backup_bytes:
-            print(
-                "Configuration changed and now already matches the selected backup; nothing to restore."
-            )
-            return 0
-        state_store = StateStore(paths, target)
-        safety_name: str | None = None
-        if snapshot.exists:
-            try:
-                current_state_bytes = (
-                    state_store.path.read_bytes() if state_store.path.is_file() else None
-                )
-            except OSError:
-                current_state_bytes = None
-            safety, _created = manager.create(
-                snapshot.data,
-                target_path=str(target),
-                reason="pre-restore",
-                state_data=current_state_bytes,
-            )
-            safety_name = safety.name
-        atomic_write_bytes(target, backup_bytes, expected=snapshot)
-        if selected.state_present is False:
-            if state_store.path.exists():
-                try:
-                    state_store.path.unlink()
-                except OSError as exc:
-                    raise StateError(
-                        f"Configuration restored, but ownership state could not be removed: {exc}"
-                    ) from None
-        elif state_bytes is not None:
-            state_snapshot = take_snapshot(state_store.path)
-            atomic_write_bytes(state_store.path, state_bytes, expected=state_snapshot)
-        print(f"Restored backup {selected.name} to {target}")
-        if safety_name:
-            print(f"Safety backup of previous configuration: {safety_name}")
+    result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    if result.exit_code != 0:
+        error = result.error
+        if isinstance(error, ToolError):
+            raise error
+        if error is not None:
+            raise error
+        for issue in result.issues:
+            print(f"error: {issue.message}", file=sys.stderr)
+        return int(result.exit_code)
+    if result.status == "no_changes":
+        print(f"Configuration already matches selected backup {prepared.name}; nothing to restore.")
+        _print_restore_issues(result.issues, skip_codes=("replaces_configuration",))
+        return 0
+    print(f"Restored backup {prepared.name} to {target}")
+    if result.backup_name:
+        print(f"Safety backup of previous configuration: {result.backup_name}")
+    _print_restore_issues(result.issues, skip_codes=("replaces_configuration",))
     return 0
 
 

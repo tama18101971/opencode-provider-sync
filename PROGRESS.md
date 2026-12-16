@@ -5,12 +5,14 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S07 completed per `docs/GUI_PROGRESS.md`
+- GUI 0.3.0 implementation in progress: S01–S08 completed per `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
   reliability/generation completion, safe AST-projected diff/output with log path collision
   protection, shared read services/client configuration with metadata refresh and cache
-  token pricing, read-only update plan preparation with fingerprints/decisions/issues, and
-  protected pair commit with crash-recovery marker, backup verification and GUI `apply_update`).
+  token pricing, read-only update plan preparation with fingerprints/decisions/issues,
+  protected pair commit with crash-recovery marker, backup verification and GUI `apply_update`,
+  and manual backup/restore services with manifest/version checks, deferred retention, safe
+  diff previews, legacy-state handling and confirmed recovery completion).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),

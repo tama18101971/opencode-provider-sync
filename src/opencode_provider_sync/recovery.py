@@ -5,24 +5,34 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import transaction
-from .backup import BackupManager
+from .backup import BACKUP_SCHEMA, BackupInfo, BackupManager
+from .config import ConfigDocument, detect_codec
 from .errors import (
     BackupError,
+    ConfigError,
+    LockError,
     PlanChanged,
     StateError,
     ToolError,
     TransactionError,
 )
-from .logging_utils import redact_secrets_text
-from .paths import AppPaths, target_id
-from .services import Issue
-from .state import LastTargetStore, StateStore, validate_state_bytes
+from .logging_utils import make_redacted_diff, redact_secrets_text, safe_diff_unavailable
+from .paths import AppPaths, normalize_target_path, target_id
+from .services import FileVersion, Issue
+from .settings import Settings
+from .state import (
+    FileLock,
+    LastTargetStore,
+    StateStore,
+    validate_backup_state_bytes,
+    validate_state_bytes,
+)
 from .transaction import FileSnapshot, sha256_bytes, take_snapshot
 
 MARKER_SCHEMA = 1
@@ -52,6 +62,74 @@ class CommitResult:
     config_written: bool = False
     state_written: bool = False
     _error: BaseException | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def error(self) -> BaseException | None:
+        return self._error
+
+
+@dataclass(frozen=True)
+class CopyRow:
+    """Safe description of one backup copy in the target's backup directory."""
+
+    info: BackupInfo | None
+    integrity: str  # unchecked | ok | invalid
+    state_present: bool | None
+    issues: tuple[Issue, ...] = ()
+
+
+@dataclass(frozen=True)
+class CopyResult:
+    """Result of manually creating a backup copy."""
+
+    status: str  # created | deduplicated | would_create | no_change
+    info: BackupInfo | None = None
+    issues: tuple[Issue, ...] = ()
+
+
+@dataclass(frozen=True, repr=False)
+class PreparedRestore:
+    """Verified restore candidate bound to its selected copy and local file versions."""
+
+    prepared_id: str
+    target: Path
+    name: str
+    manifest_sha256: str
+    backup_sha256: str
+    state_sha256: str | None
+    state_present: bool | None
+    target_version: FileVersion
+    settings_version: FileVersion
+    state_version: FileVersion
+    redacted_diff: str
+    issues: tuple[Issue, ...]
+    no_change: bool
+    _backup_bytes: bytes = field(repr=False, compare=False)
+    _state_bytes: bytes | None = field(repr=False, compare=False)
+    _settings: Settings = field(repr=False, compare=False)
+    _paths: AppPaths = field(repr=False, compare=False)
+    _target_snapshot: FileSnapshot = field(repr=False, compare=False)
+    _state_snapshot: FileSnapshot = field(repr=False, compare=False)
+    warning: str = "Restoring this backup replaces the entire OpenCode configuration file."
+
+    @property
+    def safe_diff(self) -> str:
+        return self.redacted_diff
+
+    @property
+    def state_action(self) -> str:
+        if self.state_present is True:
+            return "restore"
+        if self.state_present is False:
+            return "delete"
+        return "leave"
+
+    def __repr__(self) -> str:
+        return (
+            f"PreparedRestore(prepared_id={self.prepared_id!r}, "
+            f"target={str(self.target)!r}, name={self.name!r}, "
+            f"state_present={self.state_present!r}, no_change={self.no_change!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -92,12 +170,12 @@ def recovery_marker_path(paths: AppPaths, target: Path | str) -> Path:
 marker_path = recovery_marker_path
 
 
-def _issue(code: str, severity: str, message: str) -> Issue:
+def _issue(code: str, severity: str, message: str, *, field: str = "recovery") -> Issue:
     return Issue(
         code=code,
         severity=severity,
         message=redact_secrets_text(message),
-        field="recovery",
+        field=field,
     )
 
 
@@ -323,6 +401,649 @@ def check_recovery(paths: AppPaths, target: Path | str, *, cleanup: bool = True)
     return _recovery_required_check(marker_file, message, backup_name=marker.backup_name)
 
 
+def _backup_manager(settings: Settings, paths: AppPaths, target: Path) -> BackupManager:
+    backup_dir = settings.resolved_backup_dir(paths.backups_dir_for_target(target))
+    return BackupManager(backup_dir, keep=settings.backups.keep, target_path=str(target))
+
+
+def _backup_dir_lock(paths: AppPaths, directory: Path, timeout: float) -> FileLock:
+    return FileLock(paths.lock_file_for_target(directory), timeout=timeout)
+
+
+def _strict_parse_backup(target: Path, backup_bytes: bytes) -> str:
+    encoding = detect_codec(backup_bytes)
+    try:
+        text = backup_bytes.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise BackupError(f"Backup cannot be decoded: {exc}") from None
+    try:
+        ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
+    except ConfigError as exc:
+        raise BackupError(f"Backup is not a valid OpenCode configuration: {exc}") from None
+    return text
+
+
+def _version_payload(version: FileVersion) -> dict[str, Any]:
+    return {
+        "path": version.normalized_path,
+        "exists": version.exists,
+        "sha256": version.sha256,
+    }
+
+
+def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[CopyRow, ...]:
+    """List backups for one target with integrity and state presence information.
+
+    Foreign manifests in a shared backup directory are never shown. Manifests that
+    cannot be parsed or have no trustworthy target produce only a depersonalized
+    warning row (``info=None``).
+    """
+    target_path = Path(target).expanduser().absolute()
+    manager = _backup_manager(settings, paths, target_path)
+    directory = manager.directory
+    if not directory.is_dir():
+        return ()
+    rows: list[CopyRow] = []
+    seen_names: set[str] = set()
+    for info in manager.list_backups():
+        seen_names.add(info.name)
+        issues: list[Issue] = []
+        integrity = "ok"
+        try:
+            manager.verify(info)
+        except BackupError:
+            integrity = "invalid"
+            issues.append(
+                _issue(
+                    "backup_corrupt",
+                    "warning",
+                    f"Backup {info.name} failed integrity verification.",
+                    field="backup",
+                )
+            )
+        state_present = info.state_present if isinstance(info.state_present, bool) else None
+        try:
+            state_bytes = manager.verify_state(info)
+        except BackupError:
+            integrity = "invalid"
+            state_bytes = None
+            issues.append(
+                _issue(
+                    "backup_state_invalid",
+                    "warning",
+                    f"Backup {info.name} has invalid ownership state metadata.",
+                    field="backup",
+                )
+            )
+        if state_bytes is not None and state_present is True:
+            problem = validate_backup_state_bytes(state_bytes, target=target_path)
+            if problem is not None:
+                integrity = "invalid"
+                issues.append(
+                    _issue(
+                        "backup_state_invalid",
+                        "warning",
+                        f"Backup {info.name} has invalid ownership state ({problem}).",
+                        field="backup",
+                    )
+                )
+        rows.append(
+            CopyRow(
+                info=info,
+                integrity=integrity,
+                state_present=state_present,
+                issues=tuple(issues),
+            )
+        )
+
+    suffix = ".meta.json"
+    for meta_path in sorted(directory.glob("*" + suffix)):
+        backup_name = meta_path.name[: -len(suffix)]
+        if backup_name in seen_names:
+            continue
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            rows.append(
+                CopyRow(
+                    info=None,
+                    integrity="invalid",
+                    state_present=None,
+                    issues=(
+                        _issue(
+                            "backup_manifest_unreadable",
+                            "warning",
+                            "An unreadable backup manifest was ignored.",
+                            field="backup",
+                        ),
+                    ),
+                )
+            )
+            continue
+        if not isinstance(raw, dict):
+            rows.append(
+                CopyRow(
+                    info=None,
+                    integrity="invalid",
+                    state_present=None,
+                    issues=(
+                        _issue(
+                            "backup_manifest_unreadable",
+                            "warning",
+                            "An unreadable backup manifest was ignored.",
+                            field="backup",
+                        ),
+                    ),
+                )
+            )
+            continue
+        raw_target = raw.get("target")
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            rows.append(
+                CopyRow(
+                    info=None,
+                    integrity="invalid",
+                    state_present=None,
+                    issues=(
+                        _issue(
+                            "backup_manifest_unreadable",
+                            "warning",
+                            "An unreadable backup manifest was ignored.",
+                            field="backup",
+                        ),
+                    ),
+                )
+            )
+            continue
+        try:
+            belongs_to_target = normalize_target_path(raw_target) == normalize_target_path(
+                target_path
+            )
+        except Exception:
+            rows.append(
+                CopyRow(
+                    info=None,
+                    integrity="invalid",
+                    state_present=None,
+                    issues=(
+                        _issue(
+                            "backup_manifest_unreadable",
+                            "warning",
+                            "An unreadable backup manifest was ignored.",
+                            field="backup",
+                        ),
+                    ),
+                )
+            )
+            continue
+        if not belongs_to_target:
+            continue
+        if raw.get("schema") != BACKUP_SCHEMA:
+            rows.append(
+                CopyRow(
+                    info=None,
+                    integrity="invalid",
+                    state_present=None,
+                    issues=(
+                        _issue(
+                            "backup_manifest_invalid",
+                            "warning",
+                            f"Invalid backup manifest for {backup_name} was ignored.",
+                            field="backup",
+                        ),
+                    ),
+                )
+            )
+            continue
+        rows.append(
+            CopyRow(
+                info=None,
+                integrity="invalid",
+                state_present=None,
+                issues=(
+                    _issue(
+                        "backup_manifest_invalid",
+                        "warning",
+                        f"Invalid backup manifest for {backup_name} was ignored.",
+                        field="backup",
+                    ),
+                ),
+            )
+        )
+    return tuple(rows)
+
+
+def create_copy(
+    target: Path, settings: Settings, paths: AppPaths, *, dry_run: bool = False
+) -> CopyResult:
+    """Create a manual backup copy for the target, optionally as a dry run."""
+    target_path = Path(target).expanduser().absolute()
+    manager = _backup_manager(settings, paths, target_path)
+    if dry_run:
+        if not target_path.is_file():
+            raise BackupError(f"Configuration not found: {target_path}")
+        try:
+            data = target_path.read_bytes()
+        except OSError as exc:
+            raise BackupError(f"Cannot read configuration {target_path}: {exc}") from None
+        state_path = StateStore(paths, target_path).path
+        try:
+            state_data = state_path.read_bytes() if state_path.is_file() else None
+        except OSError as exc:
+            raise StateError(f"Cannot read ownership state {state_path}: {exc}") from None
+        existing = manager.list_backups()
+        if existing:
+            latest = existing[0]
+            if (
+                latest.sha256 == sha256_bytes(data)
+                and latest.size == len(data)
+                and latest.path.is_file()
+            ):
+                try:
+                    same_content = latest.path.read_bytes() == data
+                except OSError:
+                    same_content = False
+                if same_content:
+                    state_digest = sha256_bytes(state_data) if state_data is not None else None
+                    state_present = state_data is not None
+                    if (
+                        latest.state_sha256 == state_digest
+                        and latest.state_present == state_present
+                    ):
+                        return CopyResult(status="no_change", info=latest)
+                    # Manual creation would add a new copy instead of mutating the old one.
+                    return CopyResult(status="would_create", info=None)
+        return CopyResult(status="would_create", info=None)
+
+    with FileLock(
+        paths.lock_file_for_target(target_path),
+        timeout=settings.lock_timeout_seconds,
+    ):
+        try:
+            snapshot = take_snapshot(target_path)
+        except Exception as exc:
+            raise BackupError(f"Cannot read configuration {target_path}: {exc}") from None
+        if not snapshot.exists or not target_path.is_file():
+            raise BackupError(f"Configuration not found: {target_path}")
+        state_store = StateStore(paths, target_path)
+        try:
+            state_snapshot = take_snapshot(state_store.path)
+        except Exception as exc:
+            raise StateError(f"Cannot read ownership state {state_store.path}: {exc}") from None
+        state_data = state_snapshot.data if state_snapshot.exists else None
+        with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
+            info, created = manager.create(
+                snapshot.data,
+                target_path=str(target_path),
+                reason="manual",
+                state_data=state_data,
+                refresh_duplicate_state=False,
+                prune=True,
+            )
+        return CopyResult(
+            status="created" if created else "deduplicated",
+            info=info,
+        )
+
+
+def prepare_restore(
+    target: Path,
+    name: str,
+    settings: Settings,
+    paths: AppPaths,
+    *,
+    settings_version: FileVersion,
+) -> PreparedRestore:
+    """Verify a selected backup and prepare a bound restore candidate without writing."""
+    target_path = Path(target).expanduser().absolute()
+    manager = _backup_manager(settings, paths, target_path)
+    info = manager.resolve(name)
+    try:
+        manifest_bytes = info.meta_path.read_bytes()
+    except OSError as exc:
+        raise BackupError(f"Cannot read backup manifest for {info.name}: {exc}") from None
+    manifest_sha = sha256_bytes(manifest_bytes)
+    backup_bytes = manager.verify(info)
+    backup_sha = sha256_bytes(backup_bytes)
+    state_present = info.state_present if isinstance(info.state_present, bool) else None
+    verified_state = manager.verify_state(info)
+    issues: list[Issue] = []
+    state_bytes: bytes | None = None
+    state_sha: str | None = None
+    if state_present is True:
+        if verified_state is None:
+            raise BackupError(
+                "Ownership state stored in the backup is missing; refusing to restore"
+            )
+        problem = validate_backup_state_bytes(verified_state, target=target_path)
+        if problem is not None:
+            raise BackupError(
+                f"Ownership state stored in the backup is invalid ({problem}); refusing to restore"
+            )
+        state_bytes = verified_state
+        state_sha = sha256_bytes(verified_state)
+    elif state_present is False:
+        if verified_state is not None:
+            raise BackupError(
+                "Ownership state stored in the backup is inconsistent; refusing to restore"
+            )
+    else:
+        if verified_state is not None:
+            state_sha = sha256_bytes(verified_state)
+        issues.append(
+            _issue(
+                "legacy_state_unknown",
+                "warning",
+                "Backup manifest has no ownership-state marker; ownership is not proven and "
+                "the current ownership state will be left unchanged.",
+                field="backup",
+            )
+        )
+    backup_text = _strict_parse_backup(target_path, backup_bytes)
+
+    try:
+        current_settings_version = FileVersion.from_path(Path(settings_version.normalized_path))
+    except Exception as exc:
+        raise PlanChanged(f"Settings file changed or became unreadable: {exc}") from None
+    if current_settings_version != settings_version:
+        raise PlanChanged("Settings file changed before restore preparation")
+
+    try:
+        target_snapshot = take_snapshot(target_path)
+    except Exception as exc:
+        raise BackupError(f"Cannot read configuration {target_path}: {exc}") from None
+    target_version = FileVersion.from_snapshot(target_path, target_snapshot)
+    state_store = StateStore(paths, target_path)
+    try:
+        state_snapshot = take_snapshot(state_store.path)
+    except Exception as exc:
+        raise StateError(f"Cannot read ownership state {state_store.path}: {exc}") from None
+    state_version = FileVersion.from_snapshot(state_store.path, state_snapshot)
+
+    current_text = ""
+    current_decode_failed = False
+    if target_snapshot.exists:
+        try:
+            encoding = detect_codec(target_snapshot.data)
+            current_text = target_snapshot.data.decode(encoding)
+            ConfigDocument.from_text(
+                target_path,
+                current_text,
+                exists=True,
+                encoding=encoding,
+                strict=False,
+            )
+        except (UnicodeDecodeError, ConfigError):
+            current_text = ""
+            current_decode_failed = True
+            issues.append(
+                _issue(
+                    "current_config_unreadable",
+                    "warning",
+                    "Current configuration cannot be decoded or parsed; the restore diff is "
+                    "unavailable and the file will be replaced.",
+                    field="target",
+                )
+            )
+
+    recovery_check = check_recovery(paths, target_path, cleanup=False)
+    if recovery_check.status == "recovery_required":
+        issues.append(
+            _issue(
+                "recovery_pending",
+                "warning",
+                "A previous configuration/state transition requires recovery; this confirmed "
+                "restore will complete it.",
+            )
+        )
+    elif recovery_check.status in ("cleared_old", "cleared_new"):
+        issues.append(
+            _issue(
+                "recovery_marker_present",
+                "warning",
+                "A recovery marker is present; it will be cleared only after a successful restore.",
+            )
+        )
+
+    no_change = target_snapshot.exists and target_snapshot.data == backup_bytes
+    if no_change:
+        current_state_bytes = state_snapshot.data if state_snapshot.exists else None
+        if state_present is True and current_state_bytes != state_bytes:
+            issues.append(
+                _issue(
+                    "state_divergence",
+                    "warning",
+                    "Configuration already matches the backup, but its ownership state differs; "
+                    "ownership state was left unchanged.",
+                    field="state",
+                )
+            )
+        elif state_present is False and current_state_bytes is not None:
+            issues.append(
+                _issue(
+                    "state_divergence",
+                    "warning",
+                    "Configuration already matches the backup, but the current ownership state "
+                    "differs from the backup; ownership state was left unchanged.",
+                    field="state",
+                )
+            )
+        redacted_diff = ""
+    elif current_decode_failed:
+        redacted_diff = safe_diff_unavailable(target_path)
+    else:
+        redacted_diff = make_redacted_diff(current_text, backup_text, target_path)
+
+    warning = "Restoring this backup replaces the entire OpenCode configuration file."
+    issues.insert(
+        0,
+        _issue(
+            "replaces_configuration",
+            "warning",
+            warning,
+            field="target",
+        ),
+    )
+
+    identity_payload = {
+        "target": normalize_target_path(target_path),
+        "name": info.name,
+        "manifest_sha256": manifest_sha,
+        "backup_sha256": backup_sha,
+        "state_sha256": state_sha,
+        "state_present": state_present,
+        "target_version": _version_payload(target_version),
+        "settings_version": _version_payload(settings_version),
+        "state_version": _version_payload(state_version),
+    }
+    prepared_id = sha256_bytes(
+        json.dumps(
+            identity_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    return PreparedRestore(
+        prepared_id=prepared_id,
+        target=target_path,
+        name=info.name,
+        manifest_sha256=manifest_sha,
+        backup_sha256=backup_sha,
+        state_sha256=state_sha,
+        state_present=state_present,
+        target_version=target_version,
+        settings_version=settings_version,
+        state_version=state_version,
+        redacted_diff=redacted_diff,
+        issues=tuple(issues),
+        no_change=no_change,
+        warning=warning,
+        _backup_bytes=backup_bytes,
+        _state_bytes=state_bytes,
+        _settings=settings,
+        _paths=paths,
+        _target_snapshot=target_snapshot,
+        _state_snapshot=state_snapshot,
+    )
+
+
+def _restore_stale(message: str) -> CommitResult:
+    error = PlanChanged(message)
+    return CommitResult(
+        status="stale",
+        exit_code=1,
+        issues=(_issue("plan_changed", "error", str(error)),),
+        _error=error,
+    )
+
+
+def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResult:
+    """Apply a confirmed PreparedRestore under the target lock after re-verifying inputs."""
+    if confirmed_id != prepared.prepared_id:
+        return _restore_stale("Restore confirmation does not match the prepared restore")
+    target_path = Path(prepared.target)
+    settings = prepared._settings
+    paths = prepared._paths
+    manager = _backup_manager(settings, paths, target_path)
+    try:
+        lock = FileLock(
+            paths.lock_file_for_target(target_path),
+            timeout=settings.lock_timeout_seconds,
+        )
+        with lock:
+            try:
+                current_settings = FileVersion.from_path(
+                    Path(prepared.settings_version.normalized_path)
+                )
+            except Exception as exc:
+                return _restore_stale(f"Settings file changed or became unreadable: {exc}")
+            if current_settings != prepared.settings_version:
+                return _restore_stale(
+                    "Settings file changed after restore preview; prepare a new restore"
+                )
+            try:
+                current_target = take_snapshot(target_path)
+            except Exception as exc:
+                return _restore_stale(
+                    f"Configuration {target_path} changed or became unreadable: {exc}"
+                )
+            if FileVersion.from_snapshot(target_path, current_target) != prepared.target_version:
+                return _restore_stale(
+                    "Configuration changed after restore preview; prepare a new restore"
+                )
+            state_store = StateStore(paths, target_path)
+            try:
+                current_state = take_snapshot(state_store.path)
+            except Exception as exc:
+                return _restore_stale(
+                    f"Ownership state {state_store.path} changed or became unreadable: {exc}"
+                )
+            if FileVersion.from_snapshot(state_store.path, current_state) != prepared.state_version:
+                return _restore_stale(
+                    "Ownership state changed after restore preview; prepare a new restore"
+                )
+            try:
+                info = manager.resolve(prepared.name)
+            except BackupError as exc:
+                return _restore_stale(
+                    f"Selected backup {prepared.name} is no longer available: {exc}"
+                )
+            if info.name != prepared.name:
+                return _restore_stale(
+                    "Selected backup changed after restore preview; prepare a new restore"
+                )
+            try:
+                manifest_bytes = info.meta_path.read_bytes()
+            except OSError as exc:
+                return _restore_stale(f"Cannot read backup manifest for {prepared.name}: {exc}")
+            if sha256_bytes(manifest_bytes) != prepared.manifest_sha256:
+                return _restore_stale(
+                    "Backup manifest changed after restore preview; prepare a new restore"
+                )
+            try:
+                backup_bytes = manager.verify(info)
+            except BackupError as exc:
+                return _restore_stale(
+                    f"Selected backup changed or became corrupt after preview: {exc}"
+                )
+            if sha256_bytes(backup_bytes) != prepared.backup_sha256:
+                return _restore_stale(
+                    "Selected backup changed after restore preview; prepare a new restore"
+                )
+            try:
+                verified_state = manager.verify_state(info)
+            except BackupError as exc:
+                return _restore_stale(
+                    f"Selected backup ownership state changed after preview: {exc}"
+                )
+            state_present = info.state_present if isinstance(info.state_present, bool) else None
+            if state_present != prepared.state_present:
+                return _restore_stale(
+                    "Selected backup state metadata changed after restore preview; "
+                    "prepare a new restore"
+                )
+            verified_state_sha = (
+                sha256_bytes(verified_state) if verified_state is not None else None
+            )
+            if verified_state_sha != prepared.state_sha256:
+                return _restore_stale(
+                    "Selected backup ownership state changed after restore preview; "
+                    "prepare a new restore"
+                )
+            if state_present is True:
+                if verified_state is None:
+                    return _restore_stale(
+                        "Selected backup ownership state is missing; prepare a new restore"
+                    )
+                problem = validate_backup_state_bytes(verified_state, target=target_path)
+                if problem is not None:
+                    return _restore_stale(
+                        f"Selected backup ownership state is invalid ({problem}); "
+                        "prepare a new restore"
+                    )
+            if current_target.exists and current_target.data == backup_bytes:
+                return CommitResult(
+                    status="no_changes",
+                    applied=False,
+                    exit_code=0,
+                    issues=prepared.issues,
+                )
+            if state_present is True:
+                state_after: bytes | None = verified_state
+            elif state_present is False:
+                state_after = None
+            else:
+                state_after = current_state.data if current_state.exists else None
+            result = commit_pair(
+                target_path,
+                current_target,
+                backup_bytes,
+                current_state,
+                state_after,
+                paths=paths,
+                manager=manager,
+                reason="pre-restore",
+                allow_existing_recovery=True,
+                defer_prune=True,
+                lock_timeout=settings.lock_timeout_seconds,
+            )
+            if result.status == "applied" and result.backup_name is not None:
+                with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
+                    manager.prune(protected={result.backup_name})
+            return replace(
+                result,
+                issues=tuple(prepared.issues) + tuple(result.issues),
+            )
+    except LockError as exc:
+        return CommitResult(
+            status="failed",
+            exit_code=1,
+            issues=(_issue("lock_error", "error", str(exc)),),
+            _error=exc,
+        )
+
+
 def _ensure_snapshot(path: Path, expected: FileSnapshot, what: str) -> FileSnapshot:
     try:
         current = take_snapshot(path)
@@ -414,6 +1135,7 @@ def _backup_verified(
     *,
     target: Path,
     reason: str,
+    defer_prune: bool = False,
 ) -> tuple[str, list[Issue]]:
     state_data = state_before.data if state_before.exists else None
     info, _created = manager.create(
@@ -421,6 +1143,7 @@ def _backup_verified(
         target_path=str(target),
         reason=reason,
         state_data=state_data,
+        prune=not defer_prune,
     )
     verified = manager.verify(info)
     if verified != before.data:
@@ -443,28 +1166,37 @@ def commit_pair(
     paths: AppPaths,
     manager: BackupManager,
     reason: str,
+    allow_existing_recovery: bool = False,
+    defer_prune: bool = False,
+    lock_timeout: float = 10.0,
 ) -> CommitResult:
     """Commit config and ownership state as one protected pair under an existing lock.
 
     ``state_after=None`` means the ownership state must be explicitly absent after the
     commit. Returns a structured ``CommitResult``; low-level errors are attached as a
     private error so CLI adapters can preserve their historical exception behavior.
+    An explicit confirmed restore may pass ``allow_existing_recovery=True`` to proceed
+    from a pending recovery marker; the old marker is preserved until the new pair is
+    verified.
     """
     target_path = Path(target)
     state_store = StateStore(paths, target_path)
     state_path = state_store.path
     marker_file = recovery_marker_path(paths, target_path)
+    marker_existed = marker_file.exists()
+    preserve_marker = marker_existed and allow_existing_recovery
 
-    check = check_recovery(paths, target_path, cleanup=True)
-    if check.status == "recovery_required":
-        message = check.message or "Recovery is required before updating this target"
-        return CommitResult(
-            status="recovery_required",
-            exit_code=1,
-            backup_name=check.backup_name,
-            issues=check.issues,
-            _error=RecoveryRequiredError(message),
-        )
+    if not preserve_marker:
+        check = check_recovery(paths, target_path, cleanup=True)
+        if check.status == "recovery_required":
+            message = check.message or "Recovery is required before updating this target"
+            return CommitResult(
+                status="recovery_required",
+                exit_code=1,
+                backup_name=check.backup_name,
+                issues=check.issues,
+                _error=RecoveryRequiredError(message),
+            )
 
     try:
         current_target = take_snapshot(target_path)
@@ -517,13 +1249,15 @@ def commit_pair(
     backup_name: str | None = None
     if config_changed and before.exists:
         try:
-            backup_name, _ = _backup_verified(
-                manager,
-                before,
-                state_before,
-                target=target_path,
-                reason=reason,
-            )
+            with _backup_dir_lock(paths, manager.directory, lock_timeout):
+                backup_name, _ = _backup_verified(
+                    manager,
+                    before,
+                    state_before,
+                    target=target_path,
+                    reason=reason,
+                    defer_prune=defer_prune,
+                )
         except ToolError as exc:
             return CommitResult(
                 status="failed",
@@ -532,7 +1266,7 @@ def commit_pair(
                 _error=exc,
             )
 
-    marker_needed = config_changed and state_changed
+    marker_needed = config_changed and state_changed and not preserve_marker
     marker = _Marker(
         target_id=target_id(target_path),
         operation=reason,
@@ -629,7 +1363,9 @@ def commit_pair(
     state_old = _snapshot_matches(final_state, state_before)
 
     if target_new and state_new:
-        warnings = _clear_marker_best_effort(marker_file) if marker_needed else []
+        warnings = (
+            _clear_marker_best_effort(marker_file) if (marker_needed or preserve_marker) else []
+        )
         _update_last_target(paths, target_path)
         return CommitResult(
             status="applied",
@@ -686,7 +1422,7 @@ def commit_pair(
         except Exception as exc:
             rollback_error = exc
         if rollback_error is None:
-            warnings = _clear_marker_best_effort(marker_file)
+            warnings = _clear_marker_best_effort(marker_file) if marker_needed else []
             rolled_back_error: Exception = (
                 state_error
                 or config_error

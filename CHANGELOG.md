@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Manual backup and restore services (`recovery.py`): `list_copies`/`CopyRow` with per-copy
+  integrity, ownership-state presence and safe issues (foreign shared-directory manifests stay
+  hidden; unreadable manifests yield only a depersonalized warning), `create_copy`/`CopyResult`
+  with dry-run/created/deduplicated/would_create/no_change statuses, `prepare_restore` and
+  `apply_restore` for confirmed restores. `PreparedRestore` binds the concrete backup name,
+  manifest/backup/state hashes and target/settings/state file versions; restore re-verifies
+  everything under the target lock, creates and verifies a pre-restore backup, defers retention
+  until success (including `keep=1`), refuses to delete untrusted ownership state, keeps the CLI
+  prompt/latest/list/no-op behavior, allows restoring over a broken target with only a safe diff
+  summary, and lets an explicit confirmed restore complete a pending recovery marker while
+  preserving the old marker until the new pair is verified. Legacy manifests without a
+  `state_present` marker are reported and leave current ownership state untouched; identical
+  configuration bytes never silently change state. Manual creation uses the target lock and a
+  short backup-directory lock and creates a separate copy when only the state snapshot changed
+  instead of mutating an existing manifest.
 - Protected pair commit (`recovery.py`): `commit_pair`/`CommitResult`, private crash-recovery
   marker (`check_recovery`, `recovery_marker_path`) and `apply_update` for confirmed GUI plans.
   The commit re-verifies target/state snapshots under the single target lock, verifies the
@@ -53,6 +68,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Backup retention (`BackupManager.prune`) can protect named copies and never removes protected
+  names; `BackupManager.resolve` rejects ambiguous stems; `BackupManager.create` accepts
+  `refresh_duplicate_state=False`/`prune=False` for manual creation and deferred retention while
+  preserving the historical duplicate-state refresh by default. Backup creation/pruning and
+  restore now use the backup-directory lock in addition to the target lock.
 - Update application now commits configuration and ownership state as one protected pair: no
   JSONC write or backup is created when the variant array is unchanged (state-only updates write
   only state), changed plans/prices/cache TTL invalidate GUI confirmation, and price/order
