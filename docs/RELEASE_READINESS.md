@@ -20,9 +20,12 @@ NO-GO для немедленной публичной публикации v0.1
 
 - Исходный commit до тестирования: `4edfd94` (`Initial release 0.1.0: safe OpenRouter provider
   variants for OpenCode 2.2.6+`), он же остаётся на `origin/master`.
-- Commit с исправлениями и регрессионными тестами, проверенный в этом отчёте:
+- Commit с основными исправлениями и регрессионными тестами:
   **`d405131`** (`fix: resolve pre-release defects and expand regression coverage`).
-- Настоящий отчёт добавлен следующим локальным коммитом (docs-only) поверх `d405131`.
+- Финальный проверенный commit кода и тестов:
+  **`6fde308`** (`fix: make mypy tomli fallback independent of installed packages`); он включает
+  `d405131` и исправление воспроизводимости mypy (дефект D7).
+- Настоящий отчёт обновлён следующим локальным docs-only коммитом поверх `6fde308`.
 - Push, Git-тег, GitHub Release и публикация пакета **не выполнялись**.
 - Рабочая конфигурация пользователя `C:\Users\...\ .config\opencode\opencode.jsonc` и реальные
   задачи Планировщика не изменялись. Все проверки конфигурации выполнялись во временных каталогах
@@ -58,8 +61,8 @@ NO-GO для немедленной публичной публикации v0.1
 
 ## 4. Этап 2. Полнота тестового покрытия
 
-Добавлено **26 локальных тестов** и **1 опциональный интеграционный тест** (всего в наборе 253
-теста: 251 локальный + 2 интеграционных). Итоговое покрытие строк (coverage.py, только как
+Добавлено **27 локальных тестов** и **1 опциональный интеграционный тест** (всего в наборе 254
+теста: 252 локальных + 2 интеграционных). Итоговое покрытие строк (coverage.py, только как
 локальный инструмент аудита, не зависимость проекта): **89%** (3896 statements, 416 missed).
 
 Добавленные/расширенные сценарии:
@@ -171,6 +174,7 @@ NO-GO для немедленной публичной публикации v0.1
 | D4 | P1 | `scripts/uninstall.ps1` завершался с ошибкой на Windows PowerShell 5.1, если задача планировщика отсутствует (а она по умолчанию не устанавливается): `schtasks.exe /Query` с `2>$null` и `$ErrorActionPreference='Stop'` давал завершающую NativeCommandError | Временное переключение `ErrorActionPreference` на `Continue` вокруг `schtasks.exe` с `*>`-подавлением и `try/finally`; аналогичная защита добавлена для проб кандидатов Python в `scripts/install.ps1` | `tests/test_scripts.py::test_uninstall_ps1_succeeds_when_scheduled_task_is_missing` (Windows-only); ручная проверка `install.ps1 -NoSchedule -NoPath` + `uninstall.ps1 -RemoveData -Yes` во временном `LOCALAPPDATA` |
 | D5 | P2 | Кэш endpoints с чужим `model_id` (повреждённая/подменённая запись при совпадающем ключе) мог быть принят как данные запрошенной модели | Перед использованием кэша проверяется `model_id`; при несовпадении запись игнорируется (online refetch, offline miss) | `tests/test_api.py::test_cache_entry_for_another_model_is_rejected` |
 | D6 | P2 | Редактирование секретов в diff/логах покрывало JSON-пары и известные токен-паттерны, но не текстовые/комментарные присваивания вида `// password: ...`, `token=...` | Добавлен консервативный шаблон для plain-text присваиваний секретов | `tests/test_redaction.py` (дополнены проверки plain-text и комментариев) |
+| D7 | P1 | Конфигурация mypy зависела от наличия `tomli` в окружении: на Python 3.10 `tomli` устанавливается как runtime-зависимость, и `# type: ignore[import-not-found]` становился «unused» (CI static check падал бы); на Python 3.12 без `tomli` игнор был нужен | Удалён `type: ignore` у `import tomli as tomllib`, добавлен `[[tool.mypy.overrides]]` для `tomli` с `ignore_missing_imports = true`; проверено с установленным `tomli` и без него | `tests/test_examples.py::test_mypy_tomli_fallback_configuration_is_environment_independent` |
 
 P0-дефектов не выявлено. Открытых P1/P2-дефектов на момент отчёта нет. Дефект D2 относится к
 нестандартной настройке (`backups.dir`), D3 — к команде `backup` с общим флагом `--dry-run`, D4 —
@@ -181,8 +185,8 @@ P0-дефектов не выявлено. Открытых P1/P2-дефекто
 
 | Проверка | Результат |
 | --- | --- |
-| `pytest -q` (финально, без opt-in integration) | **251 passed, 2 skipped, 0 failed** |
-| `OPENCODE_PROVIDER_SYNC_RUN_INTEGRATION=1 pytest -q` (финально) | **253 passed, 0 skipped, 0 failed** (включая 2 интеграционных теста с реальным API) |
+| `pytest -q` (финально, без opt-in integration) | **252 passed, 2 skipped, 0 failed** |
+| `OPENCODE_PROVIDER_SYNC_RUN_INTEGRATION=1 pytest -q` (финально) | **254 passed, 0 skipped, 0 failed** (включая 2 интеграционных теста с реальным API) |
 | Исходный прогон до исправлений | 225 passed, 1 skipped, 0 failed |
 | `ruff check src tests` | All checks passed |
 | `ruff format --check src tests` | 36 files already formatted |
