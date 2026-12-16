@@ -3,8 +3,10 @@
 Safe manager of **OpenRouter provider-choice variants** for **OpenCode 2.2.6+**.
 
 It discovers which upstream providers (endpoints) serve your configured OpenRouter models and
-maintains one OpenCode variant per provider, so you can choose a specific provider (or
-`Auto (OpenRouter)`) directly from OpenCode's model variant selector.
+maintains OpenCode variants for provider routing. Since 0.2.0 it can also combine provider routing
+with OpenRouter reasoning effort in the **same** variant (for example
+`Provider: Fireworks Spot | High`) and limit the number of generated variants so OpenCode Desktop's
+variant selector stays usable.
 
 This is an improved, independent fork of
 [Arnaud-Mat/opencode-openrouter-providers](https://github.com/Arnaud-Mat/opencode-openrouter-providers)
@@ -129,9 +131,9 @@ settings, or rely on the saved target from a previous successful update.
 | --- | --- |
 | `discover` | List discovered OpenCode configuration files, sources, precedence and target choice |
 | `list-models` | List OpenRouter models (public API/cache); supports `--free-only`, `--exclude-model`, `--json` |
-| `list-providers --model ID` | Show providers/endpoints, prices, quantization, estimated cost, tools/reasoning flags |
-| `update` | Compute and apply provider variants for selected configured models |
-| `status` | Show target, config validity, ownership state, backups, cache and schedule status |
+| `list-providers --model ID [--explain] [--json]` | Show filtered endpoints, selection after `max_providers`, favorites, reasoning capability and why endpoints were excluded/not selected |
+| `update [--explain]` | Compute and apply provider (and optional reasoning) variants for selected configured models |
+| `status` | Show target, config validity, ownership state, reasoning mode/limits, backups, cache and schedule status |
 | `validate` | Validate the target OpenCode configuration (JSONC + structural checks) |
 | `backup [--list]` | Create a backup now (skips if current content already has an identical backup) or list backups |
 | `restore [BACKUP] [--latest] [--list]` | Verify and restore a backup; supports `--dry-run`, `--diff`, `--yes` |
@@ -144,7 +146,8 @@ Common options: `--config PATH`, `--settings PATH`, `--sort {name,input,output,r
 `--version`.
 
 Update/list-model options: `--model ID` (repeatable), `--free-only`, `--exclude-model PATTERN`
-(repeatable), and for `update`: `--add-missing`.
+(repeatable), and for `update`: `--add-missing`; both `list-providers` and `update` support
+`--explain` for detailed endpoint decision diagnostics without cluttering the default output.
 
 ### Examples
 
@@ -197,8 +200,14 @@ format:
   a display name, the tag is appended, e.g. `Provider: Fireworks (fireworks/turbo)`.
 - `Provider: ` prefix avoids collisions with built-in reasoning variant ids (`low`, `high`,
   `max`, ...) and with user-defined variants in practice.
-- `routing.allow_fallbacks = true` replaces `allow_fallbacks: false` with a soft pin.
+- `routing.allow_fallbacks = true` replaces `allow_fallbacks: false` with a soft pin (reasoning
+  variants also add `provider.require_parameters = true`).
 - `routing.include_auto_variant = false` omits `Provider: Auto (OpenRouter)`.
+- In reasoning modes (`fixed`/`matrix`) the variant id gets a ` | Effort` suffix, e.g.
+  `Provider: Fireworks Spot | High`, and the variant object contains both
+  `"settings": {"reasoning": {"effort": "high"}}` and the endpoint pin in `"body.provider"`.
+  `Provider: Auto (OpenRouter) | High` adds `provider.require_parameters = true` so OpenRouter
+  routes only to providers that support the request parameters, including reasoning.
 - Only variants owned by the tool (recorded with an exact snapshot in the separate state file)
   are updated or removed. User variants and edited/unknown variants are treated as user-owned and
   never overwritten; a name conflict is reported and skipped.
@@ -255,6 +264,9 @@ preferred_providers = ["venice", "together"]
 sort = "request_cost"            # name | input | output | request_cost | priority
 allow_new_models = false
 min_providers = 2
+max_providers = 0                 # 0 = unlimited; endpoint limit after filtering/sorting
+max_variants = 0                  # 0 = unlimited; generated managed variants including Auto
+always_include_providers = []     # reserved endpoints within max_providers
 lock_timeout_seconds = 10.0
 
 [filters]
@@ -275,6 +287,23 @@ output_tokens = 2000
 [routing]
 allow_fallbacks = false
 include_auto_variant = true
+
+[reasoning]
+mode = "disabled"                 # disabled (v0.1 behaviour) | fixed | matrix
+default_effort = "high"           # none | minimal | low | medium | high | xhigh | max
+efforts = ["low", "high", "max"]  # used by matrix mode; duplicates are removed
+unsupported_policy = "skip"       # skip | include_unknown | error
+
+# Optional per-model overrides; unspecified fields inherit global settings.
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214"]
+# max_providers = 5
+# always_include_providers = ["fireworks/spot"]
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".filters]
+# min_context = 1000000
+# require_reasoning = true
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".reasoning]
+# mode = "matrix"
+# efforts = ["high", "max"]
 
 [cache]
 enabled = true
@@ -323,6 +352,244 @@ Sorting: `name`, `input` (input token price), `output` (output token price), `re
 per-request price if reported. Real cost can differ because of prompt caching, reasoning tokens,
 long-context/tier overrides, images/audio and other tariffs. `list-providers` never claims any
 provider is the fastest or most reliable; it may show API-provided uptime data only.
+
+## Choosing provider and reasoning effort together
+
+OpenCode 2.2.6 has one shared variant selector per model. Its built-in variants (`Default`,
+`None`, `Low`, `High`, `Max`, ...) are generated from the model's `capabilities.reasoning`
+metadata in models.dev and, for the OpenRouter provider package, are expressed as
+`settings.reasoning.effort` / `settings.reasoning.enabled` / `settings.reasoning.max_tokens`.
+`Default` means "no variant" and sends neither a reasoning effort nor a provider pin. Custom
+variants are appended to that list; a custom variant with the same id as a built-in variant
+merges into it. Managed ids always start with `Provider: ` and never use built-in ids, so user and
+built-in variants cannot be shadowed.
+
+OpenCode deep-merges a variant's `settings` over the model's settings and merges `body` overlays
+into the request body. Verified with a local capture server and OpenCode CLI 2.2.6: a variant with
+`"settings": {"reasoning": {"effort": "high"}}` and
+`"body": {"provider": {"only": ["tag"], "allow_fallbacks": false}}` produces one outgoing
+`POST /api/v1/chat/completions` request containing the right model id, `provider.only`,
+`provider.allow_fallbacks` and `reasoning.effort`. The tool therefore writes
+`settings.reasoning` (the native OpenRouter provider option used by OpenCode itself) instead of a
+raw `body.reasoning` override.
+
+### Reasoning modes
+
+```toml
+[reasoning]
+mode = "disabled"           # default: v0.1 behaviour, no reasoning parameter is written
+default_effort = "high"     # used by fixed mode
+efforts = ["low", "high", "max"]  # used by matrix mode
+unsupported_policy = "skip" # skip | include_unknown | error
+```
+
+- `disabled` — unchanged v0.1 ids (`Provider: Venice`) and request bodies; fully backward compatible.
+- `fixed` — one variant per eligible endpoint using `default_effort`, e.g.
+  `Provider: StepFun | High`, `Provider: Fireworks Spot | High`, `Provider: Auto (OpenRouter) | High`.
+- `matrix` — one variant per endpoint and requested effort, e.g.
+  `Provider: StepFun | Low`, `Provider: StepFun | High`, `Provider: StepFun | Max`, plus Auto
+  variants. Unsupported combinations are not generated.
+
+Effort values are validated: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+`xhigh` is rendered as `XHigh` in variant ids. Duplicate efforts are removed in order; an empty
+`efforts` list is rejected with a settings error (use `mode = "disabled"` to turn reasoning off).
+
+### Capability handling
+
+The tool distinguishes three states using the public models catalog
+(`GET /api/v1/models` → optional `reasoning` object with `supported_efforts`, `mandatory`,
+`default_effort`, ...) **and** the endpoint's `supported_parameters`:
+
+- **supported** — the endpoint accepts `reasoning`/`reasoning_effort` and the model metadata
+  confirms the requested effort (or `supported_efforts: null`, meaning all gateway efforts are
+  accepted, unless `mandatory: true` and effort is `none`).
+- **unsupported** — the endpoint does not accept reasoning parameters, the model metadata
+  excludes the effort, the model does not expose effort selection, or `none` is requested for a
+  mandatory-reasoning model.
+- **unknown** — endpoint support exists but model reasoning metadata is missing/unusable.
+
+The requested effort is never silently substituted, and an endpoint is never silently replaced by
+another provider inside a pinned variant. `unsupported_policy` controls handling:
+
+- `skip` (default) — omit unsupported/unknown combinations and excluded endpoints with warnings
+  (use `list-providers --explain` for per-endpoint details).
+- `include_unknown` — generate variants for **unknown** support (still never for confirmed
+  unsupported). For Auto variants `require_parameters: true` remains enabled.
+- `error` — fail that model's update (exit code 1, no changes for that model, existing variants
+  and ownership state kept) when a filtered endpoint or Auto cannot satisfy a requested effort.
+
+If fetching the model catalog fails while reasoning is enabled, affected models fail safely and
+keep their existing variants; the error is reported. If metadata is simply absent for a model,
+its reasoning support is `unknown` and follows the policy above.
+
+Reasoning `none` is sent as `reasoning.effort = "none"` (the documented OpenRouter way to disable
+reasoning). Models marked `mandatory: true` never receive `none`. Note that variant `settings` are
+deep-merged over model-level settings by OpenCode; if you set conflicting model-level
+`settings.reasoning` keys (for example `enabled: false` or `max_tokens`), those keys may remain
+merged together. Keep reasoning settings in variants/tool configuration.
+
+### Auto variant and `require_parameters`
+
+`Provider: Auto (OpenRouter) | High` keeps `{"provider": {"sort": "price"}}` and adds
+`"require_parameters": true`; OpenRouter then routes only to providers supporting all request
+parameters (including `reasoning`). Pinned variants with `routing.allow_fallbacks = true` also set
+`require_parameters: true` so a fallback cannot silently drop reasoning support.
+
+**Auto limitations:** Auto is OpenRouter-side routing over all providers eligible for the model.
+Local tool filters (`include_providers`, `exclude_providers`, `min_context`, quantization,
+`max_providers`) are not sent to OpenRouter and are not enforced by an Auto variant; only
+`require_parameters` is enforced server-side. Use pinned variants when local constraints are
+mandatory.
+
+## Limits, favorites and per-model overrides
+
+### Limits
+
+- `max_providers = N` — after filtering, reasoning checks and sorting, keep at most `N` provider
+  endpoints. `0` or absent means unlimited; negative values are rejected. The Auto variant is not
+  counted. Different endpoint tags of the same provider count as separate endpoints. Ties in cost
+  are broken deterministically by provider name and endpoint tag.
+- `min_providers` vs `max_providers`: if `max_providers > 0` and `max_providers < min_providers`,
+  the model update fails with a clear constraint conflict (exit code 1) and writes nothing for
+  that model.
+- `max_variants = M` — caps generated managed variants per model, including Auto variants. `0` or
+  absent means unlimited. User variants are never removed to satisfy the cap. Built-in OpenCode
+  variants are not generated or counted by the tool.
+  - Generation is deterministic: endpoints in selected order, efforts in configured order, Auto
+    variants last. If the cap truncates variants, a warning lists the dropped ids.
+  - Variants of `always_include_providers` are mandatory: if they alone exceed `max_variants`, or
+    truncation would leave fewer provider endpoints than `min_providers`, the model update fails
+    with a constraint conflict instead of silently dropping mandatory variants.
+  - If the final list including user variants exceeds `max_variants`, a warning is printed; user
+    variants are preserved.
+  - Independently of `max_variants`, a warning is emitted when the final managed + user variant
+    count exceeds 12, because OpenCode Desktop's variant selector can hide long lists above the
+    visible window.
+
+### Provider list semantics
+
+| Setting | Meaning |
+| --- | --- |
+| `filters.include_providers` (or override `include_providers`) | Allow-list: only matching endpoints pass filters |
+| `exclude_providers` | Deny-list; wins over allow-list and favorites |
+| `preferred_providers` | Priority order used by `sort = "priority"` |
+| `always_include_providers` | Favorite endpoints that reserve a slot within `max_providers` |
+
+`always_include_providers` matches provider display name, base slug or exact endpoint tag (same
+matching as filters, case-insensitive), never duplicates an endpoint, counts toward
+`max_providers`, and **never bypasses** include/exclude lists, context/price/tools/reasoning
+filters or reasoning capability checks. If a favorite is unavailable, filtered out, lacks
+reasoning support or exceeds `max_providers`, a warning/conflict explains why; if eligible
+favorites exceed `max_providers`, the model update fails without changing configuration.
+
+### Per-model overrides
+
+`[model_overrides."<config-key-or-api-model-id>"]` supports overriding `max_providers`,
+`max_variants`, `sort`, `include_providers` (top-level or under `.filters`),
+`exclude_providers`, `preferred_providers`, `always_include_providers`, `.filters`, `.cost`,
+`.routing` and `.reasoning`. Unspecified fields inherit global settings. Explicit lists
+**replace** the global list; an explicit empty list `[]` clears it (for example
+`exclude_providers = []` or `always_include_providers = []`). `reasoning.efforts = []` is rejected
+because matrix mode needs at least one effort. Unknown keys and wrong types are rejected when
+settings are loaded. If both the config key and API model id map to conflicting override entries,
+an error is reported.
+
+### Deterministic pipeline
+
+1. Load global settings; 2. resolve effective settings for the model (`model_overrides`);
+3. fetch endpoint metadata (and model reasoning metadata when reasoning is enabled);
+4. normalize/validate API data; 5. apply include/exclude and compatibility filters;
+6. check reasoning capabilities (supported/unsupported/unknown); 7. sort with deterministic
+tie-breaks; 8. reserve favorite endpoint slots; 9. apply `max_providers`; 10. generate provider
+reasoning variants; 11. generate Auto variants; 12. apply `max_variants` (mandatory favorites
+protected); 13. check `min_providers`/`max_providers` and user-variant id conflicts; 14. build the
+update plan; 15. lock, backup, compare-before-write, atomically write and update ownership state.
+
+### Ready-made configuration examples
+
+1. **v0.1.0-compatible defaults** — omit `[reasoning]` (or `mode = "disabled"`), keep
+   `max_providers = 0`, `max_variants = 0`.
+2. **Budget agent programming**
+
+```toml
+sort = "request_cost"
+min_providers = 2
+max_providers = 6
+max_variants = 12
+[filters]
+min_context = 524288
+require_tools = true
+require_reasoning = true
+[cost]
+input_tokens = 50000
+output_tokens = 10000
+[reasoning]
+mode = "disabled"
+```
+
+3. **Fixed High reasoning**
+
+```toml
+max_providers = 6
+always_include_providers = ["fireworks/spot"]
+[reasoning]
+mode = "fixed"
+default_effort = "high"
+```
+
+4. **Matrix High and Max**
+
+```toml
+max_providers = 4
+max_variants = 10
+[reasoning]
+mode = "matrix"
+efforts = ["high", "max"]
+```
+
+5. **Automatic cheapest endpoints**
+
+```toml
+sort = "request_cost"
+min_providers = 2
+max_providers = 5
+[reasoning]
+mode = "disabled"
+```
+
+6. **Keep Fireworks Spot among favorites**
+
+```toml
+sort = "request_cost"
+max_providers = 6
+always_include_providers = ["fireworks/spot"]
+[reasoning]
+mode = "fixed"
+default_effort = "high"
+```
+
+7. **Per-model settings for several models**
+
+```toml
+max_providers = 6
+max_variants = 12
+[reasoning]
+mode = "fixed"
+default_effort = "high"
+
+[model_overrides."deepseek/deepseek-v4.1-flash-1214"]
+max_providers = 5
+always_include_providers = ["fireworks/spot"]
+[model_overrides."deepseek/deepseek-v4.1-flash-1214".filters]
+min_context = 1000000
+require_reasoning = true
+[model_overrides."deepseek/deepseek-v4.1-flash-1214".reasoning]
+mode = "matrix"
+efforts = ["high", "max"]
+```
+
+Use `opencode-provider-sync list-providers --model ID --explain` to inspect filter/selection
+decisions and reasoning support before updating.
 
 ## Backups and restore
 
@@ -394,6 +661,16 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 - Router/batch/alias models that return an empty `endpoints` list (for example `openrouter/auto`,
   `:batch` variants, some `~...` aliases) get no variants; a warning is shown and existing
   variants are kept. Requests to such models are reported as skipped, not as a critical failure.
+- Reasoning capability metadata comes from the public `/models` catalog and endpoint
+  `supported_parameters`; per-endpoint effort-level nuances not exposed by OpenRouter are not
+  invented. Unknown support follows `reasoning.unsupported_policy` (default `skip`).
+- Auto variants use OpenRouter-side routing and `require_parameters: true`; local tool filters and
+  `max_providers` do not constrain Auto routing. Pinned reasoning variants rely on the API's
+  capability metadata.
+- `max_variants` counts only tool-generated variants; built-in OpenCode variants generated from
+  models.dev capabilities are not visible to the tool and are not counted.
+- Variant `settings` are deep-merged by OpenCode over model-level settings; conflicting model-level
+  reasoning keys are not removed by the tool.
 - Provider display names come from the API; if a provider changes its display name, the old
   managed variant is removed and a new one added (ownership state follows the id).
 - OpenCode configuration is normally reloaded automatically; if variants do not appear

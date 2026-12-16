@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,9 @@ except ImportError:  # pragma: no cover - exercised on Python 3.10 only
 
 SORT_CHOICES = ("name", "input", "output", "request_cost", "priority")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+REASONING_MODES = ("disabled", "fixed", "matrix")
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+UNSUPPORTED_POLICIES = ("skip", "error", "include_unknown")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -82,6 +85,61 @@ class ScheduleSettings:
 
 
 @dataclass(frozen=True)
+class ReasoningSettings:
+    mode: str = "disabled"
+    default_effort: str = "high"
+    efforts: list[str] = field(default_factory=lambda: ["low", "high", "max"])
+    unsupported_policy: str = "skip"
+
+
+@dataclass(frozen=True)
+class FiltersOverride:
+    min_context: int | None = None
+    max_input_price_per_million: Decimal | None = None
+    max_output_price_per_million: Decimal | None = None
+    require_tools: bool | None = None
+    require_reasoning: bool | None = None
+    require_parameters: list[str] | None = None
+    quantizations: list[str] | None = None
+    include_unavailable: bool | None = None
+    include_providers: list[str] | None = None
+
+
+@dataclass(frozen=True)
+class CostOverride:
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class RoutingOverride:
+    allow_fallbacks: bool | None = None
+    include_auto_variant: bool | None = None
+
+
+@dataclass(frozen=True)
+class ReasoningOverride:
+    mode: str | None = None
+    default_effort: str | None = None
+    efforts: list[str] | None = None
+    unsupported_policy: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelOverride:
+    max_providers: int | None = None
+    max_variants: int | None = None
+    sort: str | None = None
+    exclude_providers: list[str] | None = None
+    preferred_providers: list[str] | None = None
+    always_include_providers: list[str] | None = None
+    filters: FiltersOverride = field(default_factory=FiltersOverride)
+    cost: CostOverride = field(default_factory=CostOverride)
+    routing: RoutingOverride = field(default_factory=RoutingOverride)
+    reasoning: ReasoningOverride = field(default_factory=ReasoningOverride)
+
+
+@dataclass(frozen=True)
 class Settings:
     config_path: str | None = None
     models: list[str] = field(default_factory=list)
@@ -91,9 +149,14 @@ class Settings:
     sort: str = "request_cost"
     allow_new_models: bool = False
     min_providers: int = 2
+    max_providers: int = 0
+    max_variants: int = 0
+    always_include_providers: list[str] = field(default_factory=list)
     filters: Filters = field(default_factory=Filters)
     cost: CostSettings = field(default_factory=CostSettings)
     routing: RoutingSettings = field(default_factory=RoutingSettings)
+    reasoning: ReasoningSettings = field(default_factory=ReasoningSettings)
+    model_overrides: dict[str, ModelOverride] = field(default_factory=dict)
     cache: CacheSettings = field(default_factory=CacheSettings)
     network: NetworkSettings = field(default_factory=NetworkSettings)
     backups: BackupSettings = field(default_factory=BackupSettings)
@@ -101,6 +164,133 @@ class Settings:
     schedule: ScheduleSettings = field(default_factory=ScheduleSettings)
     lock_timeout_seconds: float = 10.0
     base_dir: Path | None = None  # directory of settings file, for relative paths
+
+    def for_model(self, model_key: str, api_model_id: str | None = None) -> Settings:
+        """Return effective settings with a matching model override applied.
+
+        List overrides replace the global list (an explicit empty list clears it);
+        scalar overrides replace only the fields that are present. Unspecified
+        fields inherit the global settings.
+        """
+        override = self.model_override_for(model_key, api_model_id)
+        if override is None:
+            return self
+        filters = self.filters
+        if override.filters != FiltersOverride():
+            f = override.filters
+            filters = Filters(
+                min_context=self.filters.min_context if f.min_context is None else f.min_context,
+                max_input_price_per_million=(
+                    self.filters.max_input_price_per_million
+                    if f.max_input_price_per_million is None
+                    else f.max_input_price_per_million
+                ),
+                max_output_price_per_million=(
+                    self.filters.max_output_price_per_million
+                    if f.max_output_price_per_million is None
+                    else f.max_output_price_per_million
+                ),
+                require_tools=self.filters.require_tools
+                if f.require_tools is None
+                else f.require_tools,
+                require_reasoning=self.filters.require_reasoning
+                if f.require_reasoning is None
+                else f.require_reasoning,
+                require_parameters=list(self.filters.require_parameters)
+                if f.require_parameters is None
+                else list(f.require_parameters),
+                quantizations=list(self.filters.quantizations)
+                if f.quantizations is None
+                else list(f.quantizations),
+                include_unavailable=self.filters.include_unavailable
+                if f.include_unavailable is None
+                else f.include_unavailable,
+                include_providers=list(self.filters.include_providers)
+                if f.include_providers is None
+                else list(f.include_providers),
+            )
+        cost = CostSettings(
+            input_tokens=self.cost.input_tokens
+            if override.cost.input_tokens is None
+            else override.cost.input_tokens,
+            output_tokens=self.cost.output_tokens
+            if override.cost.output_tokens is None
+            else override.cost.output_tokens,
+        )
+        routing = RoutingSettings(
+            allow_fallbacks=self.routing.allow_fallbacks
+            if override.routing.allow_fallbacks is None
+            else override.routing.allow_fallbacks,
+            include_auto_variant=self.routing.include_auto_variant
+            if override.routing.include_auto_variant is None
+            else override.routing.include_auto_variant,
+        )
+        reasoning = ReasoningSettings(
+            mode=self.reasoning.mode
+            if override.reasoning.mode is None
+            else override.reasoning.mode,
+            default_effort=self.reasoning.default_effort
+            if override.reasoning.default_effort is None
+            else override.reasoning.default_effort,
+            efforts=list(self.reasoning.efforts)
+            if override.reasoning.efforts is None
+            else list(override.reasoning.efforts),
+            unsupported_policy=self.reasoning.unsupported_policy
+            if override.reasoning.unsupported_policy is None
+            else override.reasoning.unsupported_policy,
+        )
+        validate_reasoning_settings(reasoning)
+        effective = Settings(
+            config_path=self.config_path,
+            models=list(self.models),
+            exclude_models=list(self.exclude_models),
+            exclude_providers=list(self.exclude_providers)
+            if override.exclude_providers is None
+            else list(override.exclude_providers),
+            preferred_providers=list(self.preferred_providers)
+            if override.preferred_providers is None
+            else list(override.preferred_providers),
+            sort=self.sort if override.sort is None else override.sort,
+            allow_new_models=self.allow_new_models,
+            min_providers=self.min_providers,
+            max_providers=self.max_providers
+            if override.max_providers is None
+            else override.max_providers,
+            max_variants=self.max_variants
+            if override.max_variants is None
+            else override.max_variants,
+            always_include_providers=list(self.always_include_providers)
+            if override.always_include_providers is None
+            else list(override.always_include_providers),
+            filters=filters,
+            cost=cost,
+            routing=routing,
+            reasoning=reasoning,
+            model_overrides={},
+            cache=self.cache,
+            network=self.network,
+            backups=self.backups,
+            logging=self.logging,
+            schedule=self.schedule,
+            lock_timeout_seconds=self.lock_timeout_seconds,
+            base_dir=self.base_dir,
+        )
+        return effective
+
+    def model_override_for(
+        self, model_key: str, api_model_id: str | None = None
+    ) -> ModelOverride | None:
+        keys: list[str] = []
+        for key in (model_key, api_model_id):
+            if key and key in self.model_overrides and key not in keys:
+                keys.append(key)
+        if len(keys) > 1:
+            raise SettingsError(
+                f"model_overrides has conflicting entries for {keys[0]!r} and {keys[1]!r}"
+            )
+        if not keys:
+            return None
+        return self.model_overrides[keys[0]]
 
     def resolved_config_path(self) -> Path | None:
         if not self.config_path:
@@ -178,6 +368,320 @@ def _expect_decimal_price(value: Any, name: str) -> Decimal:
     return result
 
 
+def _parse_effort(value: Any, name: str) -> str:
+    text = _expect_str(value, name).strip().casefold()
+    if text not in REASONING_EFFORTS:
+        raise SettingsError(f"{name} must be one of: {', '.join(REASONING_EFFORTS)}")
+    return text
+
+
+def _parse_efforts(value: Any, name: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise SettingsError(f"{name} must be a list of strings")
+    result: list[str] = []
+    for item in value:
+        effort = _parse_effort(item, name)
+        if effort not in result:
+            result.append(effort)
+    if not result:
+        raise SettingsError(f"{name} must contain at least one effort")
+    return result
+
+
+def validate_reasoning_settings(reasoning: ReasoningSettings) -> None:
+    if reasoning.mode not in REASONING_MODES:
+        raise SettingsError(f"reasoning.mode must be one of: {', '.join(REASONING_MODES)}")
+    if reasoning.default_effort not in REASONING_EFFORTS:
+        raise SettingsError(
+            f"reasoning.default_effort must be one of: {', '.join(REASONING_EFFORTS)}"
+        )
+    if reasoning.unsupported_policy not in UNSUPPORTED_POLICIES:
+        raise SettingsError(
+            "reasoning.unsupported_policy must be one of: " + ", ".join(UNSUPPORTED_POLICIES)
+        )
+    if not reasoning.efforts:
+        raise SettingsError("reasoning.efforts must contain at least one effort")
+    for effort in reasoning.efforts:
+        if effort not in REASONING_EFFORTS:
+            raise SettingsError(
+                f"reasoning.efforts values must be one of: {', '.join(REASONING_EFFORTS)}"
+            )
+
+
+def _parse_reasoning_section(
+    data: Mapping[str, Any], section: str = "reasoning"
+) -> ReasoningSettings:
+    _check_unknown(data, {"mode", "default_effort", "efforts", "unsupported_policy"}, section)
+    mode = _expect_str(data.get("mode", "disabled"), f"{section}.mode").strip().casefold()
+    if mode not in REASONING_MODES:
+        raise SettingsError(f"{section}.mode must be one of: {', '.join(REASONING_MODES)}")
+    default_effort = _parse_effort(data.get("default_effort", "high"), f"{section}.default_effort")
+    efforts = (
+        _parse_efforts(data["efforts"], f"{section}.efforts")
+        if "efforts" in data
+        else ["low", "high", "max"]
+    )
+    policy = (
+        _expect_str(data.get("unsupported_policy", "skip"), f"{section}.unsupported_policy")
+        .strip()
+        .casefold()
+    )
+    if policy not in UNSUPPORTED_POLICIES:
+        raise SettingsError(
+            f"{section}.unsupported_policy must be one of: {', '.join(UNSUPPORTED_POLICIES)}"
+        )
+    result = ReasoningSettings(
+        mode=mode,
+        default_effort=default_effort,
+        efforts=efforts,
+        unsupported_policy=policy,
+    )
+    validate_reasoning_settings(result)
+    return result
+
+
+def _parse_reasoning_override(data: Mapping[str, Any], prefix: str) -> ReasoningOverride:
+    _check_unknown(data, {"mode", "default_effort", "efforts", "unsupported_policy"}, prefix)
+    mode: str | None = None
+    if "mode" in data:
+        mode = _expect_str(data["mode"], f"{prefix}.mode").strip().casefold()
+        if mode not in REASONING_MODES:
+            raise SettingsError(f"{prefix}.mode must be one of: {', '.join(REASONING_MODES)}")
+    default_effort: str | None = None
+    if "default_effort" in data:
+        default_effort = _parse_effort(data["default_effort"], f"{prefix}.default_effort")
+    efforts: list[str] | None = None
+    if "efforts" in data:
+        efforts = _parse_efforts(data["efforts"], f"{prefix}.efforts")
+    policy: str | None = None
+    if "unsupported_policy" in data:
+        policy = (
+            _expect_str(data["unsupported_policy"], f"{prefix}.unsupported_policy")
+            .strip()
+            .casefold()
+        )
+        if policy not in UNSUPPORTED_POLICIES:
+            raise SettingsError(
+                f"{prefix}.unsupported_policy must be one of: " + ", ".join(UNSUPPORTED_POLICIES)
+            )
+    return ReasoningOverride(
+        mode=mode,
+        default_effort=default_effort,
+        efforts=efforts,
+        unsupported_policy=policy,
+    )
+
+
+def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOverride:
+    _check_unknown(
+        data,
+        {
+            "min_context",
+            "max_input_price_per_million",
+            "max_output_price_per_million",
+            "require_tools",
+            "require_reasoning",
+            "require_parameters",
+            "quantizations",
+            "include_unavailable",
+            "include_providers",
+        },
+        prefix,
+    )
+    min_context = (
+        _expect_int(data["min_context"], f"{prefix}.min_context", minimum=0)
+        if "min_context" in data
+        else None
+    )
+    max_input = (
+        _expect_decimal_price(
+            data["max_input_price_per_million"], f"{prefix}.max_input_price_per_million"
+        )
+        if "max_input_price_per_million" in data
+        else None
+    )
+    max_output = (
+        _expect_decimal_price(
+            data["max_output_price_per_million"],
+            f"{prefix}.max_output_price_per_million",
+        )
+        if "max_output_price_per_million" in data
+        else None
+    )
+    return FiltersOverride(
+        min_context=min_context,
+        max_input_price_per_million=max_input,
+        max_output_price_per_million=max_output,
+        require_tools=(
+            _expect_bool(data["require_tools"], f"{prefix}.require_tools")
+            if "require_tools" in data
+            else None
+        ),
+        require_reasoning=(
+            _expect_bool(data["require_reasoning"], f"{prefix}.require_reasoning")
+            if "require_reasoning" in data
+            else None
+        ),
+        require_parameters=(
+            _expect_str_list(data["require_parameters"], f"{prefix}.require_parameters")
+            if "require_parameters" in data
+            else None
+        ),
+        quantizations=(
+            _expect_str_list(data["quantizations"], f"{prefix}.quantizations")
+            if "quantizations" in data
+            else None
+        ),
+        include_unavailable=(
+            _expect_bool(data["include_unavailable"], f"{prefix}.include_unavailable")
+            if "include_unavailable" in data
+            else None
+        ),
+        include_providers=(
+            _expect_str_list(data["include_providers"], f"{prefix}.include_providers")
+            if "include_providers" in data
+            else None
+        ),
+    )
+
+
+def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
+    if not isinstance(raw, dict):
+        raise SettingsError("model_overrides must be a TOML table")
+    result: dict[str, ModelOverride] = {}
+    allowed = {
+        "max_providers",
+        "max_variants",
+        "sort",
+        "include_providers",
+        "exclude_providers",
+        "preferred_providers",
+        "always_include_providers",
+        "filters",
+        "cost",
+        "routing",
+        "reasoning",
+    }
+    for raw_key, raw_value in raw.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise SettingsError("model_overrides keys must be non-empty strings")
+        key = raw_key.strip()
+        if any(ch in key for ch in "\r\n\t"):
+            raise SettingsError("model_overrides keys must be single-line model ids")
+        prefix = f"model_overrides.{key}"
+        if not isinstance(raw_value, dict):
+            raise SettingsError(f"{prefix} must be a TOML table")
+        _check_unknown(raw_value, allowed, prefix)
+
+        sort: str | None = None
+        if "sort" in raw_value:
+            sort = _expect_str(raw_value["sort"], f"{prefix}.sort")
+            if sort not in SORT_CHOICES:
+                raise SettingsError(f"{prefix}.sort must be one of: {', '.join(SORT_CHOICES)}")
+        max_providers = (
+            _expect_int(
+                raw_value["max_providers"], f"{prefix}.max_providers", minimum=0, maximum=1000
+            )
+            if "max_providers" in raw_value
+            else None
+        )
+        max_variants = (
+            _expect_int(
+                raw_value["max_variants"], f"{prefix}.max_variants", minimum=0, maximum=10000
+            )
+            if "max_variants" in raw_value
+            else None
+        )
+        include_root: list[str] | None = None
+        if "include_providers" in raw_value:
+            include_root = _expect_str_list(
+                raw_value["include_providers"], f"{prefix}.include_providers"
+            )
+        filters_data = raw_value.get("filters", {})
+        if not isinstance(filters_data, dict):
+            raise SettingsError(f"{prefix}.filters must be a TOML table")
+        filters_override = _parse_filters_override(filters_data, f"{prefix}.filters")
+        if include_root is not None:
+            if filters_override.include_providers is not None:
+                raise SettingsError(
+                    f"{prefix}: include_providers cannot be set both at the top level and under filters"
+                )
+            filters_override = replace(filters_override, include_providers=include_root)
+
+        cost_data = raw_value.get("cost", {})
+        if not isinstance(cost_data, dict):
+            raise SettingsError(f"{prefix}.cost must be a TOML table")
+        _check_unknown(cost_data, {"input_tokens", "output_tokens"}, f"{prefix}.cost")
+        cost_override = CostOverride(
+            input_tokens=(
+                _expect_int(cost_data["input_tokens"], f"{prefix}.cost.input_tokens", minimum=0)
+                if "input_tokens" in cost_data
+                else None
+            ),
+            output_tokens=(
+                _expect_int(cost_data["output_tokens"], f"{prefix}.cost.output_tokens", minimum=0)
+                if "output_tokens" in cost_data
+                else None
+            ),
+        )
+
+        routing_data = raw_value.get("routing", {})
+        if not isinstance(routing_data, dict):
+            raise SettingsError(f"{prefix}.routing must be a TOML table")
+        _check_unknown(
+            routing_data, {"allow_fallbacks", "include_auto_variant"}, f"{prefix}.routing"
+        )
+        routing_override = RoutingOverride(
+            allow_fallbacks=(
+                _expect_bool(routing_data["allow_fallbacks"], f"{prefix}.routing.allow_fallbacks")
+                if "allow_fallbacks" in routing_data
+                else None
+            ),
+            include_auto_variant=(
+                _expect_bool(
+                    routing_data["include_auto_variant"],
+                    f"{prefix}.routing.include_auto_variant",
+                )
+                if "include_auto_variant" in routing_data
+                else None
+            ),
+        )
+
+        reasoning_data = raw_value.get("reasoning", {})
+        if not isinstance(reasoning_data, dict):
+            raise SettingsError(f"{prefix}.reasoning must be a TOML table")
+        reasoning_override = _parse_reasoning_override(reasoning_data, f"{prefix}.reasoning")
+
+        result[key] = ModelOverride(
+            max_providers=max_providers,
+            max_variants=max_variants,
+            sort=sort,
+            exclude_providers=(
+                _expect_str_list(raw_value["exclude_providers"], f"{prefix}.exclude_providers")
+                if "exclude_providers" in raw_value
+                else None
+            ),
+            preferred_providers=(
+                _expect_str_list(raw_value["preferred_providers"], f"{prefix}.preferred_providers")
+                if "preferred_providers" in raw_value
+                else None
+            ),
+            always_include_providers=(
+                _expect_str_list(
+                    raw_value["always_include_providers"],
+                    f"{prefix}.always_include_providers",
+                )
+                if "always_include_providers" in raw_value
+                else None
+            ),
+            filters=filters_override,
+            cost=cost_override,
+            routing=routing_override,
+            reasoning=reasoning_override,
+        )
+    return result
+
+
 def _check_unknown(mapping: Mapping[str, Any], allowed: set[str], section: str) -> None:
     unknown = sorted(set(mapping) - allowed)
     if unknown:
@@ -201,10 +705,15 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
         "sort",
         "allow_new_models",
         "min_providers",
+        "max_providers",
+        "max_variants",
+        "always_include_providers",
         "lock_timeout_seconds",
         "filters",
         "cost",
         "routing",
+        "reasoning",
+        "model_overrides",
         "cache",
         "network",
         "backups",
@@ -223,6 +732,12 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
 
     min_providers = _expect_int(
         data.get("min_providers", 2), "min_providers", minimum=1, maximum=100
+    )
+    max_providers = _expect_int(
+        data.get("max_providers", 0), "max_providers", minimum=0, maximum=1000
+    )
+    max_variants = _expect_int(
+        data.get("max_variants", 0), "max_variants", minimum=0, maximum=10000
     )
     lock_timeout = _expect_number(
         data.get("lock_timeout_seconds", 10.0), "lock_timeout_seconds", minimum=0.0
@@ -295,6 +810,9 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
             r.get("include_auto_variant", True), "routing.include_auto_variant"
         ),
     )
+
+    reasoning = _parse_reasoning_section(_expect_table(data, "reasoning"), "reasoning")
+    model_overrides = _parse_model_overrides(data.get("model_overrides", {}))
 
     ca = _expect_table(data, "cache")
     _check_unknown(ca, {"enabled", "ttl_hours", "allow_stale_updates"}, "cache")
@@ -384,9 +902,16 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
         sort=sort,
         allow_new_models=_expect_bool(data.get("allow_new_models", False), "allow_new_models"),
         min_providers=min_providers,
+        max_providers=max_providers,
+        max_variants=max_variants,
+        always_include_providers=_expect_str_list(
+            data.get("always_include_providers", []), "always_include_providers"
+        ),
         filters=filters,
         cost=cost,
         routing=routing,
+        reasoning=reasoning,
+        model_overrides=model_overrides,
         cache=cache,
         network=network,
         backups=backups,

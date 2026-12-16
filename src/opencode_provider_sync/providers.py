@@ -11,6 +11,42 @@ from .settings import CostSettings, Filters
 _PRICE_SCALE = Decimal(1_000_000)
 _UNKNOWN_LAST = Decimal("Infinity")
 
+SUPPORT_SUPPORTED = "supported"
+SUPPORT_UNSUPPORTED = "unsupported"
+SUPPORT_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class ModelReasoning:
+    """Reasoning metadata advertised by the public OpenRouter models catalog.
+
+    ``efforts_specified`` distinguishes an omitted ``supported_efforts`` field
+    (the model does not expose effort selection) from an explicit ``null``
+    (all gateway effort values are accepted, when ``supported_efforts is None``).
+    """
+
+    efforts_specified: bool = False
+    supported_efforts: tuple[str, ...] | None = None
+    mandatory: bool = False
+    default_effort: str | None = None
+    default_enabled: bool | None = None
+    supports_max_tokens: bool = False
+    persistent: bool = False
+
+    @property
+    def accepts_all_efforts(self) -> bool:
+        return self.efforts_specified and self.supported_efforts is None
+
+    def supports_effort(self, effort: str) -> bool:
+        value = effort.strip().casefold()
+        if not self.efforts_specified:
+            return False
+        if value == "none" and self.mandatory:
+            return False
+        if self.supported_efforts is None:
+            return True
+        return value in {item.casefold() for item in self.supported_efforts}
+
 
 @dataclass(frozen=True)
 class ModelInfo:
@@ -20,6 +56,7 @@ class ModelInfo:
     prompt_price: Decimal | None  # USD per token
     completion_price: Decimal | None  # USD per token
     supported_parameters: tuple[str, ...] = ()
+    reasoning: ModelReasoning | None = None
 
     @property
     def is_free(self) -> bool:
@@ -56,6 +93,12 @@ class ProviderEndpoint:
     def supports_reasoning(self) -> bool:
         params = set(self.supported_parameters)
         return bool(params & {"reasoning", "include_reasoning", "reasoning_effort"})
+
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        """Whether the endpoint accepts the unified reasoning / effort parameters."""
+        params = {item.casefold() for item in self.supported_parameters}
+        return bool(params & {"reasoning", "reasoning_effort"})
 
     @property
     def is_free(self) -> bool:
@@ -128,50 +171,106 @@ def provider_matches(endpoint: ProviderEndpoint, pattern: str) -> bool:
     return needle == base_slug
 
 
+def endpoint_exclusion_reasons(
+    endpoint: ProviderEndpoint,
+    filters: Filters,
+    *,
+    exclude_providers: Sequence[str] = (),
+) -> list[str]:
+    """Return human-readable reasons an endpoint is rejected by the filters."""
+    excluded = [p for p in exclude_providers if p.strip()]
+    required_params = {p.casefold() for p in filters.require_parameters}
+    allowed_quants = {q.casefold() for q in filters.quantizations}
+    reasons: list[str] = []
+    if not filters.include_unavailable and not endpoint.available:
+        reasons.append(f"unavailable (status={endpoint.status})")
+    for pattern in excluded:
+        if provider_matches(endpoint, pattern):
+            reasons.append(f"excluded by exclude_providers pattern {pattern!r}")
+            break
+    if filters.include_providers and not any(
+        provider_matches(endpoint, pattern) for pattern in filters.include_providers
+    ):
+        reasons.append("not in filters.include_providers allow-list")
+    if filters.min_context is not None:
+        if endpoint.context_length is None:
+            reasons.append(f"context_length unknown (min_context={filters.min_context})")
+        elif endpoint.context_length < filters.min_context:
+            reasons.append(
+                f"context_length {endpoint.context_length} < min_context {filters.min_context}"
+            )
+    if filters.max_input_price_per_million is not None:
+        million_price = price_per_million(endpoint.input_price)
+        if million_price is None or million_price > filters.max_input_price_per_million:
+            reasons.append(
+                "input price "
+                f"{format_price_per_million(endpoint.input_price)} > "
+                f"max_input_price_per_million {filters.max_input_price_per_million}"
+            )
+    if filters.max_output_price_per_million is not None:
+        million_price = price_per_million(endpoint.output_price)
+        if million_price is None or million_price > filters.max_output_price_per_million:
+            reasons.append(
+                "output price "
+                f"{format_price_per_million(endpoint.output_price)} > "
+                f"max_output_price_per_million {filters.max_output_price_per_million}"
+            )
+    if filters.require_tools and not endpoint.supports_tools:
+        reasons.append("does not support tools (require_tools=true)")
+    if filters.require_reasoning and not endpoint.supports_reasoning:
+        reasons.append("does not support reasoning (require_reasoning=true)")
+    if required_params:
+        params = {p.casefold() for p in endpoint.supported_parameters}
+        missing = sorted(required_params - params)
+        if missing:
+            reasons.append(f"missing required parameter(s): {', '.join(missing)}")
+    if allowed_quants:
+        quant = (endpoint.quantization or "unknown").casefold()
+        if quant not in allowed_quants:
+            reasons.append(f"quantization {quant!r} not in allowed list")
+    return reasons
+
+
 def filter_endpoints(
     endpoints: Iterable[ProviderEndpoint],
     filters: Filters,
     *,
     exclude_providers: Sequence[str] = (),
 ) -> list[ProviderEndpoint]:
-    excluded = [p for p in exclude_providers if p.strip()]
-    required_params = {p.casefold() for p in filters.require_parameters}
-    allowed_quants = {q.casefold() for q in filters.quantizations}
-    result: list[ProviderEndpoint] = []
-    for endpoint in endpoints:
-        if not filters.include_unavailable and not endpoint.available:
-            continue
-        if any(provider_matches(endpoint, pattern) for pattern in excluded):
-            continue
-        if filters.include_providers and not any(
-            provider_matches(endpoint, pattern) for pattern in filters.include_providers
-        ):
-            continue
-        if filters.min_context is not None:
-            if endpoint.context_length is None or endpoint.context_length < filters.min_context:
-                continue
-        if filters.max_input_price_per_million is not None:
-            million_price = price_per_million(endpoint.input_price)
-            if million_price is None or million_price > filters.max_input_price_per_million:
-                continue
-        if filters.max_output_price_per_million is not None:
-            million_price = price_per_million(endpoint.output_price)
-            if million_price is None or million_price > filters.max_output_price_per_million:
-                continue
-        if filters.require_tools and not endpoint.supports_tools:
-            continue
-        if filters.require_reasoning and not endpoint.supports_reasoning:
-            continue
-        if required_params:
-            params = {p.casefold() for p in endpoint.supported_parameters}
-            if not required_params.issubset(params):
-                continue
-        if allowed_quants:
-            quant = (endpoint.quantization or "unknown").casefold()
-            if quant not in allowed_quants:
-                continue
-        result.append(endpoint)
-    return result
+    return [
+        endpoint
+        for endpoint in endpoints
+        if not endpoint_exclusion_reasons(endpoint, filters, exclude_providers=exclude_providers)
+    ]
+
+
+def model_effort_support(model_reasoning: ModelReasoning | None, effort: str) -> str:
+    """Classify model-level support for a reasoning effort.
+
+    ``unknown`` means no catalog metadata was available; no guessing is done.
+    """
+    if model_reasoning is None:
+        return SUPPORT_UNKNOWN
+    if not model_reasoning.efforts_specified:
+        return SUPPORT_UNSUPPORTED
+    return SUPPORT_SUPPORTED if model_reasoning.supports_effort(effort) else SUPPORT_UNSUPPORTED
+
+
+def endpoint_effort_support(
+    endpoint: ProviderEndpoint,
+    model_reasoning: ModelReasoning | None,
+    effort: str,
+) -> str:
+    """Classify endpoint support for a specific reasoning effort.
+
+    Requires both an endpoint that accepts reasoning parameters and model-level
+    metadata confirming the effort. Anything else is reported as unsupported
+    or unknown, never silently assumed.
+    """
+    if not endpoint.supports_reasoning_effort:
+        return SUPPORT_UNSUPPORTED
+    status = model_effort_support(model_reasoning, effort)
+    return status
 
 
 def sort_endpoints(

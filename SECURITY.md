@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
+| 0.2.x | Yes |
+| 0.1.x | Security fixes only |
 
 ## Security model
 
@@ -14,8 +15,11 @@ Security is therefore treated as a primary requirement.
 ### Network
 
 - Only two official public endpoints are ever contacted, over HTTPS only:
-  - `https://openrouter.ai/api/v1/models`
+  - `https://openrouter.ai/api/v1/models` (also provides optional reasoning capability metadata)
   - `https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`
+- Reasoning effort/provider selections are written to OpenCode configuration using the captured
+  verified `settings.reasoning` + `body.provider` structure; the tool itself still never performs
+  inference requests or sends configuration data anywhere.
 - Host, scheme, port and credentials in redirects are validated; redirects to any other host are
   refused.
 - TLS certificates and hostnames are verified with Python's default SSL context (system trust
@@ -58,7 +62,11 @@ Security is therefore treated as a primary requirement.
 - `--dry-run` writes nothing: no configuration, backups, ownership state, cache or log file.
 - Secret redaction is applied to log records and unified diffs. Diff lines conservatively hide
   values of non-allowlisted keys and secret-looking token patterns (`sk-...`, `sk-or-v1-...`,
-  `Bearer ...`). Logs and error messages never include API keys from OpenCode configuration.
+  `Bearer ...`). Structural variant keys (`effort`, `require_parameters`) are allow-listed so the
+  diff can show the requested reasoning effort; arbitrary keys/values remain redacted. Logs and
+  error messages never include API keys from OpenCode configuration.
+- Per-model overrides and limits are validated before use; unknown/invalid types and constraint
+  conflicts never cause ambiguous configuration edits (existing variants/state are preserved).
 
 ### Backups and state may contain secrets
 
@@ -99,5 +107,9 @@ details or real configuration files/secrets in public issues). Include:
 - OpenCode configuration may contain `{env:...}` references; the tool preserves them but cannot
   protect environment variables or external secret files themselves.
 - Backups are not encrypted at rest; rely on OS user profile permissions and disk encryption.
-- Endpoint data (prices, availability, quantization, etc.) is public API data and may change;
-  no "fastest" or "most reliable" claims are made.
+- Endpoint data (prices, availability, quantization, etc.) and reasoning capability metadata are
+  public API data and may change; no "fastest" or "most reliable" claims are made.
+- Reasoning variants generated from `unsupported_policy = "include_unknown"` may be rejected or
+  ignored by a provider if OpenRouter capability metadata is incomplete; the default policy is
+  conservative (`skip`). Auto variants are subject to OpenRouter-side routing and
+  `require_parameters`.

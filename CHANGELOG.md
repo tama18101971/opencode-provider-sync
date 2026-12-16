@@ -4,6 +4,55 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-16
+
+### Added
+
+- Combined provider routing + OpenRouter reasoning effort in one variant:
+  `[reasoning] mode = "disabled" | "fixed" | "matrix"`, `default_effort`, `efforts`,
+  `unsupported_policy = "skip" | "include_unknown" | "error"`.
+- Variant ids such as `Provider: Fireworks Spot | High`, `Provider: Auto (OpenRouter) | High`;
+  outgoing request verified with OpenCode CLI 2.2.6 capture: `provider` pin and
+  `reasoning.effort` are sent together.
+- Reasoning capability checks from public `/models` metadata (`supported_efforts`, `mandatory`,
+  ...) plus endpoint `supported_parameters`; distinguishes supported / unsupported / unknown and
+  never silently substitutes effort or provider.
+- Auto reasoning variants set `provider.require_parameters = true`; pinned variants with
+  `routing.allow_fallbacks = true` do the same.
+- `max_providers` endpoint limit (0 = unlimited) applied after filters/sorting; deterministic
+  cost tie-breaks; Auto not counted; distinct endpoints of the same provider count separately.
+- `max_variants` managed-variant limit including Auto; deterministic truncation with warnings;
+  mandatory `always_include_providers` variants protected; user variants never removed; long-list
+  warning for desktop selector usability.
+- `always_include_providers` favorite endpoint reservation within `max_providers`; favorites
+  never bypass include/exclude/filter/reasoning constraints and report exact skip reasons.
+- Per-model overrides via `[model_overrides."<model>"]` for limits, sorting, provider lists,
+  filters, cost, routing and reasoning; lists replace (empty clears), unspecified values inherit;
+  unknown keys and invalid types rejected.
+- `list-providers --explain` and JSON diagnostics: filters, exclusions, selection after
+  `max_providers`, favorites, reasoning capability support, planned variant counts.
+- `update --explain` and dry-run summaries with endpoint/reasoning/auto counts and warning details;
+  `status` shows reasoning mode, limits and model overrides.
+- Opt-in capture regression test (`OPENCODE_PROVIDER_SYNC_RUN_OPENCODE_CAPTURE=1`) using a local
+  server and isolated HOME with real OpenCode CLI; no paid inference requests.
+- Expanded test suite for reasoning modes, capability policies, limits, favorites, overrides,
+  migration and CLI diagnostics; documentation updated in English/Russian with ready-made
+  configurations.
+
+### Changed
+
+- `update`/`list-providers` fetch the public model catalog when reasoning is enabled to determine
+  reasoning capability; metadata failures keep existing variants.
+- Diff redaction allow-lists structural `effort`/`require_parameters` keys so reasoning variants
+  are visible in diffs (other non-allowlisted values remain redacted).
+
+### Backward compatibility
+
+- Existing v0.1.0 `config.toml` and OpenCode configs need no migration; reasoning defaults to
+  `disabled` and generated ids/bodies are unchanged in that mode.
+- Ownership state schema remains 1; switching modes migrates only tool-owned variant ids and
+  leaves user/built-in variants untouched.
+
 ## [0.1.0] - 2026-12-16
 
 First release of the improved fork of

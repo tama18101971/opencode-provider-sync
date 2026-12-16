@@ -4,8 +4,14 @@
 
 ## Current status
 
-- Stage: **7 (finalization) — completed**.
-- Version: `0.1.0` (unreleased, local git repository only, no remote/push/publication).
+- Stage: **8 (v0.2.0 implementation) — completed**.
+- Version: `0.2.0` (local working tree changes on top of `8d90036`, no push/tag/release).
+- v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
+  capability policies, `max_providers`/`max_variants`, `always_include_providers`,
+  `[model_overrides]`, `--explain` diagnostics, command-line/status/capture tests and docs
+  (`docs/V0.2.0_IMPLEMENTATION_REPORT.md`). Local checks: 327 passed with opt-in integration +
+  OpenCode capture, coverage 90%, ruff/mypy/pip-audit/build/wheel install passed.
+- Previous release: `0.1.0` (unreleased, local git repository only, no remote/push/publication).
 - Local environment verified:
   - Windows 11 x64, Python 3.12.10 (only Python installed locally; CI matrix covers 3.10–3.13),
     git 2.54, OpenCode CLI v2.2.6, PowerShell 5.1 + PowerShell 7, Git Bash (syntax checks only).
@@ -66,6 +72,18 @@
 - [x] `ruff check`, `ruff format --check`, `mypy src` pass.
 - [x] Package built (`python -m build`: sdist + wheel) and wheel installed in fresh venv; CLI
       `--version`/`--help` work.
+
+### Stage 8 — v0.2.0 implementation
+- [x] Researched OpenCode 2.2.6 variant mechanism (`packages/core/src/variant.ts`,
+  `model-resolver.ts`, `config/plugin/provider.ts`) and OpenRouter reasoning/provider routing docs.
+- [x] Capture-tested real OpenCode CLI 2.2.6 with a local server: `settings.reasoning` + `body.provider`
+  sends `model`, `provider.only/allow_fallbacks`, `reasoning.effort` together; Auto sends
+  `provider.sort/require_parameters`; built-in `max` and user `high` variants coexist.
+- [x] Implemented reasoning modes/capability policies, limits, favorites, overrides, CLI explain/status
+  diagnostics, opt-in capture test and expanded unit/regression tests; updated EN/RU docs/examples.
+- [x] Local checks: `pytest -q` 324 passed / 3 skipped; with opt-in integration + capture 327 passed;
+  coverage 90% (4571 statements, 456 missed); ruff format/check, mypy, pip-audit, build and isolated
+  wheel CLI check passed. CI not run remotely (no push).
 
 ### Stage 7 — Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

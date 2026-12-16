@@ -37,6 +37,19 @@ allow_new_models = false
 # Only create variants when at least this many provider endpoints pass filters.
 min_providers = 2
 
+# Maximum selected provider endpoints per model (0 = unlimited). Applied after
+# filters/sorting; Auto variant is not counted; different endpoints of the same
+# provider count as separate elements.
+max_providers = 0
+
+# Maximum generated managed variants per model including Auto (0 = unlimited).
+# User variants are never removed to satisfy this limit.
+max_variants = 0
+
+# Favorite endpoints that must keep a slot within max_providers (they still
+# must pass all filters, reasoning checks, include/exclude lists and limits).
+always_include_providers = []
+
 # Seconds to wait for another running instance updating the same config.
 lock_timeout_seconds = 10.0
 
@@ -65,10 +78,27 @@ output_tokens = 2000
 
 [routing]
 # false pins the exact endpoint (only + allow_fallbacks=false).
-# true keeps the chosen endpoint first but lets OpenRouter fall back if it is down.
+# true keeps the chosen endpoint first but lets OpenRouter fall back if it is down
+# (reasoning variants also set provider.require_parameters=true).
 allow_fallbacks = false
 # Adds "Provider: Auto (OpenRouter)" with {"provider": {"sort": "price"}}.
 include_auto_variant = true
+
+[reasoning]
+# disabled: v0.1 behaviour, no reasoning effort is set in managed variants.
+# fixed:    one variant per provider using default_effort,
+#           e.g. "Provider: Fireworks Spot | High".
+# matrix:   one variant per provider for each effort in `efforts`.
+mode = "disabled"
+# Used by fixed mode (and as the model's fallback recommendation): one of
+# none, minimal, low, medium, high, xhigh, max.
+default_effort = "high"
+# Used by matrix mode; order is preserved in variant ids/array order.
+efforts = ["low", "high", "max"]
+# skip: omit variants whose support is unsupported or unknown (with warnings).
+# include_unknown: generate variants when support cannot be confirmed.
+# error: fail the model update instead of skipping unsupported/unknown variants.
+unsupported_policy = "skip"
 
 [cache]
 enabled = true
@@ -103,3 +133,34 @@ level = "INFO"
 # Local time used by install-schedule (24-hour HH:MM).
 time = "08:00"
 task_name = "OpenCodeProviderSync"
+
+# Per-model overrides. Every unspecified field inherits the global setting.
+# Explicit lists replace the global list; an empty list clears it.
+# Uncomment and adjust to override settings for one model:
+#
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214"]
+# max_providers = 5
+# max_variants = 12
+# sort = "request_cost"
+# include_providers = []
+# exclude_providers = []
+# preferred_providers = []
+# always_include_providers = ["fireworks/spot"]
+#
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".filters]
+# min_context = 1000000
+# require_tools = true
+# require_reasoning = true
+# include_providers = []
+#
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".cost]
+# input_tokens = 50000
+# output_tokens = 10000
+#
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".routing]
+# allow_fallbacks = false
+# include_auto_variant = true
+#
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".reasoning]
+# mode = "matrix"
+# efforts = ["high", "max"]

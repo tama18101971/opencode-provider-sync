@@ -31,13 +31,14 @@ from .logging_utils import redact_secrets_text, setup_logging
 from .paths import AppPaths
 from .providers import (
     ModelInfo,
-    filter_endpoints,
+    ModelReasoning,
     format_price_per_million,
     format_usd,
     sort_endpoints,
     typical_request_cost,
 )
 from .scheduler import Scheduler, build_scheduled_command, validate_time
+from .selection import SelectionPlan, plan_selection
 from .settings import Settings, load_settings
 from .state import FileLock, StateStore
 from .sync import UpdateOptions, make_redacted_diff, run_update
@@ -161,6 +162,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="OpenRouter model id (author/model), repeatable",
     )
     p_list_providers.add_argument("--json", action="store_true", help="Print as JSON")
+    p_list_providers.add_argument(
+        "--explain",
+        action="store_true",
+        help="Show detailed include/exclude, selected, favorite and reasoning diagnostics",
+    )
     p_list_providers.set_defaults(func=cmd_list_providers)
 
     p_update = sub.add_parser("update", help="Update managed provider variants in OpenCode config")
@@ -186,6 +192,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--add-missing",
         action="store_true",
         help="Allow adding explicitly selected models that are not configured yet",
+    )
+    p_update.add_argument(
+        "--explain",
+        action="store_true",
+        help="Show per-model endpoint selection and reasoning diagnostics",
     )
     p_update.set_defaults(func=cmd_update)
 
@@ -463,6 +474,89 @@ def cmd_list_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reasoning_metadata_dict(reasoning: ModelReasoning | None) -> dict[str, Any] | None:
+    if reasoning is None:
+        return None
+    return {
+        "efforts_specified": reasoning.efforts_specified,
+        "supported_efforts": list(reasoning.supported_efforts)
+        if reasoning.supported_efforts is not None
+        else None,
+        "accepts_all_efforts": reasoning.accepts_all_efforts,
+        "mandatory": reasoning.mandatory,
+        "default_effort": reasoning.default_effort,
+        "default_enabled": reasoning.default_enabled,
+        "supports_max_tokens": reasoning.supports_max_tokens,
+        "persistent": reasoning.persistent,
+    }
+
+
+def _emit_selection_explain(
+    model_id: str,
+    plan: SelectionPlan,
+    model_reasoning: ModelReasoning | None,
+    emit: Any,
+) -> None:
+    emit("Diagnostics:")
+    emit(
+        f"  Endpoints: {len(plan.diagnostics)} fetched, {len(plan.filtered)} passed filters, "
+        f"{len(plan.selected)} selected after max_providers; "
+        f"{plan.reasoning_variants} provider reasoning variant(s), "
+        f"{plan.auto_variants} auto variant(s)"
+    )
+    if model_reasoning is not None:
+        efforts = (
+            "null (all gateway efforts)"
+            if model_reasoning.accepts_all_efforts
+            else (
+                ", ".join(model_reasoning.supported_efforts)
+                if model_reasoning.supported_efforts is not None
+                else "not exposed"
+                if not model_reasoning.efforts_specified
+                else "none"
+            )
+        )
+        emit(
+            f"  Model reasoning metadata: supported_efforts={efforts}, "
+            f"mandatory={model_reasoning.mandatory}, "
+            f"default_effort={model_reasoning.default_effort or 'n/a'}"
+        )
+    else:
+        emit("  Model reasoning metadata: unknown (not present in /models response)")
+    if plan.diagnostics:
+        emit("  Endpoint decisions:")
+        for diag in plan.diagnostics:
+            emit(
+                f"    {diag.endpoint.tag} ({diag.endpoint.provider_name}): "
+                f"{'selected' if diag.selected else 'not selected'}; {diag.decision}"
+            )
+            if diag.reasoning_support:
+                support = ", ".join(
+                    f"{effort}={status}" for effort, status in diag.reasoning_support.items()
+                )
+                emit(
+                    f"      reasoning support: {support}; kept: {', '.join(diag.kept_efforts) or '-'}"
+                )
+    if plan.auto_support:
+        emit(
+            "  Auto reasoning support: "
+            + ", ".join(f"{effort}={status}" for effort, status in plan.auto_support.items())
+        )
+    if plan.favorite_patterns:
+        emit(
+            "  Always-include patterns: "
+            + ", ".join(plan.favorite_patterns)
+            + "; matched selected endpoints: "
+            + (", ".join(sorted(plan.favorite_tags)) or "none")
+        )
+    for warning in plan.favorite_warnings:
+        emit(f"  Warning: {warning}")
+    for warning in plan.warnings:
+        emit(f"  Warning: {warning}")
+    for conflict in plan.conflicts:
+        emit(f"  Conflict: {conflict}")
+
+
 def cmd_list_providers(args: argparse.Namespace) -> int:
     paths = AppPaths.resolve()
     settings, logger = _load(args, paths)
@@ -480,32 +574,95 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
             continue
         if result.source == "cache-stale":
             logger.warning("Using stale cached endpoints for %s", model_id)
-        filtered = filter_endpoints(
+        try:
+            effective = settings.for_model(model_id, model_id)
+        except ToolError as exc:
+            print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+            exit_code = 1
+            continue
+        model_reasoning: ModelReasoning | None = None
+        model_metadata_warning: str | None = None
+        try:
+            models_result = client.get_models(allow_stale=True)
+        except ToolError as exc:
+            model_metadata_warning = (
+                f"model metadata unavailable; reasoning support is unknown: "
+                f"{redact_secrets_text(str(exc))}"
+            )
+        else:
+            model_info = next((m for m in models_result.data if m.id == model_id), None)
+            if model_info is not None:
+                model_reasoning = model_info.reasoning
+        list_settings = replace(effective, min_providers=1)
+        plan = plan_selection(
             result.data,
-            settings.filters,
-            exclude_providers=settings.exclude_providers,
+            list_settings,
+            model_key=model_id,
+            model_reasoning=model_reasoning,
+            sort_override=args.sort,
+            extra_exclude_providers=list(getattr(args, "exclude_provider", []) or []),
         )
-        sorted_eps = sort_endpoints(
-            filtered,
-            args.sort or settings.sort,
-            preferred_providers=settings.preferred_providers,
-            cost=settings.cost,
+        diagnostic_by_tag = {diag.endpoint.tag: diag for diag in plan.diagnostics}
+        filtered_sorted = sort_endpoints(
+            plan.filtered,
+            args.sort or effective.sort,
+            preferred_providers=effective.preferred_providers,
+            cost=effective.cost,
         )
         label_settings = replace(
-            settings,
+            effective,
             min_providers=1,
-            routing=replace(settings.routing, include_auto_variant=False),
+            routing=replace(effective.routing, include_auto_variant=False),
         )
-        specs = build_variant_specs(sorted_eps, label_settings)
-        labels = {spec.tag: spec.id for spec in specs if spec.tag}
+        label_specs = build_variant_specs(
+            plan.sorted_eligible,
+            label_settings,
+            efforts_by_tag=plan.efforts_by_tag if effective.reasoning.mode != "disabled" else None,
+            auto_efforts=plan.auto_efforts if effective.reasoning.mode != "disabled" else None,
+        )
+        labels_by_tag: dict[str, list[str]] = {}
+        for spec in label_specs:
+            if spec.tag:
+                labels_by_tag.setdefault(spec.tag, []).append(spec.id)
         if getattr(args, "json", False):
+            excluded_providers = [
+                {
+                    "provider": diag.endpoint.provider_name,
+                    "tag": diag.endpoint.tag,
+                    "reasons": list(diag.filter_reasons),
+                }
+                for diag in plan.diagnostics
+                if not diag.filter_ok
+            ]
             json_payload.append(
                 {
                     "model": model_id,
                     "source": result.source,
+                    "reasoning_mode": effective.reasoning.mode,
+                    "reasoning_efforts": (
+                        [effective.reasoning.default_effort]
+                        if effective.reasoning.mode == "fixed"
+                        else list(effective.reasoning.efforts)
+                        if effective.reasoning.mode == "matrix"
+                        else []
+                    ),
+                    "model_reasoning": _reasoning_metadata_dict(model_reasoning),
+                    "selected_endpoints": plan.selected_endpoint_count,
+                    "max_providers": effective.max_providers,
+                    "max_variants": effective.max_variants,
+                    "always_include_providers": list(effective.always_include_providers),
+                    "planned_variants": {
+                        "provider_reasoning": plan.reasoning_variants,
+                        "auto": plan.auto_variants,
+                        "total": len(plan.specs),
+                    },
+                    "warnings": list(plan.favorite_warnings) + list(plan.warnings),
+                    "conflicts": list(plan.conflicts),
+                    "excluded_providers": excluded_providers,
                     "providers": [
                         {
-                            "variant": labels.get(ep.tag, ep.tag),
+                            "variant": labels_by_tag.get(ep.tag, [ep.tag])[0],
+                            "variants": labels_by_tag.get(ep.tag, []),
                             "provider": ep.provider_name,
                             "tag": ep.tag,
                             "quantization": ep.quantization,
@@ -513,64 +670,99 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                             "input_price_per_million": format_price_per_million(ep.input_price),
                             "output_price_per_million": format_price_per_million(ep.output_price),
                             "estimated_request_cost_usd": format_usd(
-                                typical_request_cost(ep, settings.cost)
+                                typical_request_cost(ep, effective.cost)
                             ),
                             "tools": ep.supports_tools,
                             "reasoning": ep.supports_reasoning,
+                            "reasoning_efforts": dict(diagnostic_by_tag[ep.tag].reasoning_support)
+                            if ep.tag in diagnostic_by_tag
+                            else {},
+                            "kept_reasoning_efforts": list(diagnostic_by_tag[ep.tag].kept_efforts)
+                            if ep.tag in diagnostic_by_tag
+                            else [],
+                            "filter_reasons": list(diagnostic_by_tag[ep.tag].filter_reasons)
+                            if ep.tag in diagnostic_by_tag
+                            else [],
+                            "selected": bool(
+                                diagnostic_by_tag.get(ep.tag) and diagnostic_by_tag[ep.tag].selected
+                            ),
+                            "favorite": bool(
+                                diagnostic_by_tag.get(ep.tag) and diagnostic_by_tag[ep.tag].favorite
+                            ),
+                            "decision": diagnostic_by_tag[ep.tag].decision
+                            if ep.tag in diagnostic_by_tag
+                            else "",
                             "status": ep.status,
                             "service_tier": ep.service_tier,
                             "uptime_last_1d": ep.uptime_last_1d,
                         }
-                        for ep in sorted_eps
+                        for ep in filtered_sorted
                     ],
                 }
             )
             continue
         emit = _emit(args)
         emit(
-            f"Model: {model_id} - {len(sorted_eps)} provider endpoint(s) after filters "
+            f"Model: {model_id} - {len(filtered_sorted)} provider endpoint(s) after filters, "
+            f"{plan.selected_endpoint_count} selected "
             f"(source: {result.source})"
         )
-        if not sorted_eps:
+        if model_metadata_warning:
+            emit(f"Warning: {model_metadata_warning}")
+        if plan.conflicts:
+            for conflict in plan.conflicts:
+                emit(f"Conflict: {conflict}")
+        if not filtered_sorted:
             emit("  No providers matched the configured filters.")
-            continue
-        if getattr(args, "quiet", False):
-            continue
-        rows = []
-        for ep in sorted_eps:
-            rows.append(
+        elif not getattr(args, "quiet", False):
+            rows = []
+            for ep in filtered_sorted:
+                label_list = labels_by_tag.get(ep.tag, [])
+                label_text = ", ".join(label_list) if label_list else ep.tag
+                diag = diagnostic_by_tag.get(ep.tag)
+                rows.append(
+                    [
+                        label_text,
+                        ep.provider_name,
+                        ep.tag,
+                        ep.quantization or "-",
+                        "-" if ep.context_length is None else str(ep.context_length),
+                        format_price_per_million(ep.input_price),
+                        format_price_per_million(ep.output_price),
+                        format_usd(typical_request_cost(ep, effective.cost)),
+                        "yes" if ep.supports_tools else "no",
+                        "yes" if ep.supports_reasoning else "no",
+                        "-" if ep.status is None else str(ep.status),
+                        "-" if ep.uptime_last_1d is None else f"{ep.uptime_last_1d:.1f}",
+                        "yes" if diag and diag.selected else "no",
+                        "yes" if diag and diag.favorite else "no",
+                    ]
+                )
+            _print_table(
                 [
-                    labels.get(ep.tag, ep.tag),
-                    ep.provider_name,
-                    ep.tag,
-                    ep.quantization or "-",
-                    "-" if ep.context_length is None else str(ep.context_length),
-                    format_price_per_million(ep.input_price),
-                    format_price_per_million(ep.output_price),
-                    format_usd(typical_request_cost(ep, settings.cost)),
-                    "yes" if ep.supports_tools else "no",
-                    "yes" if ep.supports_reasoning else "no",
-                    "-" if ep.status is None else str(ep.status),
-                    "-" if ep.uptime_last_1d is None else f"{ep.uptime_last_1d:.1f}",
-                ]
+                    "Variant",
+                    "Provider",
+                    "Tag",
+                    "Quant",
+                    "Context",
+                    "In $/M",
+                    "Out $/M",
+                    f"Est ${effective.cost.input_tokens}in/{effective.cost.output_tokens}out",
+                    "Tools",
+                    "Reason",
+                    "Status",
+                    "Uptime1d%",
+                    "Selected",
+                    "Fav",
+                ],
+                rows,
             )
-        _print_table(
-            [
-                "Variant",
-                "Provider",
-                "Tag",
-                "Quant",
-                "Context",
-                "In $/M",
-                "Out $/M",
-                f"Est ${settings.cost.input_tokens}in/{settings.cost.output_tokens}out",
-                "Tools",
-                "Reason",
-                "Status",
-                "Uptime1d%",
-            ],
-            rows,
-        )
+        for warning in plan.favorite_warnings:
+            emit(f"Warning: {warning}")
+        for warning in plan.warnings:
+            emit(f"Warning: {warning}")
+        if getattr(args, "explain", False):
+            _emit_selection_explain(model_id, plan, model_reasoning, emit)
     if getattr(args, "json", False):
         print(json.dumps(json_payload, ensure_ascii=False, indent=2))
     return exit_code
@@ -594,6 +786,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         exclude_providers=list(args.exclude_provider or []),
         add_missing=bool(args.add_missing),
         sort=args.sort,
+        explain=bool(getattr(args, "explain", False)),
     )
     emit = _emit(args)
     result = run_update(
@@ -688,6 +881,48 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     for warning in warnings:
         print(f"Warning: {warning}")
+
+    reasoning = settings.reasoning
+    efforts = (
+        [reasoning.default_effort]
+        if reasoning.mode == "fixed"
+        else list(reasoning.efforts)
+        if reasoning.mode == "matrix"
+        else []
+    )
+    print(
+        f"Reasoning: mode={reasoning.mode}, default_effort={reasoning.default_effort}, "
+        f"efforts={','.join(efforts) or '-'}, unsupported_policy={reasoning.unsupported_policy}"
+    )
+    print(
+        f"Limits: min_providers={settings.min_providers}, "
+        f"max_providers={settings.max_providers or 'unlimited'}, "
+        f"max_variants={settings.max_variants or 'unlimited'}, "
+        f"always_include_providers={','.join(settings.always_include_providers) or '-'}"
+    )
+    if settings.model_overrides:
+        print(f"Model overrides: {len(settings.model_overrides)}")
+        for key in sorted(settings.model_overrides):
+            try:
+                effective = settings.for_model(key, key)
+            except ToolError as exc:
+                print(f"  {key}: invalid override ({redact_secrets_text(str(exc))})")
+                continue
+            eff_reasoning = effective.reasoning
+            eff_efforts = (
+                [eff_reasoning.default_effort]
+                if eff_reasoning.mode == "fixed"
+                else list(eff_reasoning.efforts)
+                if eff_reasoning.mode == "matrix"
+                else []
+            )
+            print(
+                f"  {key}: reasoning={eff_reasoning.mode} "
+                f"(efforts={','.join(eff_efforts) or '-'}), "
+                f"max_providers={effective.max_providers or 'unlimited'}, "
+                f"max_variants={effective.max_variants or 'unlimited'}, "
+                f"sort={effective.sort}"
+            )
 
     backups = _backup_manager(settings, paths, target).list_backups()
     latest = f", latest: {backups[0].name} ({backups[0].created_at})" if backups else ""

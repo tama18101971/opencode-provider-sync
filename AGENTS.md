@@ -30,7 +30,8 @@ behind the v2 format and safety design.
   - `settings.py` — TOML tool settings, `paths.py` — app dirs/target ids.
   - `discovery.py` — OpenCode config discovery and target selection.
   - `api.py` — OpenRouter client (validation/retry/cache integration), `cache.py`.
-  - `providers.py` — endpoint models, filters, sorting, cost; `variants.py` — variant specs.
+  - `providers.py` — endpoint models, reasoning metadata, filters, sorting, cost; `variants.py` —
+    variant specs; `selection.py` — deterministic selection/reasoning/limits/favorites pipeline.
   - `state.py` — ownership state, last target, file lock.
   - `backup.py` — backups/manifests/restore primitives; `transaction.py` — atomic writes.
   - `sync.py` — update engine; `cli.py` — argparse CLI; `scheduler.py` — Windows/cron/launchd.

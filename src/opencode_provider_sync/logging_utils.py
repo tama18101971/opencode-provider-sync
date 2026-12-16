@@ -45,6 +45,8 @@ _SAFE_DIFF_KEYS = {
     "action",
     "effect",
     "resource",
+    "effort",
+    "require_parameters",
 }
 
 

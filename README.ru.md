@@ -3,9 +3,10 @@
 Безопасный менеджер **вариантов выбора провайдера OpenRouter** для **OpenCode 2.2.6+**.
 
 Инструмент определяет, какие upstream-провайдеры (endpoint'ы) обслуживают настроенные вами
-модели OpenRouter, и поддерживает в конфигурации OpenCode по одному варианту (variant) на
-каждого провайдера. В селекторе вариантов модели OpenCode появляются конкретные провайдеры и
-`Auto (OpenRouter)`.
+модели OpenRouter, и поддерживает в конфигурации OpenCode варианты выбора провайдера. Начиная с
+0.2.0 он также умеет объединять выбор провайдера и уровень reasoning effort OpenRouter в одном
+варианте (например, `Provider: Fireworks Spot | High`) и ограничивать количество генерируемых
+вариантов, чтобы длинный список корректно отображался в OpenCode Desktop.
 
 Это улучшенный самостоятельный форк проекта
 [Arnaud-Mat/opencode-openrouter-providers](https://github.com/Arnaud-Mat/opencode-openrouter-providers)
@@ -132,9 +133,9 @@ TOML-настройках инструмента или используйте �
 | --- | --- |
 | `discover` | Показать найденные конфигурации OpenCode, источники, порядок загрузки и выбор цели |
 | `list-models` | Список моделей OpenRouter (API/кеш); поддерживает `--free-only`, `--exclude-model`, `--json` |
-| `list-providers --model ID` | Провайдеры/endpoint'ы модели: цены, квантизация, оценка стоимости, tools/reasoning |
-| `update` | Рассчитать и применить варианты провайдеров для выбранных настроенных моделей |
-| `status` | Цель, валидность конфигурации, состояние владения, резервные копии, кеш, расписание |
+| `list-providers --model ID [--explain] [--json]` | Провайдеры/endpoint'ы модели: фильтры, выбор после `max_providers`, избранные, поддержка reasoning, причины исключения |
+| `update [--explain]` | Рассчитать и применить варианты провайдеров/reasoning для выбранных настроенных моделей |
+| `status` | Цель, валидность конфигурации, состояние владения, режим reasoning/лимиты, резервные копии, кеш, расписание |
 | `validate` | Проверить конфигурацию OpenCode (JSONC + структурные проверки) |
 | `backup [--list]` | Создать резервную копию сейчас (или показать список) |
 | `restore [BACKUP] [--latest] [--list]` | Проверить целостность и восстановить копию (`--dry-run`, `--diff`, `--yes`) |
@@ -147,7 +148,8 @@ TOML-настройках инструмента или используйте �
 `--version`.
 
 Параметры `update`/`list-models`: `--model ID` (можно повторять), `--free-only`,
-`--exclude-model PATTERN`; для `update` также `--add-missing`.
+`--exclude-model PATTERN`; для `update` также `--add-missing`; для `update` и `list-providers` —
+`--explain` (подробная диагностика без перегрузки обычного вывода).
 
 ### Примеры
 
@@ -200,8 +202,12 @@ OpenCode v2:
   endpoint'ов одинаковое имя, добавляется тег: `Provider: Fireworks (fireworks/turbo)`.
 - Префикс `Provider: ` защищает от конфликтов со встроенными reasoning-вариантами (`low`, `high`,
   `max`, ...) и с пользовательскими вариантами.
-- `routing.allow_fallbacks = true` заменяет `allow_fallbacks: false` на мягкую привязку.
+- `routing.allow_fallbacks = true` заменяет `allow_fallbacks: false` на мягкую привязку (в
+  reasoning-вариантах также добавляется `require_parameters: true`).
 - `routing.include_auto_variant = false` убирает `Provider: Auto (OpenRouter)`.
+- В режимах reasoning id получает суффикс ` | Effort` (`Provider: Fireworks Spot | High`), а
+  вариант содержит `"settings": {"reasoning": {"effort": "high"}}` и pin в `"body.provider"`.
+  Auto-вариант с reasoning добавляет `provider.require_parameters = true`.
 - Обновляются и удаляются только варианты, принадлежащие инструменту (точный снимок хранится в
   отдельном state-файле). Пользовательские, изменённые или неизвестные варианты считаются
   пользовательскими и не перезаписываются; конфликт имён выводится как предупреждение.
@@ -260,6 +266,9 @@ preferred_providers = ["venice", "together"]
 sort = "request_cost"            # name | input | output | request_cost | priority
 allow_new_models = false
 min_providers = 2
+max_providers = 0                 # 0 = без ограничения; лимит endpoint'ов после сортировки
+max_variants = 0                  # 0 = без ограничения; управляемые варианты включая Auto
+always_include_providers = []     # избранные endpoint'ы с резервированием места
 lock_timeout_seconds = 10.0
 
 [filters]
@@ -280,6 +289,22 @@ output_tokens = 2000
 [routing]
 allow_fallbacks = false
 include_auto_variant = true
+
+[reasoning]
+mode = "disabled"                 # disabled (поведение v0.1) | fixed | matrix
+default_effort = "high"           # none | minimal | low | medium | high | xhigh | max
+efforts = ["low", "high", "max"]  # для matrix; дубликаты удаляются
+unsupported_policy = "skip"       # skip | include_unknown | error
+
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214"]
+# max_providers = 5
+# always_include_providers = ["fireworks/spot"]
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".filters]
+# min_context = 1000000
+# require_reasoning = true
+# [model_overrides."deepseek/deepseek-v4.1-flash-1214".reasoning]
+# mode = "matrix"
+# efforts = ["high", "max"]
 
 [cache]
 enabled = true
@@ -329,6 +354,128 @@ task_name = "OpenCodeProviderSync"
 кеширования, reasoning-токенов, повышенных тарифов на длинный контекст, изображений/аудио и
 других тарифов. `list-providers` не называет провайдера самым быстрым или надёжным; uptime
 показывается только как данные API.
+
+## Совместный выбор провайдера и reasoning effort
+
+В OpenCode 2.2.6 один общий селектор variants на модель. Встроенные варианты (`Default`, `None`,
+`Low`, `High`, `Max`, ...) строятся из `capabilities.reasoning` models.dev; для провайдера
+OpenRouter они выражаются через `settings.reasoning.effort` / `enabled` / `max_tokens`. `Default`
+означает отсутствие варианта и не передаёт ни reasoning effort, ни provider routing.
+Пользовательские variants добавляются к встроенным; совпадающий id объединяется. Наши id всегда
+начинаются с `Provider: ` и не пересекаются со встроенными (`low`, `high`, `max`, ...).
+
+Проверено локальным capture-сервером и OpenCode CLI 2.2.6: вариант с
+`"settings": {"reasoning": {"effort": "high"}}` и
+`"body": {"provider": {"only": ["tag"], "allow_fallbacks": false}}` отправляет один запрос
+`POST /api/v1/chat/completions` с правильными `model`, `provider.only`,
+`provider.allow_fallbacks` и `reasoning.effort`. Поэтому инструмент пишет `settings.reasoning`
+(нативный механизм OpenCode/OpenRouter), а не сырой `body.reasoning`.
+
+### Режимы reasoning
+
+```toml
+[reasoning]
+mode = "disabled"           # по умолчанию: поведение v0.1, reasoning не задаётся
+default_effort = "high"     # для fixed
+efforts = ["low", "high", "max"]  # для matrix
+unsupported_policy = "skip" # skip | include_unknown | error
+```
+
+- `disabled` — прежние id `Provider: Venice` и прежние тела запросов; полная обратная совместимость.
+- `fixed` — один вариант на endpoint с `default_effort`: `Provider: StepFun | High`,
+  `Provider: Auto (OpenRouter) | High`.
+- `matrix` — варианты на endpoint и каждый effort из `efforts`: `Provider: StepFun | Low`,
+  `Provider: StepFun | High`, `Provider: StepFun | Max` и Auto-варианты. Неподдерживаемые
+  комбинации не создаются.
+
+Допустимые значения effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
+(`xhigh` отображается как `XHigh`). Дубликаты удаляются с сохранением порядка; пустой список
+`efforts` запрещён валидатором (для отключения используйте `mode = "disabled"`).
+
+### Поддержка возможностей endpoint'ов
+
+Используются публичные метаданные модели (`GET /api/v1/models` → `reasoning.supported_efforts`,
+`mandatory`, `default_effort`, ...) и `supported_parameters` endpoint'а:
+`supported` (подтверждено), `unsupported` (подтверждено отсутствует), `unknown` (метаданных нет).
+Запрошенный effort не подменяется другим значением, провайдер не переключается незаметно.
+`unsupported_policy`:
+
+- `skip` (по умолчанию) — пропускать неподдерживаемые/неизвестные комбинации с предупреждениями;
+- `include_unknown` — генерировать варианты при неизвестной поддержке (но не при подтверждённом
+  отсутствии);
+- `error` — завершить обновление этой модели с ошибкой (код 1), не меняя её конфигурацию/state.
+
+`none` передаётся как `reasoning.effort = "none"`; для моделей с `mandatory: true` он не
+используется. Если каталог моделей недоступен при включённом reasoning, затронутые модели
+завершаются безопасно, сохраняя прежние варианты. Auto-варианты с reasoning добавляют
+`provider.require_parameters = true`; ограничение Auto: локальные фильтры инструмента
+(`include_providers`, `exclude_providers`, `min_context`, `max_providers`) не передаются в
+OpenRouter и не действуют на Auto-маршрутизацию.
+
+## Ограничения, избранные провайдеры и настройки моделей
+
+- `max_providers = N` — не более N endpoint'ов после фильтрации, проверки reasoning и сортировки
+  (`0` = без ограничения; отрицательные значения запрещены). Auto не считается; разные endpoint'ы
+  одного провайдера считаются отдельно. При равной стоимости порядок детерминированный (имя
+  провайдера и tag). Если `max_providers < min_providers` — конфликт ограничений, модель не
+  изменяется, код возврата 1.
+- `max_variants = M` — лимит генерируемых управляемых вариантов на модель, включая Auto
+  (`0` = без ограничения). Пользовательские варианты не удаляются. Встроенные варианты OpenCode
+  инструменту не видны и не учитываются. Усечение детерминированное (порядок endpoint'ов, затем
+  effort'ов, Auto последними) с предупреждением и списком удалённых id. Варианты избранных
+  `always_include_providers` обязательны: если они не помещаются в `max_variants` или усечение
+  нарушает `min_providers` — конфликт без изменений. Если итоговый список с пользовательскими
+  вариантами превышает `max_variants`, выводится предупреждение; при размере > 12 выводится
+  предупреждение о возможной проблеме отображения в селекторе OpenCode Desktop.
+- `always_include_providers` — избранные endpoint'ы, резервирующие место внутри `max_providers`.
+  Они не обходят `include_providers`/`exclude_providers`, фильтры контекста/цены/tools/reasoning и
+  проверку reasoning; дубликаты не создаются; при недоступности/исключении выводится причина, при
+  превышении `max_providers` — конфликт без изменений.
+
+Различия списков: `filters.include_providers` — разрешённый список; `exclude_providers` —
+запрещённый (имеет приоритет); `preferred_providers` — приоритет для `sort = "priority"`;
+`always_include_providers` — резервирование мест для избранных endpoint'ов.
+
+### Индивидуальные настройки моделей
+
+`[model_overrides."<ключ-модели-или-api-id>"]` переопределяет `max_providers`, `max_variants`,
+`sort`, `include_providers` (на верхнем уровне или в `.filters`), `exclude_providers`,
+`preferred_providers`, `always_include_providers`, `.filters`, `.cost`, `.routing`, `.reasoning`.
+Неуказанные поля наследуются. Списки при явном указании **заменяют** глобальные; пустой список
+`[]` очищает глобальный список. `reasoning.efforts = []` запрещён. Неизвестные ключи и неверные
+типы отклоняются валидатором; конфликт двух записей, совпавших с ключом конфигурации и API id,
+даёт ошибку.
+
+Порядок конвейера: глобальные настройки → override модели → получение endpoint'ов и метаданных
+модели → нормализация → include/exclude и обязательные фильтры → проверка reasoning → сортировка →
+резервирование избранных → `max_providers` → генерация вариантов провайдеров → Auto-варианты →
+`max_variants` → проверка конфликтов с пользовательскими вариантами и ограничениями → план →
+блокировка/бэкап/атомарная запись/state.
+
+### Диагностика CLI и готовые примеры
+
+- `list-providers --model ID --explain` (и `--json`) показывает причины исключения, выбор после
+  `max_providers`, избранные endpoint'ы, поддержку reasoning по усилиям и количество вариантов.
+- `update --dry-run --diff` показывает количество выбранных endpoint'ов, reasoning- и
+  Auto-вариантов, добавляемые/изменяемые/удаляемые варианты, причины пропуска избранных и
+  конфликты ограничений. `status` показывает режим reasoning, лимиты и model overrides.
+
+Примеры конфигураций (аналогично English README):
+
+1. **Совместимость с v0.1.0** — не задавать `[reasoning]` (или `mode = "disabled"`).
+2. **Бюджетное агентное программирование**: `sort = "request_cost"`, `min_providers = 2`,
+   `max_providers = 6`, `max_variants = 12`, `filters.min_context = 524288`,
+   `require_tools = true`, `require_reasoning = true`.
+3. **Фиксированный High**: `mode = "fixed"`, `default_effort = "high"`.
+4. **Matrix High и Max**: `mode = "matrix"`, `efforts = ["high", "max"]`, `max_variants = 10`.
+5. **Автовыбор дешёвых endpoint'ов**: `sort = "request_cost"`, `max_providers = 5`.
+6. **Сохранить Fireworks Spot**: `always_include_providers = ["fireworks/spot"]`.
+7. **Индивидуальные настройки моделей**: секции `[model_overrides."model"]`, `.filters`,
+   `.reasoning` с переопределением `max_providers`, `always_include_providers`, `min_context`,
+   `mode`/`efforts`.
+
+Целевая конфигурация из задания (DeepSeek V4.1 Flash 1214, бюджетные endpoint'ы, сохранение
+Fireworks Spot, fixed High) поддерживается без ручного перечисления провайдеров.
 
 ## Резервное копирование и восстановление
 

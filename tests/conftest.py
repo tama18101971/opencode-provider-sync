@@ -19,7 +19,7 @@ from opencode_provider_sync.api import (
 )
 from opencode_provider_sync.errors import ModelNotFoundError
 from opencode_provider_sync.paths import AppPaths
-from opencode_provider_sync.providers import ModelInfo, ProviderEndpoint
+from opencode_provider_sync.providers import ModelInfo, ModelReasoning, ProviderEndpoint
 from opencode_provider_sync.settings import Settings
 
 
@@ -137,14 +137,18 @@ def make_model_entry(
     prompt: str = "0.000001",
     completion: str = "0.000002",
     context_length: int = 128000,
+    reasoning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    entry: dict[str, Any] = {
         "id": model_id,
         "name": name,
         "pricing": {"prompt": prompt, "completion": completion},
         "context_length": context_length,
         "supported_parameters": ["tools"],
     }
+    if reasoning is not None:
+        entry["reasoning"] = reasoning
+    return entry
 
 
 def make_model_info(
@@ -153,6 +157,7 @@ def make_model_info(
     prompt: str = "0.000001",
     completion: str = "0.000002",
     name: str | None = None,
+    reasoning: ModelReasoning | None = None,
 ) -> ModelInfo:
     from decimal import Decimal
 
@@ -163,6 +168,7 @@ def make_model_info(
         prompt_price=Decimal(prompt),
         completion_price=Decimal(completion),
         supported_parameters=("tools",),
+        reasoning=reasoning,
     )
 
 

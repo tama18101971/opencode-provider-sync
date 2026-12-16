@@ -16,7 +16,7 @@ def test_package_version_matches_pyproject() -> None:
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     match = re.search(r'(?m)^version = "([^"]+)"', text)
     assert match is not None
-    assert match.group(1) == __version__ == "0.1.0"
+    assert match.group(1) == __version__ == "0.2.0"
 
 
 def test_mypy_tomli_fallback_configuration_is_environment_independent() -> None:
@@ -45,6 +45,11 @@ def test_example_tool_settings_load() -> None:
     assert settings.schedule.time == "08:00"
     assert settings.filters.require_tools is False
     assert settings.preferred_providers == ["venice", "together"]
+    assert settings.reasoning.mode == "disabled"
+    assert settings.max_providers == 0
+    assert settings.max_variants == 0
+    assert settings.always_include_providers == []
+    assert settings.model_overrides == {}
 
 
 def test_example_opencode_before_and_after() -> None:

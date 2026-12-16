@@ -39,7 +39,7 @@ from .errors import (
     OfflineCacheMiss,
     StaleCacheError,
 )
-from .providers import ModelInfo, ProviderEndpoint
+from .providers import ModelInfo, ModelReasoning, ProviderEndpoint
 from .settings import Settings
 
 API_BASE = "https://openrouter.ai/api/v1"
@@ -209,6 +209,89 @@ def _uptime_or_none(value: Any) -> float | None:
 # --------------------------------------------------------------------------- #
 # Response normalization (untrusted input -> JSON-safe normalized structure)
 # --------------------------------------------------------------------------- #
+def _optional_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _normalize_reasoning_raw(value: Any) -> dict[str, Any] | None:
+    """Leniently normalize optional model reasoning metadata from /models.
+
+    Malformed metadata is treated as unknown (``None``) rather than failing the
+    whole model list or inventing capabilities.
+    """
+    if not isinstance(value, dict):
+        return None
+    efforts_specified = "supported_efforts" in value
+    supported_efforts: list[str] | None = None
+    if efforts_specified:
+        raw_efforts = value.get("supported_efforts")
+        if raw_efforts is None:
+            supported_efforts = None
+        elif isinstance(raw_efforts, list) and all(
+            isinstance(item, str) and item.strip() for item in raw_efforts
+        ):
+            supported_efforts = [item.strip().casefold() for item in raw_efforts]
+        else:
+            return None
+    default_effort_raw = value.get("default_effort")
+    default_effort = (
+        default_effort_raw.strip().casefold()
+        if isinstance(default_effort_raw, str) and default_effort_raw.strip()
+        else None
+    )
+    return {
+        "efforts_specified": efforts_specified,
+        "supported_efforts": supported_efforts,
+        "mandatory": value.get("mandatory") is True,
+        "default_effort": default_effort,
+        "default_enabled": _optional_bool(value.get("default_enabled")),
+        "supports_max_tokens": value.get("supports_max_tokens") is True,
+        "persistent": value.get("persistent") is True,
+    }
+
+
+def _reasoning_from_normalized(value: Any) -> ModelReasoning | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise IncompleteResponseError("Normalized model reasoning metadata is malformed")
+    efforts_specified = value.get("efforts_specified")
+    if not isinstance(efforts_specified, bool):
+        raise IncompleteResponseError("Normalized model reasoning metadata lacks efforts_specified")
+    supported_raw = value.get("supported_efforts")
+    supported: tuple[str, ...] | None
+    if supported_raw is None:
+        supported = None
+    elif isinstance(supported_raw, list) and all(isinstance(item, str) for item in supported_raw):
+        supported = tuple(supported_raw)
+    else:
+        raise IncompleteResponseError("Normalized model reasoning metadata has invalid efforts")
+    mandatory = value.get("mandatory", False)
+    supports_max_tokens = value.get("supports_max_tokens", False)
+    persistent = value.get("persistent", False)
+    if not all(isinstance(flag, bool) for flag in (mandatory, supports_max_tokens, persistent)):
+        raise IncompleteResponseError("Normalized model reasoning metadata has invalid flags")
+    default_effort = value.get("default_effort")
+    if default_effort is not None and not isinstance(default_effort, str):
+        raise IncompleteResponseError(
+            "Normalized model reasoning metadata has invalid default_effort"
+        )
+    default_enabled = value.get("default_enabled")
+    if default_enabled is not None and not isinstance(default_enabled, bool):
+        raise IncompleteResponseError(
+            "Normalized model reasoning metadata has invalid default_enabled"
+        )
+    return ModelReasoning(
+        efforts_specified=efforts_specified,
+        supported_efforts=supported,
+        mandatory=mandatory,
+        default_effort=default_effort,
+        default_enabled=default_enabled,
+        supports_max_tokens=supports_max_tokens,
+        persistent=persistent,
+    )
+
+
 def normalize_models_payload(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise IncompleteResponseError("OpenRouter model list response is not a JSON object")
@@ -255,6 +338,7 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
                 "prompt_price": None if prompt is None else str(prompt),
                 "completion_price": None if completion is None else str(completion),
                 "supported_parameters": supported,
+                "reasoning": _normalize_reasoning_raw(item.get("reasoning")),
             }
         )
     return {"models": models}
@@ -294,6 +378,7 @@ def models_from_normalized(normalized: Any) -> list[ModelInfo]:
                 prompt_price=prompt,
                 completion_price=completion,
                 supported_parameters=supported,
+                reasoning=_reasoning_from_normalized(item.get("reasoning")),
             )
         )
     if not result:

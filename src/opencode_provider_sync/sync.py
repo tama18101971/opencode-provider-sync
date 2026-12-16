@@ -23,9 +23,10 @@ from .errors import (
     StateError,
     ToolError,
 )
-from .logging_utils import redact_diff_line
+from .logging_utils import redact_diff_line, redact_secrets_text
 from .paths import AppPaths
-from .providers import ProviderEndpoint, filter_endpoints, sort_endpoints
+from .providers import ModelReasoning, ProviderEndpoint
+from .selection import LONG_VARIANT_LIST_WARNING, SelectionPlan, plan_selection
 from .settings import Settings
 from .state import FileLock, ModelRecord, StateStore, TargetState, VariantRecord
 from .transaction import (
@@ -34,7 +35,7 @@ from .transaction import (
     ensure_unchanged,
     take_snapshot,
 )
-from .variants import VariantSpec, build_variant_specs
+from .variants import VariantSpec
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class UpdateOptions:
     exclude_providers: list[str] = field(default_factory=list)
     add_missing: bool = False
     sort: str | None = None
+    explain: bool = False
 
 
 @dataclass
@@ -71,6 +73,10 @@ class UpdateResult:
     variants_removed: int = 0
     conflicts: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    selected_endpoints: int = 0
+    reasoning_variants: int = 0
+    auto_variants: int = 0
     backup_name: str | None = None
     new_text: str | None = None
     old_text: str | None = None
@@ -95,6 +101,11 @@ class _ModelPlan:
     error: str | None = None
     warning_source: str | None = None
     cache_source: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    selected_endpoints: int = 0
+    reasoning_variants: int = 0
+    auto_variants: int = 0
+    explain_lines: list[str] = field(default_factory=list)
 
 
 def _model_matches(pattern: str, model_key: str, api_model_id: str) -> bool:
@@ -300,6 +311,8 @@ def _plan_model(
     settings: Settings,
     options: UpdateOptions,
     logger: logging.Logger,
+    model_reasoning: ModelReasoning | None = None,
+    metadata_error: str | None = None,
 ) -> _ModelPlan:
     if outcome_status == "empty":
         # Preserve everything, including ownership, when OpenRouter advertises no endpoints.
@@ -361,6 +374,7 @@ def _plan_model(
         return plan
 
     specs: list[VariantSpec] = []
+    selection: SelectionPlan | None = None
     if outcome_status == "ok":
         fetch_result: FetchResult[list[ProviderEndpoint]] = outcome_payload
         endpoints = fetch_result.data
@@ -375,15 +389,42 @@ def _plan_model(
                 user_items=user_items,
                 conflict_lines=conflict_lines,
             )
-        exclude = list(settings.exclude_providers) + list(options.exclude_providers)
-        filtered = filter_endpoints(endpoints, settings.filters, exclude_providers=exclude)
-        sorted_eps = sort_endpoints(
-            filtered,
-            options.sort or settings.sort,
-            preferred_providers=settings.preferred_providers,
-            cost=settings.cost,
+        if settings.reasoning.mode != "disabled" and metadata_error is not None:
+            return _ModelPlan(
+                model_key=model_key,
+                api_model_id=api_id,
+                status="failed",
+                error=(
+                    f"OpenRouter model metadata unavailable for reasoning capabilities: "
+                    f"{metadata_error}; existing variants kept"
+                ),
+                owned_ids=owned_ids,
+                existing_items=existing_items,
+                user_items=user_items,
+                conflict_lines=conflict_lines,
+            )
+        selection = plan_selection(
+            endpoints,
+            settings,
+            model_key=model_key,
+            model_reasoning=model_reasoning,
+            sort_override=options.sort,
+            extra_exclude_providers=options.exclude_providers,
         )
-        specs = build_variant_specs(sorted_eps, settings)
+        if selection.conflicts:
+            return _ModelPlan(
+                model_key=model_key,
+                api_model_id=api_id,
+                status="failed",
+                error="; ".join(selection.conflicts),
+                owned_ids=owned_ids,
+                existing_items=existing_items,
+                user_items=user_items,
+                conflict_lines=conflict_lines,
+                warnings=list(selection.favorite_warnings) + list(selection.warnings),
+                selected_endpoints=selection.selected_endpoint_count,
+            )
+        specs = selection.specs
 
     user_ids = {item.id for item in user_items if item.id is not None}
     accepted: list[VariantSpec] = []
@@ -394,6 +435,47 @@ def _plan_model(
             )
             continue
         accepted.append(spec)
+
+    warnings: list[str] = []
+    explain_lines: list[str] = []
+    selected_endpoints = 0
+    reasoning_variants = 0
+    auto_variants = 0
+    if selection is not None and not selection.conflicts:
+        warnings.extend(selection.favorite_warnings)
+        warnings.extend(selection.warnings)
+        selected_endpoints = selection.selected_endpoint_count
+        reasoning_variants = sum(
+            1 for spec in accepted if spec.effort is not None and not spec.is_auto
+        )
+        auto_variants = sum(1 for spec in accepted if spec.is_auto)
+        total_final = len(user_items) + len(accepted)
+        if settings.max_variants > 0 and total_final > settings.max_variants:
+            warnings.append(
+                f"Model {model_key}: final variant list has {total_final} variant(s) "
+                f"including {len(user_items)} user variant(s), exceeding "
+                f"max_variants={settings.max_variants}; user variants are preserved"
+            )
+        if total_final > LONG_VARIANT_LIST_WARNING:
+            warnings.append(
+                f"Model {model_key}: {total_final} variant(s) "
+                f"({len(accepted)} managed + {len(user_items)} user) may not fit "
+                f"OpenCode Desktop's variant selector; consider max_providers/max_variants"
+            )
+        explain_lines.append(
+            f"Model {model_key}: {len(selection.diagnostics)} endpoint(s) fetched, "
+            f"{len(selection.filtered)} passed filters, {selected_endpoints} selected; "
+            f"{reasoning_variants} provider reasoning variant(s), {auto_variants} auto variant(s)"
+        )
+        for diag in selection.diagnostics:
+            if diag.decision != "selected":
+                explain_lines.append(
+                    f"  {diag.endpoint.tag} ({diag.endpoint.provider_name}): {diag.decision}"
+                )
+        for effort, status in selection.auto_support.items():
+            explain_lines.append(f"  Auto reasoning effort {effort}: {status}")
+        for reason in selection.auto_reasons:
+            explain_lines.append(f"  {reason}")
 
     desired_configs = [spec.to_config() for spec in accepted]
     existing_data = [item.data for item in existing_items]
@@ -440,6 +522,11 @@ def _plan_model(
         conflict_lines=conflict_lines,
         warning_source=str(source) if source else None,
         cache_source=cache_source,
+        warnings=warnings,
+        selected_endpoints=selected_endpoints,
+        reasoning_variants=reasoning_variants,
+        auto_variants=auto_variants,
+        explain_lines=explain_lines,
     )
     return plan
 
@@ -537,6 +624,28 @@ def _run_update_locked(
         print_fn(result.lines[-1])
         return result
 
+    effective_settings: dict[str, Settings] = {}
+    needs_model_metadata = False
+    for model_key, api_id in selected.items():
+        effective = settings.for_model(model_key, api_id)
+        effective_settings[model_key] = effective
+        if effective.reasoning.mode != "disabled":
+            needs_model_metadata = True
+
+    models_by_id: dict[str, Any] = {}
+    metadata_error: str | None = None
+    if needs_model_metadata:
+        try:
+            models_result = api_client.get_models(allow_stale=allow_stale)
+        except ToolError as exc:
+            metadata_error = redact_secrets_text(str(exc))
+        else:
+            models_by_id = {model.id: model for model in models_result.data}
+            if models_result.source == "cache-stale":
+                result.warnings.append(
+                    "Using stale cached OpenRouter model metadata for reasoning capabilities"
+                )
+
     outcomes = _fetch_all_endpoints(
         api_client,
         selected,
@@ -547,6 +656,9 @@ def _run_update_locked(
     plans: list[_ModelPlan] = []
     for model_key, api_id in selected.items():
         status, payload = outcomes[model_key]
+        effective = effective_settings[model_key]
+        model_info = models_by_id.get(api_id)
+        model_reasoning = model_info.reasoning if model_info is not None else None
         plan = _plan_model(
             model_key,
             api_id,
@@ -554,9 +666,11 @@ def _run_update_locked(
             payload,
             doc=doc,
             state=state,
-            settings=settings,
+            settings=effective,
             options=options,
             logger=log,
+            model_reasoning=model_reasoning,
+            metadata_error=metadata_error,
         )
         plans.append(plan)
 
@@ -570,8 +684,17 @@ def _run_update_locked(
     for plan in plans:
         result.models_processed += 1
         result.conflicts.extend(plan.conflict_lines)
+        result.warnings.extend(plan.warnings)
+        result.selected_endpoints += plan.selected_endpoints
+        result.reasoning_variants += plan.reasoning_variants
+        result.auto_variants += plan.auto_variants
+        if options.explain and plan.explain_lines:
+            result.lines.extend(plan.explain_lines)
         if plan.status == "failed":
-            result.failures.append(f"Model {plan.model_key}: {plan.error}")
+            message = plan.error or "unknown error"
+            if not message.startswith(f"Model {plan.model_key}:"):
+                message = f"Model {plan.model_key}: {message}"
+            result.failures.append(message)
             if plan.model_key in state.models:
                 new_models[plan.model_key] = state.models[plan.model_key]
             continue
@@ -644,6 +767,12 @@ def _run_update_locked(
                 parts.append("reordered")
             if parts:
                 result.lines.append(f"Model {plan.model_key}: {' '.join(parts)} variant(s)")
+        if plan.status == "ok":
+            result.lines.append(
+                f"Model {plan.model_key}: {plan.selected_endpoints} endpoint(s) selected, "
+                f"{plan.reasoning_variants} reasoning variant(s), "
+                f"{plan.auto_variants} auto variant(s)"
+            )
 
     # Preserve state records for models that were not part of this selection.
     processed_keys = {plan.model_key for plan in plans}
@@ -674,8 +803,14 @@ def _run_update_locked(
             result.lines.append(
                 f"Model {plan.model_key}: not found in OpenRouter (HTTP 404); tool-owned variants removed"
             )
+    for warning in result.warnings:
+        log.warning(warning)
+        result.lines.append(f"Warning: {warning}")
     for conflict in result.conflicts:
         log.warning(conflict)
+    if result.failures and (options.dry_run or options.explain):
+        for failure in result.failures:
+            result.lines.append(f"Failure: {failure}")
 
     if not config_changed and not state_changed:
         result.lines.append("No changes: configuration is already up to date.")

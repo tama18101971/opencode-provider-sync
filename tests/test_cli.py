@@ -21,6 +21,7 @@ from opencode_provider_sync.api import normalize_endpoints_payload
 from opencode_provider_sync.backup import BackupManager
 from opencode_provider_sync.config import ConfigDocument
 from opencode_provider_sync.paths import AppPaths
+from opencode_provider_sync.providers import ModelReasoning
 from opencode_provider_sync.scheduler import ScheduleResult
 from opencode_provider_sync.state import StateStore
 
@@ -109,7 +110,7 @@ def test_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as info:
         cli.main(["--version"])
     assert info.value.code == 0
-    assert "0.1.0" in capsys.readouterr().out
+    assert "0.2.0" in capsys.readouterr().out
     with pytest.raises(SystemExit) as info2:
         cli.main(["--help"])
     assert info2.value.code == 0
@@ -870,3 +871,275 @@ def test_cli_offline_without_cache_fails_cleanly(
     assert "offline" in capsys.readouterr().err.lower()
     assert cli.main(["list-providers", "--model", MODEL, "--offline", "--no-cache"]) == 1
     assert "offline" in capsys.readouterr().err.lower()
+
+
+def _reasoning_meta() -> ModelReasoning:
+    return ModelReasoning(
+        efforts_specified=True,
+        supported_efforts=("max", "high", "low", "none"),
+        default_effort="high",
+        default_enabled=True,
+    )
+
+
+def test_status_reports_reasoning_mode_limits_and_overrides(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    FakeScheduler.instances.clear()
+    monkeypatch.setattr(cli, "Scheduler", FakeScheduler)
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    settings_file = env.root / "settings.toml"
+    settings_file.write_text(
+        'sort = "request_cost"\n'
+        "min_providers = 2\n"
+        "max_providers = 6\n"
+        "max_variants = 12\n"
+        'always_include_providers = ["fireworks/spot"]\n'
+        "[reasoning]\n"
+        'mode = "fixed"\n'
+        'default_effort = "high"\n'
+        '[model_overrides."deepseek/test-model"]\n'
+        "max_providers = 5\n"
+        '[model_overrides."deepseek/test-model".reasoning]\n'
+        'mode = "matrix"\n'
+        'efforts = ["high", "max"]\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["status", "--config", str(target), "--settings", str(settings_file)]) == 0
+    out = capsys.readouterr().out
+    assert "Reasoning: mode=fixed, default_effort=high" in out
+    assert "unsupported_policy=skip" in out
+    assert "Limits: min_providers=2, max_providers=6, max_variants=12" in out
+    assert "always_include_providers=fireworks/spot" in out
+    assert "Model overrides: 1" in out
+    assert "deepseek/test-model: reasoning=matrix (efforts=high,max), max_providers=5" in out
+    assert "sk-acme-secret-123456" not in out
+
+
+def test_list_providers_reasoning_json_explain_and_favorites(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    endpoints = make_endpoints(
+        MODEL,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+        make_endpoint("together/fp8", "Together", prompt="0.000002", completion="0.000001"),
+    )
+    fake = FakeClient(
+        {MODEL: endpoints},
+        models=[make_model_info(MODEL, reasoning=_reasoning_meta())],
+    )
+    _patch_fake(monkeypatch, fake)
+    settings_file = env.root / "settings.toml"
+    settings_file.write_text(
+        "min_providers = 1\n"
+        "max_providers = 1\n"
+        'always_include_providers = ["Together", "Ghost"]\n'
+        "[reasoning]\n"
+        'mode = "fixed"\n'
+        'default_effort = "high"\n',
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "list-providers",
+                "--model",
+                MODEL,
+                "--settings",
+                str(settings_file),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)[0]
+    assert payload["reasoning_mode"] == "fixed"
+    assert payload["reasoning_efforts"] == ["high"]
+    assert payload["selected_endpoints"] == 1
+    assert payload["max_providers"] == 1
+    assert payload["planned_variants"] == {
+        "provider_reasoning": 1,
+        "auto": 1,
+        "total": 2,
+    }
+    assert payload["model_reasoning"]["supported_efforts"] == ["max", "high", "low", "none"]
+    assert "Ghost" in "\n".join(payload["warnings"])
+    providers = {p["tag"]: p for p in payload["providers"]}
+    assert providers["together/fp8"]["selected"] is True
+    assert providers["together/fp8"]["favorite"] is True
+    assert providers["together/fp8"]["variant"] == "Provider: Together | High"
+    assert providers["venice/fp8"]["selected"] is False
+    assert providers["venice/fp8"]["decision"].find("max_providers=1") >= 0
+    assert providers["together/fp8"]["reasoning_efforts"]["high"] == "supported"
+    assert payload["excluded_providers"] == []
+
+    assert (
+        cli.main(
+            [
+                "list-providers",
+                "--model",
+                MODEL,
+                "--settings",
+                str(settings_file),
+                "--explain",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "Diagnostics:" in out
+    assert "Provider: Together | High" in out
+    assert "Always-include patterns: Together, Ghost" in out
+    assert "Ghost" in out and "did not match" in out
+    assert "reasoning support: high=supported" in out
+    assert "selected (always_include_providers reserved slot)" in out
+    assert "not selected: max_providers=1 limit after sort" in out
+    assert "Model reasoning metadata:" in out
+    # Standard output is not the full explain dump.
+    assert cli.main(["list-providers", "--model", MODEL, "--settings", str(settings_file)]) == 0
+    standard = capsys.readouterr().out
+    assert "Diagnostics:" not in standard
+    assert "Selected" in standard and "Fav" in standard
+    assert "Provider: Together | High" in standard
+    assert "Ghost" in standard and "did not match" in standard
+
+
+def test_list_providers_explain_shows_filter_exclusions(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    endpoints = make_endpoints(
+        MODEL,
+        make_endpoint(
+            "small/fp8",
+            "Small",
+            context_length=1000,
+            prompt="0.000001",
+            completion="0.000002",
+        ),
+        make_endpoint(
+            "good/fp8",
+            "Good",
+            context_length=100000,
+            prompt="0.000001",
+            completion="0.000002",
+        ),
+    )
+    fake = FakeClient({MODEL: endpoints}, models=[make_model_info(MODEL)])
+    _patch_fake(monkeypatch, fake)
+    settings_file = env.root / "settings.toml"
+    settings_file.write_text("[filters]\nmin_context = 10000\n", encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "list-providers",
+                "--model",
+                MODEL,
+                "--settings",
+                str(settings_file),
+                "--explain",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)[0]
+    assert [p["tag"] for p in payload["providers"]] == ["good/fp8"]
+    assert payload["excluded_providers"][0]["tag"] == "small/fp8"
+    assert any("min_context" in reason for reason in payload["excluded_providers"][0]["reasons"])
+    assert (
+        cli.main(
+            [
+                "list-providers",
+                "--model",
+                MODEL,
+                "--settings",
+                str(settings_file),
+                "--explain",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "small/fp8" in out and "excluded by filters" in out and "min_context" in out
+
+
+def test_update_dry_run_diff_shows_counts_reasoning_and_favorite_warnings(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    fake = FakeClient(
+        {MODEL: _endpoints()},
+        models=[make_model_info(MODEL, reasoning=_reasoning_meta())],
+    )
+    _patch_fake(monkeypatch, fake)
+    settings_file = env.root / "settings.toml"
+    settings_file.write_text(
+        "min_providers = 2\n"
+        "max_providers = 6\n"
+        "max_variants = 12\n"
+        'always_include_providers = ["Ghost", "Together"]\n'
+        "[reasoning]\n"
+        'mode = "matrix"\n'
+        'efforts = ["high", "max"]\n',
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "update",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                "--dry-run",
+                "--diff",
+                "--explain",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert (
+        "Model deepseek/test-model: 2 endpoint(s) selected, 4 reasoning variant(s), 2 auto variant(s)"
+        in out
+    )
+    assert "2 endpoint(s) fetched, 2 passed filters, 2 selected" in out
+    assert "Ghost" in out and "did not match any OpenRouter endpoint" in out
+    assert "Provider: Venice | High" in out
+    assert '"reasoning": {' in out and '"effort": "high"' in out
+    assert "Dry run: no files were modified." in out
+    assert _read(target) == original
+    assert not env.paths.state_dir.exists()
+    assert not env.paths.backup_dir.exists()
+    assert not env.paths.cache_dir.exists()
+
+
+def test_update_constraint_conflict_exit_code_and_diagnostics(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    settings_file = env.root / "settings.toml"
+    settings_file.write_text("min_providers = 2\nmax_providers = 1\n", encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "update",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                "--yes",
+            ]
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert "max_providers=1" in captured.err and "min_providers=2" in captured.err
+    assert _read(target) == original
+    assert not StateStore(env.paths, target).path.exists()
