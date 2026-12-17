@@ -19,10 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   prompt/latest/list/no-op behavior, allows restoring over a broken target with only a safe diff
   summary, and lets an explicit confirmed restore complete a pending recovery marker while
   preserving the old marker until the new pair is verified. Legacy manifests without a
-  `state_present` marker are reported and leave current ownership state untouched; identical
-  configuration bytes never silently change state. Manual creation uses the target lock and a
-  short backup-directory lock and creates a separate copy when only the state snapshot changed
-  instead of mutating an existing manifest.
+  trustworthy `state_present` marker are reported; restoring a different document resets
+  ownership as described below, while an identical legacy configuration remains a no-op. Manual
+  creation uses the target lock and a short backup-directory lock and creates a separate copy
+  when only the state snapshot changed instead of mutating an existing manifest.
 - Protected pair commit (`recovery.py`): `commit_pair`/`CommitResult`, private crash-recovery
   marker (`check_recovery`, `recovery_marker_path`) and `apply_update` for confirmed GUI plans.
   The commit re-verifies target/state snapshots under the single target lock, verifies the
@@ -68,11 +68,29 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Backup verification and retention (R6): manifests are verified against the actual snapshot
+  (strict schema/target/state flag, config and state sizes/hashes, single manifest binding);
+  same configuration with different state creates a separate copy and automatic/manual copies
+  never refresh an earlier manual manifest (in-place refresh only with explicit
+  `refresh_duplicate_state=True`). Copy creation re-checks both working files before publishing;
+  backup verification is repeated before writing and manifests changed after creation are
+  rejected. `BackupManager.prune` removes only verified own copies for the target, re-verifies
+  immediately before unlink, preserves foreign/invalid files and defers cleanup until successful
+  operations (`keep=1` keeps the last working copy on corrupt/failed new copies). Pending recovery
+  markers forbid automatic cleanup and mixed-pair manual backups.
+- Restore correctness and legacy reset (R6): restore succeeds only after both configuration and
+  ownership state match expected values; matching JSONC alone no longer reports a no-op when state
+  differs (the expected state is restored, with a pre-restore safety backup for the old pair).
+  Legacy manifests without a trustworthy `state_present` flag reset ownership by removing the
+  current state on document replacement (explicitly reported, original pair saved, next update
+  treats restored variants as user-owned) and stop before writing if current state cannot be
+  safely reset. Recovery markers are preserved on unconfirmed/mixed results, cleanup is skipped
+  while a marker remains, and the block message refers only to the existing `restore` command.
 - Backup retention (`BackupManager.prune`) can protect named copies and never removes protected
   names; `BackupManager.resolve` rejects ambiguous stems; `BackupManager.create` accepts
   `refresh_duplicate_state=False`/`prune=False` for manual creation and deferred retention while
-  preserving the historical duplicate-state refresh by default. Backup creation/pruning and
-  restore now use the backup-directory lock in addition to the target lock.
+  preserving the historical duplicate-state refresh only for explicit calls. Backup
+  creation/pruning and restore now use the backup-directory lock in addition to the target lock.
 - Update application now commits configuration and ownership state as one protected pair: no
   JSONC write or backup is created when the variant array is unchanged (state-only updates write
   only state), changed plans/prices/cache TTL invalidate GUI confirmation, and price/order

@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R5 completed per
+- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R6 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -13,8 +13,10 @@
   protection, shared read services/client configuration with metadata refresh and cache
   token pricing, read-only update plan preparation with fingerprints/decisions/issues,
   protected pair commit with crash-recovery marker, backup verification and GUI `apply_update`,
-  and manual backup/restore services with manifest/version checks, deferred retention, safe
-  diff previews, legacy-state handling and confirmed recovery completion).
+  manual backup/restore services with manifest/version checks, deferred retention, safe
+  diff previews, legacy-state handling and confirmed recovery completion, and verified
+  snapshot-bound backups with safe pair restore, separate state deduplication, guarded cleanup
+  and explicit legacy ownership reset).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -216,6 +218,33 @@
   and related suites 510 passed (no full K run in R5; it is deferred to A32). Full emergency-recovery
   protocol is excluded from the current plan (not part of R6).
 
+### GUI 0.3.0 - Control point A · R6 verifiable backups and safe pair restore
+- [x] Backup verification binds one strict manifest snapshot to the actual files: schema type,
+  target, state-presence flag, config and ownership-state sizes/hashes, and rejects malformed
+  schema/flag/metadata or a manifest target changed after creation. Copy creation re-checks both
+  working files before publishing, and `commit_pair` re-verifies the backup manifest and pair
+  immediately before writing.
+- [x] Deduplication requires an identical verified configuration/state pair. Same configuration
+  with a different state creates a separate copy; automatic and manual copies never mutate an
+  earlier manual manifest (historical in-place state refresh only on explicit low-level
+  `refresh_duplicate_state=True`).
+- [x] Retention deletes only verified own copies for the target, re-verifies immediately before
+  unlink, preserves foreign/invalid-manifest files, defers cleanup until operation success and
+  `keep=1` preserves the last working copy when a new copy is corrupt or a write fails. Pending
+  recovery markers forbid automatic cleanup and mixed-pair manual backups.
+- [x] Restore requires both configuration and ownership state to match expected results; matching
+  JSONC alone no longer succeeds when state differs (missing state is restored, with a pre-restore
+  safety backup). Legacy manifests without a trustworthy `state_present` flag explicitly reset
+  ownership on document replacement, preserve the original config/state pair in the safety backup,
+  stop before writing if current state cannot be safely reset, and leave a normal no-op when the
+  configuration already matches. Recovery markers remain on unconfirmed/mixed results and the
+  message references only the existing `restore` command.
+- [x] Tests: regression coverage added/updated in `test_transaction_backup.py`,
+  `test_recovery.py` and `test_update_commit.py`; red run 16 failed / 62 passed, green targeted
+  four-file suite 112 passed, related suites 414 passed, ruff format/check and mypy clean (no full
+  K run in R6; it is deferred to A32). `cli.py` and `state.py` needed no code changes.
+  Full emergency-recovery protocol remains excluded from the current plan.
+
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
       `CHANGELOG.md`, `AGENTS.md`, `examples/config.toml`, `examples/opencode.before.jsonc`,
@@ -234,9 +263,12 @@
 - Empty endpoints response is a non-fatal "no endpoints advertised" skip (router/batch/alias
   models); malformed/partial/network errors are failures that keep existing variants; HTTP 404 is
   the only authoritative removal signal.
-- Backups store config bytes + SHA-256 + ownership-state snapshot; identical config bytes never
-  create a duplicate copy (manifest state refreshed if needed); restore restores/deletes state
-  according to snapshot.
+- Backups store config bytes + SHA-256 + ownership-state snapshot verified against one manifest
+  snapshot (target/schema/state flag/sizes/hashes); only an identical verified config+state pair
+  deduplicates, automatic/manual copies never refresh an earlier manual manifest, and retention
+  removes only verified own copies after success. Restore confirms both config and state, resets
+  ownership explicitly on legacy document replacement, and reports success only for a consistent
+  expected pair.
 - Cost = effective input/output prices (discount applied) with optional cache read/standard write
   shares and tariffs + optional per-request price; no invented data-retention filter (not in public
   API).

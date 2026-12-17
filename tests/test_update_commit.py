@@ -43,12 +43,15 @@ from opencode_provider_sync.paths import normalize_target_path
 from opencode_provider_sync.recovery import (
     CommitResult,
     RecoveryRequiredError,
+    apply_restore,
     check_recovery,
     commit_pair,
+    prepare_restore,
     recovery_marker_path,
 )
 from opencode_provider_sync.services import FileVersion
 from opencode_provider_sync.settings import (
+    BackupSettings,
     CacheSettings,
     CostSettings,
     Settings,
@@ -1413,6 +1416,195 @@ def test_new_target_without_backup_is_preserved_when_state_write_fails(
     assert target.read_bytes() == after
     assert recovery_marker_path(env.paths, target).exists()
     assert not env.paths.backup_dir.exists()
+
+
+def test_update_detects_backup_manifest_target_change_before_writing(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    client = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(_request(env, target), client=client)
+    real_create = BackupManager.create
+
+    def create_then_retarget(self: BackupManager, *args: Any, **kwargs: Any) -> Any:
+        info, created = real_create(self, *args, **kwargs)
+        meta = json.loads(info.meta_path.read_text(encoding="utf-8"))
+        meta["target"] = str(env.project / "other" / "opencode.jsonc")
+        info.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        return info, created
+
+    monkeypatch.setattr(BackupManager, "create", create_then_retarget)
+    result = apply_update(prepared, confirmed_id=prepared.preview.plan_id, client=client)
+    assert result.status == "failed"
+    assert result.applied is False
+    assert isinstance(result.error, BackupError)
+    assert target.read_bytes() == original.encode("utf-8")
+    assert not StateStore(env.paths, target).path.exists()
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_update_keep_one_write_failure_preserves_previous_backup(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    older, _ = manager.create(
+        b'{"older": true}\n',
+        target_path=str(target),
+        reason="manual",
+        state_data=None,
+        refresh_duplicate_state=False,
+    )
+    older_bytes = older.path.read_bytes()
+    older_meta = older.meta_path.read_bytes()
+
+    def no_space(*_args: Any, **_kwargs: Any) -> None:
+        raise TransactionError("No space left on device")
+
+    monkeypatch.setattr(recovery, "atomic_write_bytes", no_space)
+    with pytest.raises(TransactionError, match="No space"):
+        run_update(
+            target,
+            "test",
+            Settings(backups=BackupSettings(keep=1)),
+            UpdateOptions(),
+            env.paths,
+            assume_yes=True,
+            print_fn=lambda _message: None,
+            client=FakeClient({MODEL: _endpoints()}),
+        )
+    assert target.read_bytes() == original.encode("utf-8")
+    assert older.path.read_bytes() == older_bytes
+    assert older.meta_path.read_bytes() == older_meta
+    assert manager.verify_state(older) is None
+    assert not StateStore(env.paths, target).path.exists()
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_automatic_backup_same_config_different_state_keeps_manual_copy(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    order_settings = Settings(min_providers=1, max_providers=2, sort="input")
+    _prime(env, target, FakeClient({MODEL: _endpoints()}), settings=order_settings)
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    config_before = target.read_bytes()
+    state_path = StateStore(env.paths, target).path
+    state_before = state_path.read_bytes()
+    manual, _ = manager.create(
+        config_before,
+        target_path=str(target),
+        reason="manual",
+        state_data=state_before,
+        refresh_duplicate_state=False,
+    )
+    manual_meta = manual.meta_path.read_bytes()
+    manual_bytes = manual.path.read_bytes()
+    # Same configuration, different ownership-state bytes.
+    state_path.write_bytes(state_before + b"\n")
+
+    swapped = make_endpoints(
+        MODEL,
+        make_endpoint("alpha/fp8", "Alpha", prompt="0.000005", completion="0.000005"),
+        make_endpoint("bravo/fp8", "Bravo", prompt="0.0000001", completion="0.0000001"),
+    )
+    result = run_update(
+        target,
+        "test",
+        order_settings,
+        UpdateOptions(),
+        env.paths,
+        assume_yes=True,
+        print_fn=lambda _message: None,
+        client=FakeClient({MODEL: swapped}),
+    )
+    assert result.applied is True
+    assert manual.meta_path.read_bytes() == manual_meta
+    assert manual.path.read_bytes() == manual_bytes
+    assert manager.verify_state(manual) == state_before
+    backups = _backups(env, target)
+    assert len(backups) == 3  # initial priming backup, manual copy, new pre-update copy
+    pre_update = next(
+        info
+        for info in backups
+        if info.name != manual.name
+        and info.reason == "pre-update"
+        and manager.verify_state(info) == state_before + b"\n"
+    )
+    assert manager.verify(pre_update) == config_before
+    assert manager.verify_state(pre_update) == state_before + b"\n"
+
+
+def test_legacy_restore_resets_ownership_and_next_update_keeps_variants(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    _prime(env, target, FakeClient({MODEL: _endpoints()}))
+    restored_variants = _variants(target)
+    assert restored_variants
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    backup_config = target.read_bytes()
+    backup, _ = manager.create(
+        backup_config,
+        target_path=str(target),
+        reason="manual",
+        state_data=None,
+        refresh_duplicate_state=False,
+    )
+    meta = json.loads(backup.meta_path.read_text(encoding="utf-8"))
+    meta.pop("state_present", None)
+    meta.pop("state_b64", None)
+    meta.pop("state_sha256", None)
+    backup.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    current_config = _config(extra='  "note": "changed",')
+    _write(target, current_config)
+    current_state = StateStore(env.paths, target).path.read_bytes()
+    settings_version = FileVersion.from_bytes(env.paths.settings_file, b"", exists=False)
+    prepared = prepare_restore(
+        target,
+        backup.name,
+        Settings(),
+        env.paths,
+        settings_version=settings_version,
+    )
+    assert prepared.state_action == "reset"
+    assert "legacy_state_reset" in {issue.code for issue in prepared.issues}
+    result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "applied"
+    assert target.read_bytes() == backup_config
+    assert not StateStore(env.paths, target).path.exists()
+    assert result.backup_name is not None
+    safety = manager.resolve(result.backup_name)
+    assert manager.verify(safety) == current_config.encode("utf-8")
+    assert manager.verify_state(safety) == current_state
+
+    # The next update must not claim or rewrite restored variants without ownership proof.
+    next_result = run_update(
+        target,
+        "test",
+        Settings(),
+        UpdateOptions(),
+        env.paths,
+        assume_yes=True,
+        print_fn=lambda _message: None,
+        client=FakeClient({MODEL: _endpoints()}),
+    )
+    assert next_result.exit_code in (0, 1)
+    assert _variants(target) == restored_variants
+    loaded, problems = StateStore(env.paths, target).load()
+    assert problems == []
+    if loaded.models:
+        assert not loaded.models[MODEL].variants
+    assert target.read_bytes() == backup_config
 
 
 def test_apply_update_callback_cancel_after_commit_stays_applied(

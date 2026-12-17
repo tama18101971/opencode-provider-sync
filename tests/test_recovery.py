@@ -21,6 +21,7 @@ from opencode_provider_sync.recovery import (
 from opencode_provider_sync.services import FileVersion
 from opencode_provider_sync.settings import BackupSettings, Settings
 from opencode_provider_sync.state import StateStore
+from opencode_provider_sync.transaction import sha256_bytes
 
 MODEL = "deepseek/deepseek-v3.2"
 
@@ -636,12 +637,18 @@ def test_legacy_manifest_leaves_current_state_and_duplicate_state_restores(
         settings_version=settings_version,
     )
     assert prepared.state_present is None
-    assert prepared.state_action == "leave"
-    assert "legacy_state_unknown" in {issue.code for issue in prepared.issues}
+    assert prepared.state_action == "reset"
+    assert "legacy_state_reset" in {issue.code for issue in prepared.issues}
+    assert "will reset ownership" in " ".join(issue.message for issue in prepared.issues)
     result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
     assert result.status == "applied"
+    assert result.state_written is True
     assert target.read_text(encoding="utf-8") == old_config
-    assert StateStore(env.paths, target).path.read_bytes() == current_state
+    assert not StateStore(env.paths, target).path.exists()
+    assert result.backup_name is not None
+    safety = _manager(env, target).resolve(result.backup_name)
+    assert _manager(env, target).verify(safety) == _config("Current").encode("utf-8")
+    assert _manager(env, target).verify_state(safety) == current_state
 
     # Same config with two different state snapshots: each backup restores its own state.
     _write(target, _config("Same"))
@@ -1039,8 +1046,57 @@ def test_apply_restore_prune_failure_after_commit_keeps_applied_result(
     assert any(issue.severity == "warning" for issue in result.issues)
 
 
-def test_no_op_restore_never_changes_state_and_reports_divergence(
+def test_mixed_pair_with_matching_jsonc_restores_state_and_checks_both_parts(
     isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings()
+    settings_version = _settings_version(env)
+    config = _config("Venice")
+    _write(target, config)
+    expected_state = _write_state(env, target, "Venice")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.info is not None
+    current_state = _write_state(env, target, "Morph")
+    assert current_state != expected_state
+    prepared = prepare_restore(
+        target,
+        backup.info.name,
+        settings,
+        env.paths,
+        settings_version=settings_version,
+    )
+    # Matching configuration bytes alone are not a successful restore when state differs.
+    assert prepared.no_change is False
+    assert prepared.state_action == "restore"
+    assert "state_divergence" in {issue.code for issue in prepared.issues}
+    result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "applied"
+    assert result.applied is True
+    assert result.config_written is False
+    assert result.state_written is True
+    assert target.read_text(encoding="utf-8") == config
+    state_path = StateStore(env.paths, target).path
+    assert state_path.read_bytes() == expected_state
+    assert result.backup_name is not None
+    safety = _manager(env, target).resolve(result.backup_name)
+    assert _manager(env, target).verify(safety) == config.encode("utf-8")
+    assert _manager(env, target).verify_state(safety) == current_state
+    # Only after the pair matches the backup is a fresh preview a no-op.
+    reprepared = prepare_restore(
+        target,
+        backup.info.name,
+        settings,
+        env.paths,
+        settings_version=settings_version,
+    )
+    assert reprepared.no_change is True
+    assert "state_divergence" not in {issue.code for issue in reprepared.issues}
+
+
+def test_mixed_pair_with_matching_jsonc_keeps_marker_on_state_failure(
+    isolated_env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = isolated_env
     target = env.project / "opencode.jsonc"
@@ -1052,6 +1108,7 @@ def test_no_op_restore_never_changes_state_and_reports_divergence(
     backup = create_copy(target, settings, env.paths)
     assert backup.info is not None
     current_state = _write_state(env, target, "Morph")
+    marker = _write_marker(env, target)
     prepared = prepare_restore(
         target,
         backup.info.name,
@@ -1059,39 +1116,247 @@ def test_no_op_restore_never_changes_state_and_reports_divergence(
         env.paths,
         settings_version=settings_version,
     )
-    assert prepared.no_change is True
-    assert "state_divergence" in {issue.code for issue in prepared.issues}
-    backups_before = sorted(p.name for p in backup.info.path.parent.iterdir())
-    result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
-    assert result.status == "no_changes"
+    assert prepared.no_change is False
+    assert "recovery_pending" in {issue.code for issue in prepared.issues}
+
+    def fail_state_write(self: StateStore, _data: bytes, **_kwargs: object) -> None:
+        raise StateError("simulated state failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(StateStore, "write_prepared_bytes", fail_state_write)
+        result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "failed"
     assert result.applied is False
+    assert result.exit_code == 1
     assert target.read_text(encoding="utf-8") == config
     assert StateStore(env.paths, target).path.read_bytes() == current_state
-    assert sorted(p.name for p in backup.info.path.parent.iterdir()) == backups_before
+    assert marker.exists()
+
+
+def test_legacy_restore_with_untrusted_current_state_stops_before_writing(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings()
+    settings_version = _settings_version(env)
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.info is not None
+    _edit_meta(backup.info, lambda meta: meta.pop("state_present", None))
+    current_config = _config("Current")
+    _write(target, current_config)
+    state_path = StateStore(env.paths, target).path
+    untrusted_state = _state_bytes(target, "Untrusted", schema=True)
+    _write(state_path, untrusted_state)
+    with pytest.raises(StateError, match="cannot be safely reset"):
+        prepare_restore(
+            target,
+            backup.info.name,
+            settings,
+            env.paths,
+            settings_version=settings_version,
+        )
+    assert target.read_text(encoding="utf-8") == current_config
+    assert state_path.read_bytes() == untrusted_state
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_create_copy_detects_working_pair_changed_between_snapshots(
+    isolated_env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings()
+    _write(target, _config("One"))
+    _write_state(env, target, "One")
+    real_snapshot = recovery.take_snapshot
+    calls = {"count": 0}
+
+    def racing_snapshot(path):
+        snapshot = real_snapshot(path)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            # Change configuration after its snapshot and before the state snapshot.
+            _write(target, _config("Two"))
+        return snapshot
+
+    monkeypatch.setattr(recovery, "take_snapshot", racing_snapshot)
+    with pytest.raises(BackupError, match="changed"):
+        create_copy(target, settings, env.paths)
+    assert not env.paths.backup_dir.exists()
+
+
+def test_create_copy_with_pending_recovery_refuses_mixed_pair_and_never_prunes(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings(keep=1)
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.status == "created" and backup.info is not None
+    old = backup.info
+    old_meta = old.meta_path.read_bytes()
+    old_bytes = old.path.read_bytes()
+
+    # Interrupted transition: marker references the verified backup and current pair is mixed.
+    _write(target, _config("Mixed"))
+    marker_path = recovery_marker_path(env.paths, target)
+    marker = {
+        "schema": 1,
+        "target_id": target_id(target),
+        "operation": "update",
+        "backup_name": old.name,
+        "config_before": {"exists": True, "sha256": "a" * 64},
+        "config_after": {"exists": True, "sha256": "b" * 64},
+        "state_before": {"exists": True, "sha256": "c" * 64},
+        "state_after": {"exists": True, "sha256": "d" * 64},
+    }
+    _write(marker_path, json.dumps(marker))
+
+    with pytest.raises(BackupError, match="Recovery is required"):
+        create_copy(target, settings, env.paths)
+    assert marker_path.exists()
+    assert old.path.read_bytes() == old_bytes
+    assert old.meta_path.read_bytes() == old_meta
+    assert _manager(env, target, keep=1).verify_state(old) == _state_bytes(target, "Old")
+
+
+def test_create_copy_during_unfinished_recovery_skips_automatic_prune(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings(keep=1)
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.status == "created" and backup.info is not None
+    old = backup.info
+
+    # The current pair matches the marker's new pair (crash before marker cleanup).
+    _write(target, _config("New"))
+    new_state = _write_state(env, target, "New")
+    marker_path = recovery_marker_path(env.paths, target)
+    marker = {
+        "schema": 1,
+        "target_id": target_id(target),
+        "operation": "update",
+        "backup_name": old.name,
+        "config_before": {"exists": True, "sha256": "a" * 64},
+        "config_after": {"exists": True, "sha256": sha256_bytes(target.read_bytes())},
+        "state_before": {"exists": True, "sha256": "c" * 64},
+        "state_after": {"exists": True, "sha256": sha256_bytes(new_state)},
+    }
+    _write(marker_path, json.dumps(marker))
+
+    created = create_copy(target, settings, env.paths)
+    assert created.status == "created" and created.info is not None
+    assert created.info.name != old.name
+    assert marker_path.exists()
+    # No automatic cleanup while recovery is unfinished: the old copy survives.
+    assert old.path.exists()
+    assert old.meta_path.exists()
+    assert len(_manager(env, target, keep=1).list_backups()) == 2
+
+
+def test_apply_restore_keeps_marker_and_skips_prune_when_marker_removal_fails(
+    isolated_env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings(keep=1)
+    settings_version = _settings_version(env)
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.status == "created" and backup.info is not None
+    selected = backup.info
+    _write(target, _config("Current"))
+    _write_state(env, target, "Current")
+    prepared = prepare_restore(
+        target,
+        selected.name,
+        settings,
+        env.paths,
+        settings_version=settings_version,
+    )
+
+    def fail_marker_removal(_path: Path) -> None:
+        raise StateError("marker removal failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(recovery, "_remove_marker", fail_marker_removal)
+        result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "applied"
+    assert result.applied is True
+    marker = recovery_marker_path(env.paths, target)
+    assert marker.exists()
+    assert "prune_skipped" in {issue.code for issue in result.issues}
+    assert selected.path.exists()
+    assert len(_manager(env, target, keep=1).list_backups()) == 2
+
+
+def test_cli_restore_legacy_shows_ownership_reset(
+    isolated_env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, _settings(), env.paths)
+    assert backup.info is not None
+    _edit_meta(backup.info, lambda meta: meta.pop("state_present", None))
+    _write(target, _config("Current"))
+    _write_state(env, target, "Current")
+
+    assert cli.main(["restore", "--config", str(target), backup.info.name, "--yes"]) == 0
+    captured = capsys.readouterr()
+    assert "reset ownership" in captured.err
+    assert target.read_text(encoding="utf-8") == _config("Old")
+    assert not StateStore(env.paths, target).path.exists()
+
+
+def test_recovery_required_message_only_suggests_existing_actions(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    _write(target, _config("Current"))
+    marker = _write_marker(env, target)
+    check = recovery.check_recovery(env.paths, target, cleanup=False)
+    assert check.status == "recovery_required"
+    assert check.message is not None
+    assert "opencode-provider-sync restore" in check.message
+    assert "explicitly accept" not in check.message.lower()
+    assert marker.exists()
 
 
 # --------------------------------------------------------------------------- #
 # CLI compatibility
 # --------------------------------------------------------------------------- #
-def test_cli_restore_noop_preserves_state_and_rejects_paths(
+def test_cli_restore_mixed_pair_restores_state_and_rejects_paths(
     isolated_env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env = isolated_env
     target = env.project / "opencode.jsonc"
     config = _config("Venice")
     _write(target, config)
-    _write_state(env, target, "Venice")
+    expected_state = _write_state(env, target, "Venice")
     backup = create_copy(target, _settings(), env.paths)
     assert backup.info is not None
-    current_state = _write_state(env, target, "Morph")
+    _write_state(env, target, "Morph")
 
     assert cli.main(["restore", "--config", str(target), "--latest", "--yes"]) == 0
     captured = capsys.readouterr()
-    assert "already matches" in captured.out
+    assert "Restored backup" in captured.out
     assert "ownership state differs" in captured.err
-    assert StateStore(env.paths, target).path.read_bytes() == current_state
+    assert StateStore(env.paths, target).path.read_bytes() == expected_state
 
     assert cli.main(["restore", "--config", str(target), "../evil", "--yes"]) == 1
     captured = capsys.readouterr()
     assert "plain file name" in captured.err
-    assert StateStore(env.paths, target).path.read_bytes() == current_state
+    assert StateStore(env.paths, target).path.read_bytes() == expected_state

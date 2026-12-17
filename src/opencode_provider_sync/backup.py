@@ -114,7 +114,11 @@ class BackupManager:
                 data = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError, UnicodeDecodeError):
                 continue
-            if not isinstance(data, dict) or data.get("schema") != BACKUP_SCHEMA:
+            if (
+                not isinstance(data, dict)
+                or type(data.get("schema")) is not int
+                or data.get("schema") != BACKUP_SCHEMA
+            ):
                 continue
             created_at = data.get("created_at")
             size = data.get("size")
@@ -122,8 +126,17 @@ class BackupManager:
             reason = data.get("reason")
             target = data.get("target")
             state_sha = data.get("state_sha256")
-            state_present_raw = data.get("state_present")
-            state_present = state_present_raw if isinstance(state_present_raw, bool) else None
+            if "state_present" in data:
+                state_present_raw = data["state_present"]
+                if type(state_present_raw) is not bool:
+                    continue
+                state_present: bool | None = state_present_raw
+            else:
+                state_present = None
+            if state_sha is not None and not isinstance(state_sha, str):
+                continue
+            if "state_b64" in data and not isinstance(data.get("state_b64"), str):
+                continue
             if not (
                 isinstance(created_at, str)
                 and isinstance(size, int)
@@ -131,11 +144,16 @@ class BackupManager:
                 and isinstance(digest, str)
                 and isinstance(reason, str)
                 and isinstance(target, str)
+                and target.strip()
             ):
                 continue
             # A custom backups.dir may be shared by several configuration targets.
             # Never list, resolve, restore or prune another target's backups.
-            if self.target_path is not None and normalize_target_path(target) != self.target_path:
+            try:
+                normalized_target = normalize_target_path(target)
+            except Exception:
+                continue
+            if self.target_path is not None and normalized_target != self.target_path:
                 continue
             infos.append(
                 BackupInfo(
@@ -169,18 +187,17 @@ class BackupManager:
         target_path: str,
         reason: str,
         state_data: bytes | None = None,
-        refresh_duplicate_state: bool = True,
+        refresh_duplicate_state: bool = False,
         prune: bool = True,
     ) -> tuple[BackupInfo, bool]:
-        """Create a backup. Returns ``(info, created)``; skips identical latest content.
+        """Create a verified backup. Returns ``(info, created)``; skips identical pair.
 
         ``state_data`` (ownership state bytes, if any) is stored in the manifest so
-        restoring a backup can restore matching ownership information. When only the
-        state snapshot changed for identical configuration bytes, the latest manifest
-        is refreshed in place by default (historical behavior); callers that must not
-        mutate an existing copy (manual backup) can pass ``refresh_duplicate_state=False``
-        to create a separate copy instead. ``prune=False`` defers retention until a
-        caller confirms a protected operation succeeded.
+        restoring a backup can restore matching ownership information. A backup with
+        the same configuration bytes but different state is a separate copy; the
+        historical in-place manifest refresh is available only for explicit
+        ``refresh_duplicate_state=True`` calls. A new copy is verified before success
+        and before ``prune`` is allowed to remove older copies.
         """
         digest = sha256_bytes(data)
         state_digest = sha256_bytes(state_data) if state_data is not None else None
@@ -189,19 +206,23 @@ class BackupManager:
         if existing:
             latest = existing[0]
             if latest.sha256 == digest and latest.size == len(data) and latest.path.is_file():
+                same_content = False
+                verified_state: bytes | None = None
                 try:
-                    same_content = latest.path.read_bytes() == data
-                except OSError:
+                    same_content = self.verify(latest) == data
+                    verified_state = self.verify_state(latest)
+                except BackupError:
                     same_content = False
                 if same_content:
                     same_state = (
                         latest.state_sha256 == state_digest
                         and latest.state_present == state_present
+                        and verified_state == state_data
                     )
                     if same_state:
                         return latest, False
                     if refresh_duplicate_state:
-                        # Refresh the ownership state snapshot in place (legacy dedupe).
+                        # Explicit legacy refresh only after the existing copy verified.
                         try:
                             existing_meta = json.loads(latest.meta_path.read_text(encoding="utf-8"))
                         except (OSError, ValueError, UnicodeDecodeError) as exc:
@@ -237,9 +258,18 @@ class BackupManager:
                             state_sha256=state_digest,
                             state_present=state_present,
                         )
+                        if self.verify(latest) != data:
+                            raise BackupError(
+                                f"Backup {latest.name} verification returned unexpected "
+                                "configuration bytes"
+                            )
+                        if self.verify_state(latest) != state_data:
+                            raise BackupError(
+                                f"Backup {latest.name} verification returned unexpected "
+                                "ownership state"
+                            )
                         return latest, False
-                    # Otherwise fall through and create a separate copy without touching
-                    # the existing manifest/state snapshot.
+                    # Otherwise create a separate copy without touching the existing one.
         self._ensure_dir()
         now = self._now()
         target = Path(target_path)
@@ -290,22 +320,73 @@ class BackupManager:
             state_sha256=state_digest,
             state_present=state_present,
         )
+        try:
+            if self.verify(info) != data:
+                raise BackupError(
+                    f"Backup {info.name} verification returned unexpected configuration bytes"
+                )
+            if self.verify_state(info) != state_data:
+                raise BackupError(
+                    f"Backup {info.name} verification returned unexpected ownership state"
+                )
+        except BackupError:
+            raise
         if prune:
             self.prune(protected={info.name})
         return info, True
 
+    def _is_verified_own_copy(self, info: BackupInfo) -> bool:
+        if Path(info.name).name != info.name:
+            return False
+        if info.path.parent != self.directory or info.meta_path.parent != self.directory:
+            return False
+        try:
+            target_norm = normalize_target_path(info.target)
+        except Exception:
+            return False
+        if self.target_path is not None and target_norm != self.target_path:
+            return False
+        target = Path(info.target)
+        stem = _SAFE_STEM_RE.sub("-", target.stem).strip("-") or "opencode"
+        extension = target.suffix if target.suffix in (".json", ".jsonc") else ".json"
+        name_pattern = (
+            rf"^{re.escape(stem)}-\d{{8}}-\d{{6}}-\d{{6}}(?:-\d+)?{re.escape(extension)}$"
+        )
+        if re.fullmatch(name_pattern, info.name) is None:
+            return False
+        try:
+            self.verify(info)
+            state_bytes = self.verify_state(info)
+        except BackupError:
+            return False
+        if info.state_present is False:
+            return state_bytes is None
+        if info.state_present is True and state_bytes is None:
+            return False
+        if state_bytes is not None:
+            from .state import validate_backup_state_bytes
+
+            if validate_backup_state_bytes(state_bytes, target=info.target) is not None:
+                return False
+        return True
+
     def prune(self, *, protected: Collection[str] = ()) -> list[BackupInfo]:
-        """Keep the newest ``keep`` backups; never remove protected names."""
+        """Keep the newest verified own copies; never touch foreign or invalid files."""
         infos = self.list_backups()
         protected_names = set(protected)
         removed: list[BackupInfo] = []
         kept = 0
         for info in infos:
+            if not self._is_verified_own_copy(info):
+                continue
             if info.name in protected_names:
                 kept += 1
                 continue
             if kept < self.keep:
                 kept += 1
+                continue
+            # Re-verify immediately before removing an own, verified copy.
+            if not self._is_verified_own_copy(info):
                 continue
             try:
                 info.path.unlink()
@@ -338,16 +419,112 @@ class BackupManager:
             raise BackupError("Ambiguous backup identifier; specify the full backup file name")
         return matches[0]
 
-    def verify(self, info: BackupInfo) -> bytes:
-        """Validate manifest and SHA-256 of a backup; return its bytes."""
+    def _validated_manifest(
+        self, info: BackupInfo
+    ) -> tuple[dict[str, Any], bool | None, str | None, str | None]:
         try:
-            meta = json.loads(info.meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raw = info.meta_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
             raise BackupError(f"Cannot read backup manifest for {info.name}: {exc}") from None
-        if not isinstance(meta, dict) or meta.get("schema") != BACKUP_SCHEMA:
+        try:
+            meta = json.loads(raw)
+        except ValueError as exc:
+            raise BackupError(f"Cannot read backup manifest for {info.name}: {exc}") from None
+        if not isinstance(meta, dict):
             raise BackupError(f"Backup manifest for {info.name} is invalid")
-        if meta.get("sha256") != info.sha256 or meta.get("size") != info.size:
+        if type(meta.get("schema")) is not int or meta.get("schema") != BACKUP_SCHEMA:
+            raise BackupError(f"Backup manifest for {info.name} is invalid")
+        target = meta.get("target")
+        if not isinstance(target, str) or not target.strip():
+            raise BackupError(f"Backup manifest for {info.name} is invalid")
+        try:
+            normalized_target = normalize_target_path(target)
+            info_target = normalize_target_path(info.target)
+        except Exception:
+            raise BackupError(f"Backup manifest for {info.name} is invalid") from None
+        if self.target_path is not None and normalized_target != self.target_path:
+            raise BackupError(f"Backup {info.name} belongs to another target")
+        if normalized_target != info_target:
+            raise BackupError(f"Backup manifest changed for {info.name}; refusing to use it")
+        created_at = meta.get("created_at")
+        size = meta.get("size")
+        digest = meta.get("sha256")
+        reason = meta.get("reason")
+        if not (
+            isinstance(created_at, str)
+            and type(size) is int
+            and size >= 0
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-fA-F]{64}", digest) is not None
+            and isinstance(reason, str)
+        ):
+            raise BackupError(f"Backup manifest for {info.name} is invalid")
+        if "state_present" in meta:
+            state_present_raw = meta["state_present"]
+            if type(state_present_raw) is not bool:
+                raise BackupError(f"Backup manifest for {info.name} is invalid")
+            state_present: bool | None = state_present_raw
+        else:
+            state_present = None
+        state_sha = meta.get("state_sha256")
+        state_b64 = meta.get("state_b64")
+        if state_sha is not None and not isinstance(state_sha, str):
+            raise BackupError(f"Backup manifest for {info.name} is invalid")
+        if state_b64 is not None and not isinstance(state_b64, str):
+            raise BackupError(f"Backup manifest for {info.name} is invalid")
+        if state_present is True and state_b64 is None and state_sha is None:
+            raise BackupError(f"Backup state metadata for {info.name} is missing")
+        if (
+            created_at != info.created_at
+            or size != info.size
+            or digest != info.sha256
+            or reason != info.reason
+            or state_present != info.state_present
+            or state_sha != info.state_sha256
+        ):
             raise BackupError(f"Backup manifest changed for {info.name}; refusing to restore")
+        return meta, state_present, state_sha, state_b64
+
+    @staticmethod
+    def _decode_state_metadata(
+        name: str,
+        *,
+        state_present: bool | None,
+        expected: str | None,
+        encoded: str | None,
+    ) -> bytes | None:
+        if state_present is False:
+            if encoded is not None or expected is not None:
+                raise BackupError(f"Backup state metadata for {name} is inconsistent")
+            return None
+        if state_present is True:
+            if encoded is None and expected is None:
+                raise BackupError(f"Backup state metadata for {name} is missing")
+            if encoded is None or expected is None:
+                raise BackupError(f"Backup state metadata for {name} is invalid")
+        elif encoded is None and expected is None:
+            # Older manifest without state metadata: unknown, leave state untouched.
+            return None
+        elif encoded is None or expected is None:
+            raise BackupError(f"Backup state metadata for {name} is invalid")
+        assert encoded is not None and expected is not None
+        try:
+            raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise BackupError(f"Backup state metadata for {name} is corrupt") from None
+        if sha256_bytes(raw) != expected:
+            raise BackupError(f"Backup state metadata for {name} failed integrity check")
+        return raw
+
+    def verify(self, info: BackupInfo) -> bytes:
+        """Validate manifest, target, schema, state metadata and SHA-256 of a backup."""
+        _meta, state_present, state_sha, state_b64 = self._validated_manifest(info)
+        self._decode_state_metadata(
+            info.name,
+            state_present=state_present,
+            expected=state_sha,
+            encoded=state_b64,
+        )
         try:
             data = info.path.read_bytes()
         except OSError as exc:
@@ -358,30 +535,10 @@ class BackupManager:
 
     def verify_state(self, info: BackupInfo) -> bytes | None:
         """Return the ownership state bytes stored in a backup manifest, if present and valid."""
-        try:
-            meta = json.loads(info.meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            raise BackupError(f"Cannot read backup manifest for {info.name}: {exc}") from None
-        if not isinstance(meta, dict):
-            raise BackupError(f"Backup manifest for {info.name} is invalid")
-        encoded = meta.get("state_b64")
-        expected = meta.get("state_sha256")
-        present = meta.get("state_present")
-        if present is False:
-            if encoded is not None or expected is not None:
-                raise BackupError(f"Backup state metadata for {info.name} is inconsistent")
-            return None
-        if encoded is None and expected is None:
-            if present is True:
-                raise BackupError(f"Backup state metadata for {info.name} is missing")
-            # Older manifests without state metadata: unknown, leave state untouched.
-            return None
-        if not isinstance(encoded, str) or not isinstance(expected, str):
-            raise BackupError(f"Backup state metadata for {info.name} is invalid")
-        try:
-            raw = base64.b64decode(encoded.encode("ascii"), validate=True)
-        except (binascii.Error, ValueError, UnicodeEncodeError):
-            raise BackupError(f"Backup state metadata for {info.name} is corrupt") from None
-        if sha256_bytes(raw) != expected or expected != info.state_sha256:
-            raise BackupError(f"Backup state metadata for {info.name} failed integrity check")
-        return raw
+        _meta, state_present, state_sha, state_b64 = self._validated_manifest(info)
+        return self._decode_state_metadata(
+            info.name,
+            state_present=state_present,
+            expected=state_sha,
+            encoded=state_b64,
+        )

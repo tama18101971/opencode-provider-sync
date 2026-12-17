@@ -128,7 +128,7 @@ class PreparedRestore:
             return "restore"
         if self.state_present is False:
             return "delete"
-        return "leave"
+        return "leave" if self.no_change else "reset"
 
     def __repr__(self) -> str:
         return (
@@ -402,7 +402,8 @@ def check_recovery(paths: AppPaths, target: Path | str, *, cleanup: bool = True)
     message = (
         f"Recovery required: configuration/state pair for {target_path} does not match "
         f"the old or new state recorded in {marker_file.name}; refusing to update.{backup_note} "
-        "Restore a verified backup or explicitly accept the current file before updating."
+        "Restore a verified backup with 'opencode-provider-sync restore --yes' to replace "
+        "the pair; normal updates remain blocked until the pair is consistent."
     )
     return _recovery_required_check(marker_file, message, backup_name=marker.backup_name)
 
@@ -635,6 +636,49 @@ def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[Copy
     return tuple(rows)
 
 
+def _backup_matches_pair(
+    manager: BackupManager,
+    info: BackupInfo,
+    data: bytes,
+    state_data: bytes | None,
+) -> bool:
+    try:
+        if manager.verify(info) != data:
+            return False
+        verified_state = manager.verify_state(info)
+    except BackupError:
+        return False
+    return info.state_present == (state_data is not None) and verified_state == state_data
+
+
+def _check_no_pending_recovery_for_backup(paths: AppPaths, target_path: Path) -> bool:
+    marker_exists = recovery_marker_path(paths, target_path).exists()
+    if not marker_exists:
+        return False
+    check = check_recovery(paths, target_path, cleanup=False)
+    if check.status == "recovery_required":
+        raise BackupError(
+            f"Recovery is required before creating a backup for {target_path}; restore a "
+            "verified backup with 'opencode-provider-sync restore --yes' or inspect the "
+            "recovery marker."
+        )
+    return True
+
+
+def _read_working_pair(target_path: Path, state_path: Path) -> tuple[FileSnapshot, FileSnapshot]:
+    try:
+        target_snapshot = take_snapshot(target_path)
+    except Exception as exc:
+        raise BackupError(f"Cannot read configuration {target_path}: {exc}") from None
+    if not target_snapshot.exists or not target_path.is_file():
+        raise BackupError(f"Configuration not found: {target_path}")
+    try:
+        state_snapshot = take_snapshot(state_path)
+    except Exception as exc:
+        raise StateError(f"Cannot read ownership state {state_path}: {exc}") from None
+    return target_snapshot, state_snapshot
+
+
 def create_copy(
     target: Path, settings: Settings, paths: AppPaths, *, dry_run: bool = False
 ) -> CopyResult:
@@ -642,67 +686,64 @@ def create_copy(
     target_path = Path(target).expanduser().absolute()
     validate_target_path(target_path, paths, settings=settings)
     manager = _backup_manager(settings, paths, target_path)
+    state_path = StateStore(paths, target_path).path
     if dry_run:
-        if not target_path.is_file():
-            raise BackupError(f"Configuration not found: {target_path}")
-        try:
-            data = target_path.read_bytes()
-        except OSError as exc:
-            raise BackupError(f"Cannot read configuration {target_path}: {exc}") from None
-        state_path = StateStore(paths, target_path).path
-        try:
-            state_data = state_path.read_bytes() if state_path.is_file() else None
-        except OSError as exc:
-            raise StateError(f"Cannot read ownership state {state_path}: {exc}") from None
+        _check_no_pending_recovery_for_backup(paths, target_path)
+        target_snapshot, state_snapshot = _read_working_pair(target_path, state_path)
+        verified_target, verified_state = _read_working_pair(target_path, state_path)
+        if not _snapshot_matches(verified_target, target_snapshot) or not _snapshot_matches(
+            verified_state, state_snapshot
+        ):
+            raise BackupError(
+                f"Configuration or ownership state for {target_path} changed while preparing "
+                "the backup; nothing was written"
+            )
+        data = target_snapshot.data
+        state_data = state_snapshot.data if state_snapshot.exists else None
         existing = manager.list_backups()
-        if existing:
-            latest = existing[0]
-            if (
-                latest.sha256 == sha256_bytes(data)
-                and latest.size == len(data)
-                and latest.path.is_file()
-            ):
-                try:
-                    same_content = latest.path.read_bytes() == data
-                except OSError:
-                    same_content = False
-                if same_content:
-                    state_digest = sha256_bytes(state_data) if state_data is not None else None
-                    state_present = state_data is not None
-                    if (
-                        latest.state_sha256 == state_digest
-                        and latest.state_present == state_present
-                    ):
-                        return CopyResult(status="no_change", info=latest)
-                    # Manual creation would add a new copy instead of mutating the old one.
-                    return CopyResult(status="would_create", info=None)
+        if existing and _backup_matches_pair(manager, existing[0], data, state_data):
+            return CopyResult(status="no_change", info=existing[0])
         return CopyResult(status="would_create", info=None)
 
     with FileLock(
         paths.lock_file_for_target(target_path),
         timeout=settings.lock_timeout_seconds,
     ):
-        try:
-            snapshot = take_snapshot(target_path)
-        except Exception as exc:
-            raise BackupError(f"Cannot read configuration {target_path}: {exc}") from None
-        if not snapshot.exists or not target_path.is_file():
-            raise BackupError(f"Configuration not found: {target_path}")
-        state_store = StateStore(paths, target_path)
-        try:
-            state_snapshot = take_snapshot(state_store.path)
-        except Exception as exc:
-            raise StateError(f"Cannot read ownership state {state_store.path}: {exc}") from None
+        unfinished_recovery = _check_no_pending_recovery_for_backup(paths, target_path)
+        check = check_recovery(paths, target_path, cleanup=False) if unfinished_recovery else None
+        target_snapshot, state_snapshot = _read_working_pair(target_path, state_path)
+        verified_target, verified_state = _read_working_pair(target_path, state_path)
+        if not _snapshot_matches(verified_target, target_snapshot) or not _snapshot_matches(
+            verified_state, state_snapshot
+        ):
+            raise BackupError(
+                f"Configuration or ownership state for {target_path} changed while creating "
+                "the backup; nothing was written"
+            )
         state_data = state_snapshot.data if state_snapshot.exists else None
         with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
             info, created = manager.create(
-                snapshot.data,
+                target_snapshot.data,
                 target_path=str(target_path),
                 reason="manual",
                 state_data=state_data,
                 refresh_duplicate_state=False,
-                prune=True,
+                prune=False,
             )
+        latest_target, latest_state = _read_working_pair(target_path, state_path)
+        if not _snapshot_matches(latest_target, target_snapshot) or not _snapshot_matches(
+            latest_state, state_snapshot
+        ):
+            raise BackupError(
+                f"Configuration or ownership state for {target_path} changed while creating "
+                "the backup; automatic cleanup was skipped"
+            )
+        if created and not unfinished_recovery:
+            protected = {info.name}
+            if check is not None and check.backup_name:
+                protected.add(check.backup_name)
+            with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
+                manager.prune(protected=protected)
         return CopyResult(
             status="created" if created else "deduplicated",
             info=info,
@@ -762,15 +803,6 @@ def prepare_restore(
     else:
         if verified_state is not None:
             state_sha = sha256_bytes(verified_state)
-        issues.append(
-            _issue(
-                "legacy_state_unknown",
-                "warning",
-                "Backup manifest has no ownership-state marker; ownership is not proven and "
-                "the current ownership state will be left unchanged.",
-                field="backup",
-            )
-        )
     backup_doc = _strict_parse_backup(target_path, backup_bytes)
     backup_text = backup_doc.text
 
@@ -840,29 +872,71 @@ def prepare_restore(
             )
         )
 
-    no_change = target_snapshot.exists and target_snapshot.data == backup_bytes
+    config_same = target_snapshot.exists and target_snapshot.data == backup_bytes
+    current_state_bytes = state_snapshot.data if state_snapshot.exists else None
+    if state_present is True:
+        state_same = (
+            state_bytes is not None and state_snapshot.exists and current_state_bytes == state_bytes
+        )
+    elif state_present is False:
+        state_same = not state_snapshot.exists
+    else:
+        state_same = True
+
+    if state_present is None:
+        if config_same:
+            issues.append(
+                _issue(
+                    "legacy_state_unknown",
+                    "warning",
+                    "Backup manifest has no ownership-state marker; ownership is not proven and "
+                    "the current ownership state will be left unchanged for this no-op restore.",
+                    field="backup",
+                )
+            )
+        else:
+            if state_snapshot.exists:
+                problem = validate_state_bytes(state_snapshot.data, target=target_path)
+                if problem is not None:
+                    raise StateError(
+                        f"Current ownership state cannot be safely reset ({problem}); "
+                        "refusing to restore"
+                    )
+            issues.append(
+                _issue(
+                    "legacy_state_reset",
+                    "warning",
+                    "Backup manifest has no ownership-state marker; ownership is not proven. "
+                    "Restoring this document will reset ownership by removing the current "
+                    "ownership state; the ownership will be reset and the original "
+                    "configuration and ownership state are preserved in a pre-restore "
+                    "safety backup.",
+                    field="state",
+                )
+            )
+    elif state_present is True and config_same and not state_same:
+        issues.append(
+            _issue(
+                "state_divergence",
+                "warning",
+                "Configuration already matches the backup, but its ownership state differs; "
+                "restoring will replace ownership state before success is reported.",
+                field="state",
+            )
+        )
+    elif state_present is False and config_same and not state_same:
+        issues.append(
+            _issue(
+                "state_divergence",
+                "warning",
+                "Configuration already matches the backup, but the current ownership state "
+                "differs from the backup; restoring will remove ownership state.",
+                field="state",
+            )
+        )
+
+    no_change = config_same and state_same
     if no_change:
-        current_state_bytes = state_snapshot.data if state_snapshot.exists else None
-        if state_present is True and current_state_bytes != state_bytes:
-            issues.append(
-                _issue(
-                    "state_divergence",
-                    "warning",
-                    "Configuration already matches the backup, but its ownership state differs; "
-                    "ownership state was left unchanged.",
-                    field="state",
-                )
-            )
-        elif state_present is False and current_state_bytes is not None:
-            issues.append(
-                _issue(
-                    "state_divergence",
-                    "warning",
-                    "Configuration already matches the backup, but the current ownership state "
-                    "differs from the backup; ownership state was left unchanged.",
-                    field="state",
-                )
-            )
         redacted_diff = ""
     elif current_decode_failed:
         redacted_diff = safe_diff_unavailable(target_path)
@@ -1071,7 +1145,7 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                         f"Selected backup ownership state is invalid ({problem}); "
                         "prepare a new restore"
                     )
-            if current_target.exists and current_target.data == backup_bytes:
+            if prepared.no_change:
                 return CommitResult(
                     status="no_changes",
                     applied=False,
@@ -1083,7 +1157,8 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
             elif state_present is False:
                 state_after = None
             else:
-                state_after = current_state.data if current_state.exists else None
+                # Legacy restore of a different document resets ownership state.
+                state_after = None
             result = commit_pair(
                 target_path,
                 current_target,
@@ -1095,27 +1170,46 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                 reason="pre-restore",
                 allow_existing_recovery=True,
                 defer_prune=True,
+                backup_state_only=True,
                 lock_timeout=settings.lock_timeout_seconds,
                 settings_path=Path(prepared.settings_version.normalized_path),
                 settings_version=prepared.settings_version,
             )
             if result.status == "applied" and result.backup_name is not None:
-                try:
-                    with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
-                        manager.prune(protected={result.backup_name})
-                except Exception as exc:
+                backup_name_for_prune = result.backup_name
+                marker_file = recovery_marker_path(paths, target_path)
+                if marker_file.exists():
                     result = replace(
                         result,
                         issues=tuple(result.issues)
                         + (
                             _issue(
-                                "prune_failed",
+                                "prune_skipped",
                                 "warning",
-                                f"Backup maintenance failed after successful restore: {exc}",
+                                "Backup cleanup was skipped while a recovery marker remains.",
                                 field="backup",
                             ),
                         ),
                     )
+                else:
+                    try:
+                        with _backup_dir_lock(
+                            paths, manager.directory, settings.lock_timeout_seconds
+                        ):
+                            manager.prune(protected={backup_name_for_prune})
+                    except Exception as exc:
+                        result = replace(
+                            result,
+                            issues=tuple(result.issues)
+                            + (
+                                _issue(
+                                    "prune_failed",
+                                    "warning",
+                                    f"Backup maintenance failed after successful restore: {exc}",
+                                    field="backup",
+                                ),
+                            ),
+                        )
             return replace(
                 result,
                 issues=tuple(prepared.issues) + tuple(result.issues),
@@ -1232,15 +1326,15 @@ def _backup_verified(
     *,
     target: Path,
     reason: str,
-    defer_prune: bool = False,
-) -> tuple[str, list[Issue]]:
+) -> BackupInfo:
     state_data = state_before.data if state_before.exists else None
     info, _created = manager.create(
         before.data,
         target_path=str(target),
         reason=reason,
         state_data=state_data,
-        prune=not defer_prune,
+        refresh_duplicate_state=False,
+        prune=False,
     )
     verified = manager.verify(info)
     if verified != before.data:
@@ -1250,7 +1344,36 @@ def _backup_verified(
     verified_state = manager.verify_state(info)
     if verified_state != state_data:
         raise BackupError(f"Backup {info.name} verification returned unexpected ownership state")
-    return info.name, []
+    # Re-read the manifest once more so a concurrent target/schema/state change is caught
+    # before the working pair is touched.
+    if manager.verify(info) != before.data:
+        raise BackupError(
+            f"Backup {info.name} verification returned unexpected configuration bytes"
+        )
+    if manager.verify_state(info) != state_data:
+        raise BackupError(f"Backup {info.name} verification returned unexpected ownership state")
+    return info
+
+
+def _prune_after_success(
+    paths: AppPaths,
+    manager: BackupManager,
+    lock_timeout: float,
+    protected: set[str],
+) -> list[Issue]:
+    try:
+        with _backup_dir_lock(paths, manager.directory, lock_timeout):
+            manager.prune(protected=protected)
+    except Exception as exc:
+        return [
+            _issue(
+                "prune_failed",
+                "warning",
+                f"Backup maintenance failed after successful operation: {exc}",
+                field="backup",
+            )
+        ]
+    return []
 
 
 def commit_pair(
@@ -1265,6 +1388,7 @@ def commit_pair(
     reason: str,
     allow_existing_recovery: bool = False,
     defer_prune: bool = False,
+    backup_state_only: bool = False,
     lock_timeout: float = 10.0,
     settings_path: Path | None = None,
     settings_version: FileVersion | None = None,
@@ -1363,17 +1487,18 @@ def commit_pair(
             )
 
     backup_name: str | None = None
-    if config_changed and before.exists:
+    backup_info: BackupInfo | None = None
+    if before.exists and (config_changed or (backup_state_only and state_changed)):
         try:
             with _backup_dir_lock(paths, manager.directory, lock_timeout):
-                backup_name, _ = _backup_verified(
+                backup_info = _backup_verified(
                     manager,
                     before,
                     state_before,
                     target=target_path,
                     reason=reason,
-                    defer_prune=defer_prune,
                 )
+                backup_name = backup_info.name
         except ToolError as exc:
             return CommitResult(
                 status="failed",
@@ -1416,6 +1541,30 @@ def commit_pair(
             issues=(_issue("plan_changed", "error", str(post_backup_error)),),
             _error=post_backup_error,
         )
+    if backup_info is not None:
+        state_data = state_before.data if state_before.exists else None
+        try:
+            verified_backup = manager.verify(backup_info)
+            verified_backup_state = manager.verify_state(backup_info)
+        except ToolError as exc:
+            return CommitResult(
+                status="failed",
+                exit_code=1,
+                backup_name=backup_name,
+                issues=(_issue("backup_error", "error", str(exc)),),
+                _error=exc,
+            )
+        if verified_backup != before.data or verified_backup_state != state_data:
+            backup_error = BackupError(
+                f"Backup {backup_info.name} changed or no longer matches the working pair"
+            )
+            return CommitResult(
+                status="failed",
+                exit_code=1,
+                backup_name=backup_name,
+                issues=(_issue("backup_error", "error", str(backup_error)),),
+                _error=backup_error,
+            )
 
     marker_needed = config_changed and state_changed and not preserve_marker
     marker = _Marker(
@@ -1535,9 +1684,23 @@ def commit_pair(
 
     if target_new and state_new:
         warnings = (
-            _clear_marker_best_effort(marker_file) if (marker_needed or preserve_marker) else []
+            list(_clear_marker_best_effort(marker_file))
+            if (marker_needed or preserve_marker)
+            else []
         )
         _update_last_target(paths, target_path)
+        if not defer_prune and backup_name is not None:
+            if marker_file.exists():
+                warnings.append(
+                    _issue(
+                        "prune_skipped",
+                        "warning",
+                        "Backup cleanup was skipped while a recovery marker remains.",
+                        field="backup",
+                    )
+                )
+            else:
+                warnings.extend(_prune_after_success(paths, manager, lock_timeout, {backup_name}))
         return CommitResult(
             status="applied",
             applied=True,

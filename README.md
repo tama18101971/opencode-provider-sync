@@ -153,7 +153,7 @@ settings, or rely on the saved target from a previous successful update.
 | `update [--explain] [--refresh]` | Compute and apply provider (and optional reasoning) variants for selected configured models; `--refresh` bypasses fresh cache |
 | `status` | Show target, config validity, ownership state, reasoning mode/limits, backups, cache and schedule status |
 | `validate` | Validate the target OpenCode configuration (JSONC + structural checks) |
-| `backup [--list]` | Create a backup now (skips if current content already has an identical backup) or list backups |
+| `backup [--list]` | Create a backup now (skips only if the newest verified copy has identical config and ownership state) or list backups |
 | `restore [BACKUP] [--latest] [--list]` | Verify and restore a backup; supports `--dry-run`, `--diff`, `--yes` |
 | `install-schedule` | Install optional daily scheduled update (needs `--yes` in non-interactive mode or confirmation) |
 | `uninstall-schedule` | Remove scheduled update |
@@ -634,14 +634,35 @@ decisions and reasoning support before updating.
   `$XDG_STATE_HOME/opencode-provider-sync/backups/<target-id>/` on POSIX (private `0700`
   directory, `0600` files where supported).
 - File names contain a timestamp; each backup has a `.meta.json` manifest with SHA-256, size,
-  target, reason and an ownership-state snapshot. Last 10 copies are kept by default
-  (`backups.keep`).
-- A new copy is not created when the current configuration bytes are identical to the newest
-  backup (the manifest's state snapshot is refreshed if needed).
-- `restore` verifies the manifest and SHA-256, validates that the backup is valid OpenCode
-  JSONC, shows a redacted diff with `--diff`, requires `--yes` in non-interactive mode, creates a
-  safety backup of the current configuration and restores the matching ownership state. Corrupt
-  backups abort without touching the configuration.
+  target, reason, schema, state-presence flag and an ownership-state snapshot. Last 10 copies are
+  kept by default (`backups.keep`). Verification checks the manifest fields, target, schema, state
+  flag, sizes and hashes of both configuration and ownership state against the actual files.
+- A new copy is not created only when the newest verified copy has identical configuration bytes
+  **and** identical ownership state. The same configuration with a different state creates a
+  separate copy; automatic backups never rewrite or refresh an earlier manual copy or its
+  manifest.
+- Retention removes only verified tool-created copies for this target, and only after the
+  operation succeeds. Foreign files, manifests that fail verification and copies referenced by
+  an unfinished recovery are preserved; with `keep=1`, a corrupt or failed new copy never deletes
+  the last working copy. Automatic cleanup is skipped while a recovery marker exists.
+- `restore` verifies the manifest, schema, target, configuration and stored ownership state,
+  validates that the backup is valid OpenCode JSONC, shows a redacted diff with `--diff`,
+  requires `--yes` in non-interactive mode, creates a safety backup of the current
+  configuration/state pair and restores the matching ownership state. Success is reported only
+  after both configuration and ownership state are confirmed; matching configuration bytes alone
+  are not enough, so a mixed pair restores the expected state. Corrupt or inconsistent backups
+  abort without touching the working pair.
+- A legacy backup without a trustworthy `state_present` flag does not transfer old ownership:
+  restoring a different document resets ownership by removing the current ownership state and
+  preserves the original config/state pair in the pre-restore safety backup; if the current state
+  cannot be reset safely, restore stops before writing. A legacy restore whose configuration
+  already matches stays a no-op. After a legacy reset, the next update treats restored variants
+  as user-owned because no ownership proof exists.
+- A pending recovery marker keeps normal updates blocked and its message points to restoring a
+  verified backup with the existing `restore` command. There is no separate "accept current
+  file" CLI command, and an interrupted transition (especially a newly created target without a
+  verified copy) may require manual inspection/restoring a verified backup; a full automatic
+  crash-recovery protocol is out of scope for this release.
 - Backups are unencrypted byte-for-byte copies and can contain sensitive data, including API keys
   and other credentials present in the OpenCode configuration. Do not put them in Git, public
   folders or cloud sync; protect the per-user data directory and disk.
