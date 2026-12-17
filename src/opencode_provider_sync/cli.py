@@ -7,7 +7,7 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -96,9 +96,11 @@ def _add_quantization_flags(parser: argparse.ArgumentParser, *, suppress: bool) 
     )
 
 
-def _add_endpoint_tag_flags(parser: argparse.ArgumentParser) -> None:
+def _add_endpoint_tag_flags(parser: argparse.ArgumentParser, *, subcommand: bool) -> None:
+    suffix = "sub" if subcommand else "root"
     parser.add_argument(
         "--include-endpoint-tag",
+        dest=f"_include_endpoint_tag_{suffix}",
         action="append",
         default=argparse.SUPPRESS,
         metavar="TAG",
@@ -106,11 +108,34 @@ def _add_endpoint_tag_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--exclude-endpoint-tag",
+        dest=f"_exclude_endpoint_tag_{suffix}",
         action="append",
         default=argparse.SUPPRESS,
         metavar="TAG",
         help="Exclude this exact endpoint tag (case-sensitive, repeatable; replaces settings list)",
     )
+
+
+class _CLIArgumentParser(argparse.ArgumentParser):
+    """Merge repeated endpoint tag flags parsed at root and subcommand levels."""
+
+    def parse_args(
+        self,
+        args: Iterable[str] | None = None,
+        namespace: Any = None,
+    ) -> Any:
+        parsed = super().parse_args(args, namespace)
+        for name in ("include_endpoint_tag", "exclude_endpoint_tag"):
+            root_attr = f"_{name}_root"
+            sub_attr = f"_{name}_sub"
+            root = getattr(parsed, root_attr, None)
+            sub = getattr(parsed, sub_attr, None)
+            if root is not None or sub is not None:
+                setattr(parsed, name, list(root or []) + list(sub or []))
+            for attr in (root_attr, sub_attr):
+                if hasattr(parsed, attr):
+                    delattr(parsed, attr)
+        return parsed
 
 
 def _endpoint_tag_override(args: argparse.Namespace, attribute: str) -> tuple[str, ...] | None:
@@ -193,14 +218,14 @@ def _add_common(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CLIArgumentParser(
         prog=TOOL_NAME,
         description="Safely manage OpenRouter provider-choice variants in OpenCode configuration.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     _add_common(parser, suppress=False)
     _add_quantization_flags(parser, suppress=False)
-    _add_endpoint_tag_flags(parser)
+    _add_endpoint_tag_flags(parser, subcommand=False)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p_discover = sub.add_parser("discover", help="Discover OpenCode configuration files and target")
@@ -226,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list_providers = sub.add_parser("list-providers", help="List providers/endpoints for a model")
     _add_common(p_list_providers, suppress=True)
     _add_quantization_flags(p_list_providers, suppress=True)
-    _add_endpoint_tag_flags(p_list_providers)
+    _add_endpoint_tag_flags(p_list_providers, subcommand=True)
     p_list_providers.add_argument(
         "--model",
         action="append",
@@ -251,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_update = sub.add_parser("update", help="Update managed provider variants in OpenCode config")
     _add_common(p_update, suppress=True)
     _add_quantization_flags(p_update, suppress=True)
-    _add_endpoint_tag_flags(p_update)
+    _add_endpoint_tag_flags(p_update, subcommand=True)
     p_update.add_argument(
         "--model",
         action="append",

@@ -54,6 +54,12 @@ class EndpointDiagnostic:
     decision: str = ""
 
 
+@dataclass(frozen=True)
+class MinProvidersShortfall:
+    actual: int
+    minimum: int
+
+
 @dataclass
 class SelectionPlan:
     settings: Settings
@@ -77,6 +83,7 @@ class SelectionPlan:
     reasoning_variants: int
     auto_variants: int
     missing_endpoint_tags: tuple[str, ...] = ()
+    min_providers_shortfall: MinProvidersShortfall | None = None
 
 
 def plan_selection(
@@ -283,6 +290,7 @@ def plan_selection(
     specs: list[VariantSpec] = []
     dropped_variants: list[str] = []
     warnings: list[str] = []
+    min_providers_shortfall: MinProvidersShortfall | None = None
     if settings.filters.min_quantization_bits > 0 and not filtered:
         quant_excluded = any(
             "quant_low" in reason or "quant_unknown" in reason
@@ -333,6 +341,11 @@ def plan_selection(
         )
     warnings.extend(endpoint_tag_warnings)
     if not conflicts:
+        if settings.min_providers > 0 and len(selected) < settings.min_providers:
+            min_providers_shortfall = MinProvidersShortfall(
+                actual=len(selected),
+                minimum=settings.min_providers,
+            )
         specs = build_variant_specs(
             selected,
             settings,
@@ -411,4 +424,5 @@ def plan_selection(
         reasoning_variants=reasoning_variants,
         auto_variants=auto_variants,
         missing_endpoint_tags=missing_tags,
+        min_providers_shortfall=min_providers_shortfall,
     )

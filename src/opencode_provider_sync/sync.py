@@ -56,7 +56,12 @@ from .recovery import (
     check_recovery,
     commit_pair,
 )
-from .selection import LONG_VARIANT_LIST_WARNING, SelectionPlan, plan_selection
+from .selection import (
+    LONG_VARIANT_LIST_WARNING,
+    MinProvidersShortfall,
+    SelectionPlan,
+    plan_selection,
+)
 from .services import FileVersion, Issue
 from .settings import Settings, parse_settings_bytes
 from .state import FileLock, ModelRecord, StateStore, TargetState, VariantRecord
@@ -356,6 +361,7 @@ class _ModelPlan:
     auto_variants: int = 0
     explain_lines: list[str] = field(default_factory=list)
     reason_code: str | None = None
+    min_providers_shortfall: MinProvidersShortfall | None = None
     decision_reasons: dict[str, str] = field(default_factory=dict)
     spec_ids: list[str] = field(default_factory=list)
     selected_tags: tuple[str, ...] = ()
@@ -826,6 +832,7 @@ def _plan_model(
     spec_ids: list[str] = []
     selected_tags: tuple[str, ...] = ()
     endpoint_reason_codes: dict[str, str] = {}
+    min_providers_shortfall: MinProvidersShortfall | None = None
     if outcome_status == "ok":
         fetch_result = outcome_payload
         endpoints = fetch_result.data
@@ -943,6 +950,7 @@ def _plan_model(
                 cache_source=fetch_result.source,
             )
         specs = selection.specs
+        min_providers_shortfall = selection.min_providers_shortfall
 
     user_ids = {item.id for item in user_items if item.id is not None}
     decision_reasons: dict[str, str] = {}
@@ -992,6 +1000,8 @@ def _plan_model(
             f"{len(selection.filtered)} passed filters, {selected_endpoints} selected; "
             f"{reasoning_variants} provider reasoning variant(s), {auto_variants} auto variant(s)"
         )
+        if min_providers_shortfall is not None:
+            explain_lines.append("  " + _min_providers_shortfall_detail(min_providers_shortfall))
         for diag in selection.diagnostics:
             if diag.decision != "selected":
                 explain_lines.append(
@@ -1203,6 +1213,7 @@ def _plan_model(
         auto_variants=auto_variants,
         explain_lines=explain_lines,
         reason_code=reason_code or ("model_not_found" if outcome_status == "not_found" else None),
+        min_providers_shortfall=min_providers_shortfall,
         decision_reasons=decision_reasons,
         spec_ids=spec_ids,
         selected_tags=selected_tags,
@@ -1422,6 +1433,24 @@ def _failure_message(plan: _ModelPlan) -> str:
     return safe_display_text(message)
 
 
+def _min_providers_shortfall_detail(shortfall: MinProvidersShortfall) -> str:
+    return (
+        f"min_providers={shortfall.minimum} is not met: only {shortfall.actual} provider "
+        f"endpoint(s) selected (minimum {shortfall.minimum}); managed variants for endpoints "
+        "that passed filters and the managed Auto variant will be removed"
+    )
+
+
+def _min_providers_shortfall_message(model_key: str, shortfall: MinProvidersShortfall) -> str:
+    return f"Model {model_key}: {_min_providers_shortfall_detail(shortfall)}"
+
+
+def _min_providers_shortfall_params(
+    shortfall: MinProvidersShortfall,
+) -> tuple[tuple[str, str], ...]:
+    return (("actual", str(shortfall.actual)), ("minimum", str(shortfall.minimum)))
+
+
 def _model_issues(plan: _ModelPlan) -> tuple[Issue, ...]:
     issues: list[Issue] = []
     if plan.status == "failed":
@@ -1464,6 +1493,17 @@ def _model_issues(plan: _ModelPlan) -> tuple[Issue, ...]:
                 "tool-owned variants removed",
                 model_key=plan.model_key,
                 params=(("reason", "model_not_found"),),
+            )
+        )
+    if plan.min_providers_shortfall is not None:
+        shortfall = plan.min_providers_shortfall
+        issues.append(
+            _issue(
+                "min_providers_not_met",
+                "warning",
+                _min_providers_shortfall_message(plan.model_key, shortfall),
+                model_key=plan.model_key,
+                params=_min_providers_shortfall_params(shortfall),
             )
         )
     for warning in plan.warnings:
@@ -1573,6 +1613,11 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                 code = plan.endpoint_reason_codes.get(old_tag or "", "remove")
                 if code == "selected":
                     code = "remove"
+                if code == "remove" and plan.min_providers_shortfall is not None:
+                    code = "min_providers_not_met"
+            params: tuple[tuple[str, str], ...] = ()
+            if code == "min_providers_not_met" and plan.min_providers_shortfall is not None:
+                params = _min_providers_shortfall_params(plan.min_providers_shortfall)
             return VariantDecision(
                 variant_id,
                 old_tag,
@@ -1580,6 +1625,7 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                 "remove",
                 code,
                 _decision_source(plan, "remove"),
+                params=params,
             )
         return VariantDecision(None, None, None, "keep", "user_owned", "config")
 
@@ -2653,6 +2699,12 @@ def _run_update_locked(
         result.models_processed += 1
         result.conflicts.extend(safe_display_text(conflict) for conflict in plan.conflict_lines)
         result.warnings.extend(safe_display_text(warning) for warning in plan.warnings)
+        if plan.min_providers_shortfall is not None:
+            result.warnings.append(
+                safe_display_text(
+                    _min_providers_shortfall_message(plan.model_key, plan.min_providers_shortfall)
+                )
+            )
         result.selected_endpoints += plan.selected_endpoints
         result.reasoning_variants += plan.reasoning_variants
         result.auto_variants += plan.auto_variants

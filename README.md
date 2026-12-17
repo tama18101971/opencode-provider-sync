@@ -264,9 +264,9 @@ OpenRouter catalog is never added automatically.
   providers by display name, base slug (`venice`) or exact endpoint tag (`venice/fp8`).
 - `--include-endpoint-tag TAG` / `--exclude-endpoint-tag TAG` / `filters.include_endpoint_tags` /
   `filters.exclude_endpoint_tags` — exact, case-sensitive full endpoint tag lists (repeatable CLI
-  flags). They never match provider display names or base slugs (`a` does not match `a/q`); a
-  passed CLI list replaces the inherited list, and an explicit empty list in a model override
-  clears the global list.
+  flags). They never match provider display names or base slugs (`a` does not match `a/q`); values
+  given before and after the command name are merged in argument order, a passed CLI list replaces
+  the inherited list, and an explicit empty list in a model override clears the global list.
 
 When a model's API response has fewer providers, tool-owned variants for disappeared providers
 are removed. When the exact requested model endpoint returns HTTP 404 (model no longer exists),
@@ -392,7 +392,8 @@ All filtering uses only fields returned by the public OpenRouter API; nothing is
   configured tags absent from the API response are reported separately (even for an empty
   endpoints response) while staying in settings until explicitly removed. The old
   `provider_matches` behavior is unchanged and independent. CLI lists replace the corresponding
-  effective settings list; `--include-endpoint-tag` and `--exclude-endpoint-tag` are repeatable;
+  effective settings list; `--include-endpoint-tag` and `--exclude-endpoint-tag` are repeatable and
+  values given before and after the command name are merged in argument order;
 - effective input/output price per token (including API `discount`, displayed per million tokens);
 - tool calling (`"tools"` in `supported_parameters`), reasoning (`reasoning` /
   `include_reasoning` / `reasoning_effort`);
@@ -522,6 +523,12 @@ pinned variants when local constraints are mandatory.
   endpoints. `0` or absent means unlimited; negative values are rejected. The Auto variant is not
   counted. Different endpoint tags of the same provider count as separate endpoints. Ties in cost
   are broken deterministically by provider name and endpoint tag.
+- `min_providers = N` — at least N provider endpoints must remain selected after filters, reasoning
+  checks and limits. Otherwise no managed provider variants (including managed Auto) are generated,
+  and previously managed variants for selected endpoints and Auto are removed. Public preview
+  decisions use `min_providers_not_met` with the actual selected count and required minimum;
+  variants rejected by filters, reasoning or other limits keep their own reason, endpoints still
+  present in the API response are never marked absent, and user variants are preserved.
 - `min_providers` vs `max_providers`: if `max_providers > 0` and `max_providers < min_providers`,
   the model update fails with a clear constraint conflict (exit code 1) and writes nothing for
   that model.

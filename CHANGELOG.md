@@ -257,6 +257,20 @@ adheres to [Semantic Versioning](https://semver.org/).
   or scheduled-log maintenance errors keep the applied result, and no-change `apply_update` results
   with model failures retain exit code 1.
 
+### Fixed
+
+- BF1/B1: repeated `--include-endpoint-tag` and `--exclude-endpoint-tag` values given before and
+  after the `update`/`list-providers` command name are merged in argument order instead of the
+  subcommand list overwriting the root list. The merged CLI list replaces the effective TOML list
+  once, preserving absent-versus-empty clearing, and unsupported commands still reject both flags.
+- BF1/B2: `min_providers` shortfall is carried from selection planning to public diagnostics.
+  Preview decisions for managed variants of endpoints that passed filters and for managed Auto use
+  `min_providers_not_met` with actual selected count and required minimum, filtered/reasoning/limit
+  exclusions keep their primary reasons, existing endpoints are never marked absent, and preview
+  issues plus CLI `--explain`/warnings explain that passing variants and Auto will be removed.
+  `min_providers` selection/generation semantics, V2 metadata protection, ownership checks and user
+  variants are unchanged.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

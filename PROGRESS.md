@@ -21,7 +21,9 @@
   old-cache/TOML compatibility and V2 protection when quantization metadata is missing, and exact
   endpoint tag allow/deny lists with global/model/CLI precedence, repeatable CLI flags, visible
   conflict/missing-tag diagnostics including empty responses, unchanged provider patterns and
-  V2/user-variant guarantees; F1
+  V2/user-variant guarantees; BF1 fixes (B1) merge repeated endpoint-tag CLI flags across root and
+  subcommand positions and (B2) expose structured `min_providers_not_met` shortfall diagnostics in
+  preview decisions/issues and CLI output without changing selection or V2 safety; F1
   (A32 D1/D6) keeps the last restorable copy under
   `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable;
   F2 (A32 D2/D4/D5) rejects impossible manual ownership, hides unverified preview ids and manifest
