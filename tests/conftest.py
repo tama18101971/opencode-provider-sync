@@ -309,12 +309,13 @@ def http_error(
     *,
     headers: dict[str, str] | None = None,
     body: bytes = b'{"error":{"message":"failure"}}',
+    url: str = "https://openrouter.ai/api/v1/models",
 ) -> urllib.error.HTTPError:
     message = email.message.Message()
     for key, value in (headers or {}).items():
         message[key] = value
     return urllib.error.HTTPError(
-        "https://openrouter.ai/api/v1/models",
+        url,
         code,
         "error",
         message,

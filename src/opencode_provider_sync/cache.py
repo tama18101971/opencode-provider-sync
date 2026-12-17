@@ -21,6 +21,15 @@ _LOGGER = logging.getLogger(__name__)
 CACHE_SCHEMA = 1
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 @dataclass(frozen=True)
 class CacheEntry:
     key: str
@@ -60,7 +69,9 @@ class ApiCache:
             if path.stat().st_size > 20 * 1024 * 1024:
                 self._log.warning("Ignoring oversized cache entry %s", path.name)
                 return None
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(
+                path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
+            )
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             self._log.warning("Ignoring unreadable cache entry %s: %s", path.name, exc)
             return None
@@ -131,7 +142,9 @@ class ApiCache:
         stale = 0
         for path in self.directory.glob("*.json"):
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = json.loads(
+                    path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
+                )
                 fetched_at = float(payload["fetched_at"])
             except Exception:
                 continue

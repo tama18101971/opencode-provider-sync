@@ -261,9 +261,13 @@ OpenRouter catalog is never added automatically.
   providers by display name, base slug (`venice`) or exact endpoint tag (`venice/fp8`).
 
 When a model's API response has fewer providers, tool-owned variants for disappeared providers
-are removed. When a model returns HTTP 404 (model no longer exists), tool-owned variants for it
-are removed while user variants stay. Empty, malformed, partial responses, timeouts and network
-errors **never** remove variants: the model is skipped and the reason is reported.
+are removed. When the exact requested model endpoint returns HTTP 404 (model no longer exists),
+tool-owned variants for it are removed while user variants stay; a 404 from another or redirected
+resource is treated as an error and keeps variants. Empty, malformed, partial or ambiguous
+responses (including duplicate JSON keys, invalid/contradictory `Content-Length`, questionable
+cached fields or incomplete metadata), timeouts and network errors **never** remove or replace
+variants: the affected model is skipped and its ownership state is preserved while independent
+models still update, and the reason is reported.
 
 ## Tool configuration
 
@@ -656,6 +660,9 @@ decisions and reasoning support before updating.
 - `--offline` performs no network requests. With fresh cache it works normally. An **expired**
   cache is used for updates only with explicit permission (`--allow-stale-cache` or
   `cache.allow_stale_updates = true`); otherwise the model is skipped and existing variants stay.
+  Explicit `--offline` keeps the snapshot semantics; a stale catalog fallback after a network error
+  is not trusted for dependent `--free-only` or reasoning models, whose variants and ownership
+  state are preserved instead of being removed or replaced.
 - Requests are limited to `https://openrouter.ai`, have timeouts, response size limits and
   limited concurrency (`network.max_concurrency`), retries with exponential backoff and jitter for
   timeouts/network errors/HTTP 408/429/5xx, and `Retry-After` support.

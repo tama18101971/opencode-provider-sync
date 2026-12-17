@@ -18,6 +18,7 @@ from opencode_provider_sync.api import (
     FetchResult,
     OpenRouterClient,
     _validate_official_url,
+    endpoints_from_normalized,
     endpoints_url,
     models_from_normalized,
     models_url,
@@ -445,7 +446,7 @@ def test_non_retryable_4xx(code: int) -> None:
 
 
 def test_http_404_is_model_not_found_without_retry() -> None:
-    opener = FakeOpener([http_error(404)])
+    opener = FakeOpener([http_error(404, url=endpoints_url("a/b"))])
     client = OpenRouterClient(_settings(retries=3), None, sleep=lambda _: None, opener=opener)
     with pytest.raises(ModelNotFoundError):
         client.get_endpoints("a/b")
@@ -564,7 +565,7 @@ def test_stale_cache_still_used_for_stale_ok_404_not_fallback(tmp_path: Path) ->
         cache,
         now=lambda: clock[0],
         sleep=lambda _: None,
-        opener=FakeOpener([http_error(404)]),
+        opener=FakeOpener([http_error(404, url=endpoints_url("a/b"))]),
     )
     with pytest.raises(ModelNotFoundError):
         client.get_endpoints("a/b", allow_stale=True)
@@ -674,3 +675,181 @@ def test_offline_invalid_cached_payload_raises_offline_miss(tmp_path: Path) -> N
     )
     with pytest.raises(CacheError):
         client.get_models()
+
+
+# --------------------------------------------------------------------------- #
+# R3 · untrusted responses and cache validation
+# --------------------------------------------------------------------------- #
+def test_404_is_limited_to_exact_requested_resource() -> None:
+    target = endpoints_url("a/b")
+    for foreign_url in (models_url(), endpoints_url("other/model"), ""):
+        client = OpenRouterClient(
+            _settings(retries=0),
+            None,
+            sleep=lambda _: None,
+            opener=FakeOpener([http_error(404, url=foreign_url)]),
+        )
+        with pytest.raises(ApiError) as info:
+            client.get_endpoints("a/b")
+        assert not isinstance(info.value, ModelNotFoundError)
+        assert info.value.status == 404
+
+    exact = OpenRouterClient(
+        _settings(retries=0),
+        None,
+        sleep=lambda _: None,
+        opener=FakeOpener([http_error(404, url=target)]),
+    )
+    with pytest.raises(ModelNotFoundError):
+        exact.get_endpoints("a/b")
+
+
+@pytest.mark.parametrize(
+    "length",
+    ["x", "-1", "", "10, 20", "+5"],
+)
+def test_invalid_or_contradictory_content_length_rejected(length: str) -> None:
+    payload = make_models_payload([make_model_entry("deepseek/a")])
+    body = json.dumps(payload).encode("utf-8")
+    opener = FakeOpener(
+        [
+            FakeResponse(
+                body,
+                headers={"Content-Type": "application/json", "Content-Length": length},
+            )
+        ]
+    )
+    client = OpenRouterClient(_settings(retries=0), None, sleep=lambda _: None, opener=opener)
+    with pytest.raises(IncompleteResponseError):
+        client.get_models()
+
+
+@pytest.mark.parametrize("include_length", [False, True])
+def test_missing_or_matching_content_length_is_accepted(include_length: bool) -> None:
+    payload = make_models_payload([make_model_entry("deepseek/a")])
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if include_length:
+        headers["Content-Length"] = str(len(body))
+    client = OpenRouterClient(
+        _settings(retries=0, base=0.0),
+        None,
+        sleep=lambda _: None,
+        opener=FakeOpener([FakeResponse(body, headers=headers)]),
+    )
+    assert client.get_models().source == "network"
+
+
+def test_duplicate_json_keys_rejected_and_not_cached(tmp_path: Path) -> None:
+    cache, clock = _cache(tmp_path)
+    payload = _endpoints_payload("a/b", make_endpoint())
+    valid = json.dumps(payload)
+    duplicate = valid[:-1] + ', "data": ' + json.dumps(payload["data"]) + "}"
+    client = OpenRouterClient(
+        _settings(retries=0),
+        cache,
+        now=lambda: clock[0],
+        sleep=lambda _: None,
+        opener=FakeOpener([FakeResponse(duplicate)]),
+    )
+    with pytest.raises(IncompleteResponseError):
+        client.get_endpoints("a/b")
+    assert cache.stats()["entries"] == 0
+
+
+def test_cache_rejects_duplicate_json_keys(tmp_path: Path) -> None:
+    import hashlib
+
+    cache, _clock = _cache(tmp_path)
+    cache.directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(b"models").hexdigest()
+    payload = make_models_payload([make_model_entry("a/b")])
+    text = (
+        '{"schema": 1, "key": "models", "fetched_at": 1000.0, "data": {"models": []}, '
+        '"data": ' + json.dumps(payload) + "}"
+    )
+    (cache.directory / f"{digest}.json").write_text(text, encoding="utf-8")
+    assert cache.get("models") is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("supported_parameters", False),
+        ("context_length", "128000"),
+        ("quantization", 123),
+        ("status", True),
+        ("service_tier", 5),
+        ("discount", "garbage"),
+    ],
+)
+def test_normalized_endpoint_cache_types_are_validated(field: str, value: object) -> None:
+    normalized = normalize_endpoints_payload(_endpoints_payload("a/b", make_endpoint()), "a/b")
+    normalized["endpoints"][0][field] = value
+    with pytest.raises(IncompleteResponseError):
+        endpoints_from_normalized(normalized)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("supported_parameters", False),
+        ("supported_parameters", ["tools", 1]),
+        ("context_length", "128000"),
+    ],
+)
+def test_normalized_model_cache_types_are_validated(field: str, value: object) -> None:
+    normalized = normalize_models_payload(make_models_payload([make_model_entry("a/b")]))
+    normalized["models"][0][field] = value
+    with pytest.raises(IncompleteResponseError):
+        models_from_normalized(normalized)
+
+
+def test_whitespace_supported_parameter_is_marked_invalid() -> None:
+    endpoint = make_endpoint("p/fp8", "P", supported_parameters=[" "])
+    normalized = normalize_endpoints_payload(_endpoints_payload("a/b", endpoint), "a/b")
+    assert any(
+        item["field"] == "supported_parameters" and item["reason"] == "invalid"
+        for item in normalized["incomplete_fields"]
+    )
+    models = normalize_models_payload(
+        make_models_payload(
+            [
+                {
+                    "id": "a/b",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "supported_parameters": [" "],
+                }
+            ]
+        )
+    )
+    assert any(
+        item["field"] == "supported_parameters" and item["reason"] == "invalid"
+        for item in models["incomplete_fields"]
+    )
+
+
+def test_old_cache_without_markers_reports_ambiguous_fields(tmp_path: Path) -> None:
+    cache, clock = _cache(tmp_path)
+    normalized = normalize_endpoints_payload(
+        _endpoints_payload("a/b", make_endpoint("p/fp8", "P", supported_parameters=[])),
+        "a/b",
+    )
+    normalized.pop("incomplete_fields")
+    assert cache.set("endpoints:a/b", normalized) is True
+    old_models = normalize_models_payload(make_models_payload([make_model_entry("a/b")]))
+    old_models["models"][0].pop("reasoning", None)
+    old_models.pop("incomplete_fields")
+    assert cache.set("models", old_models) is True
+    client = OpenRouterClient(
+        _settings(ttl=3600), cache, offline=True, now=lambda: clock[0], opener=FakeOpener([])
+    )
+    result = client.get_endpoints("a/b")
+    assert any(
+        issue.field == "supported_parameters" and issue.model_id == "a/b"
+        for issue in result.metadata_issues
+    )
+    models = client.get_models()
+    assert any(
+        issue.field == "reasoning" and issue.model_id == "a/b" for issue in models.metadata_issues
+    )

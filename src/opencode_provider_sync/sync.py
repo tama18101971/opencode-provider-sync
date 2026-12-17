@@ -27,7 +27,6 @@ from .api import (
 from .backup import BackupManager
 from .config import SCHEMA_URL, ConfigDocument, VariantItemInfo
 from .errors import (
-    ApiError,
     ConfigError,
     EmptyEndpointsError,
     LockError,
@@ -498,7 +497,8 @@ def _select_models(
     allow_stale: bool,
     warnings: list[str],
     get_catalog: Callable[[], FetchResult[Any]] | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    protected: dict[str, tuple[str, str]] = {}
     refs = services.configured_models(doc)
     for ref in refs:
         if ref.origin == "legacy":
@@ -577,12 +577,16 @@ def _select_models(
             models_result: FetchResult[Any] = get_catalog()
         else:
             models_result = client.get_models(allow_stale=allow_stale)
-        if options.refresh and models_result.fallback_reason is not None:
-            raise ApiError(
-                f"OpenRouter model metadata request failed ({models_result.fallback_reason}); "
-                "refresh is not safe"
-            )
         free_ids = {model.id for model in models_result.data if model.is_free}
+        if models_result.fallback_reason is not None:
+            code = models_result.fallback_reason
+            for key, api_id in selected.items():
+                if api_id in free_ids:
+                    protected[key] = (
+                        f"OpenRouter model metadata request failed ({code}); using stale "
+                        "catalog is not safe for --free-only; existing variants kept",
+                        code,
+                    )
         dropped = [api for key, api in selected.items() if api not in free_ids]
         for key, api_id in list(selected.items()):
             if api_id not in free_ids:
@@ -592,7 +596,7 @@ def _select_models(
                 f"--free-only skipped {len(dropped)} non-free or unknown model(s): {', '.join(sorted(dropped)[:8])}"
                 + (" ..." if len(dropped) > 8 else "")
             )
-    return selected
+    return selected, protected
 
 
 def _is_auto_variant_id(variant_id: str) -> bool:
@@ -1810,7 +1814,7 @@ def _prepare_update_impl(
             raise catalog_state["error"]
         return cast(FetchResult[Any], catalog_state["result"])
 
-    selected = _select_models(
+    selected, selection_protected = _select_models(
         doc,
         settings,
         options,
@@ -1999,22 +2003,41 @@ def _prepare_update_impl(
         ):
             model_metadata_error = f"model {api_id!r} is not present in OpenRouter model metadata"
             model_metadata_reason = "incomplete_response"
-        plan = _plan_model(
-            model_key,
-            api_id,
-            outcome.status,
-            outcome.payload,
-            doc=doc,
-            state=state,
-            settings=effective,
-            options=options,
-            logger=_LOGGER,
-            model_reasoning=model_reasoning,
-            metadata_error=model_metadata_error,
-            reason_code=outcome.reason_code,
-            metadata_reason_code=model_metadata_reason,
-            model_metadata_issues=model_issues_by_id.get(api_id, ()),
-        )
+        if model_key in selection_protected:
+            protected_error, protected_code = selection_protected[model_key]
+            plan = _plan_model(
+                model_key,
+                api_id,
+                "failed",
+                protected_error,
+                doc=doc,
+                state=state,
+                settings=effective,
+                options=options,
+                logger=_LOGGER,
+                model_reasoning=model_reasoning,
+                metadata_error=model_metadata_error,
+                reason_code=protected_code,
+                metadata_reason_code=model_metadata_reason,
+                model_metadata_issues=model_issues_by_id.get(api_id, ()),
+            )
+        else:
+            plan = _plan_model(
+                model_key,
+                api_id,
+                outcome.status,
+                outcome.payload,
+                doc=doc,
+                state=state,
+                settings=effective,
+                options=options,
+                logger=_LOGGER,
+                model_reasoning=model_reasoning,
+                metadata_error=model_metadata_error,
+                reason_code=outcome.reason_code,
+                metadata_reason_code=model_metadata_reason,
+                model_metadata_issues=model_issues_by_id.get(api_id, ()),
+            )
         plans.append(plan)
         _emit_progress(progress, "plan", index, total_models, model_key=model_key)
 

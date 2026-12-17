@@ -98,6 +98,17 @@ adheres to [Semantic Versioning](https://semver.org/).
   skipped for the affected model with its state preserved, while reliable models continue.
   Confirmed endpoint disappearance (including tag reuse for the same id) remains allowed, and
   managed variants without a saved endpoint tag are never treated as confirmed removals.
+- Untrusted OpenRouter response and cache hardening: HTTP 404 is treated as model absence only when
+  the failing request URL matches the exact requested resource (foreign/redirected 404s are errors
+  and keep variants); invalid or contradictory `Content-Length` values and duplicate JSON object
+  keys are rejected (a missing length header remains valid); normalized endpoint/model cache entries
+  are strictly validated for IDs, types and significant fields before use, and legacy entries
+  without completeness markers report uncertain `supported_parameters`/`context_length`/
+  `quantization`/`reasoning` fields. Cache reads and stats also reject duplicate JSON keys.
+- Stale catalog fallback after a network error no longer authorizes `--free-only` changes to
+  dependent models (variants and ownership state are preserved), while explicit offline stale
+  snapshots retain their existing behavior; a foreign 404 or damaged response for one model keeps
+  that model unchanged without blocking independent models. Confirmed exact 404 removal remains.
 - Endpoint normalization now preserves cache-write tariffs: `input_cache_read`,
   `input_cache_write` and `input_cache_write_1h` become effective `cache_read_price`,
   `cache_write_price` and `cache_write_1h_price` (discount applied once; missing/invalid values

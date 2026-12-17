@@ -19,13 +19,18 @@ from conftest import (
     http_error,
     make_endpoint,
     make_endpoints,
+    make_model_entry,
     make_model_info,
     make_models_payload,
 )
 from opencode_provider_sync.api import (
+    MetadataIssue,
     OpenRouterClient,
     endpoints_from_normalized,
+    endpoints_url,
+    models_url,
     normalize_endpoints_payload,
+    normalize_models_payload,
 )
 from opencode_provider_sync.cache import ApiCache
 from opencode_provider_sync.config import ConfigDocument
@@ -358,7 +363,9 @@ def test_old_cache_without_write_tariffs_still_reads_read_price(tmp_path: Path) 
 
     models = client.get_models()
     assert models.source == "cache-fresh"
-    assert models.metadata_issues == ()
+    assert models.metadata_issues == (
+        MetadataIssue(field="reasoning", model_id="a/b", reason="legacy_cache"),
+    )
     assert models.data[0].id == "a/b"
 
     # Corrupted new-format cache values are rejected instead of being guessed.
@@ -470,7 +477,7 @@ def test_e2_404_endpoint_is_authoritative_and_never_falls_back_to_stale(
         settings,
         cache,
         now=lambda: clock[0],
-        opener=FakeOpener([http_error(404)]),
+        opener=FakeOpener([http_error(404, url=endpoints_url("a/b"))]),
     )
     with pytest.raises(ModelNotFoundError):
         client.get_endpoints("a/b", allow_stale=True)
@@ -1028,6 +1035,295 @@ def test_e6_empty_response_does_not_fall_back_to_stale(
     entry_after = cache.get(f"endpoints:{MODEL}")
     assert entry_after is not None and entry_before is not None
     assert entry_after.fetched_at == entry_before.fetched_at
+
+
+# --------------------------------------------------------------------------- #
+# R3 · untrusted OpenRouter responses and cache
+# --------------------------------------------------------------------------- #
+def _raw_two_endpoints(model: str = MODEL) -> dict[str, Any]:
+    return _payload(
+        model,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+        make_endpoint("together/fp8", "Together", prompt="0.000002", completion="0.000001"),
+    )
+
+
+def _assert_state_model_unchanged(
+    isolated_env: IsolatedEnv, target: Path, model: str, before: dict[str, Any]
+) -> None:
+    state_after = StateStore(isolated_env.paths, target).load()[0]
+    assert state_after.models[model].to_json() == before
+
+
+def test_r3_foreign_404_preserves_variants_and_state(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    config_before = target.read_bytes()
+    state_before = _state_file(isolated_env, target).read_bytes()
+    model_state_before = StateStore(isolated_env.paths, target).load()[0].models[MODEL].to_json()
+    settings = _settings(retries=0)
+    client = _real_client(
+        isolated_env,
+        settings,
+        [1000.0],
+        FakeOpener([http_error(404, url=models_url())]),
+    )
+    result = _run(isolated_env, target, client, settings=settings)
+    assert result.exit_code == 1
+    assert any("404" in failure for failure in result.failures)
+    assert target.read_bytes() == config_before
+    assert _state_file(isolated_env, target).read_bytes() == state_before
+    _assert_state_model_unchanged(isolated_env, target, MODEL, model_state_before)
+
+
+@pytest.mark.parametrize("kind", ["invalid_length", "duplicate_keys"])
+def test_r3_damaged_http_response_preserves_variants_and_state(
+    isolated_env: IsolatedEnv,
+    kind: str,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    config_before = target.read_bytes()
+    state_before = _state_file(isolated_env, target).read_bytes()
+    model_state_before = StateStore(isolated_env.paths, target).load()[0].models[MODEL].to_json()
+    only_venice = _payload(
+        MODEL,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+    )
+    if kind == "invalid_length":
+        response = FakeResponse(
+            json.dumps(only_venice),
+            headers={"Content-Type": "application/json", "Content-Length": "x"},
+        )
+    else:
+        both_text = json.dumps(_raw_two_endpoints())
+        duplicate = both_text[:-1] + ', "data": ' + json.dumps(only_venice["data"]) + "}"
+        response = FakeResponse(duplicate)
+    settings = _settings(retries=0)
+    client = _real_client(isolated_env, settings, [1000.0], FakeOpener([response]))
+    result = _run(isolated_env, target, client, settings=settings)
+    assert result.exit_code == 1
+    assert result.failures
+    assert target.read_bytes() == config_before
+    assert _state_file(isolated_env, target).read_bytes() == state_before
+    _assert_state_model_unchanged(isolated_env, target, MODEL, model_state_before)
+    assert (
+        ApiCache(
+            isolated_env.paths.cache_dir,
+            ttl_seconds=3600,
+            now_fn=lambda: 1000.0,
+        ).stats()["entries"]
+        == 0
+    )
+
+
+def test_r3_whitespace_supported_parameters_preserve_variants_and_state(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    config_before = target.read_bytes()
+    state_before = _state_file(isolated_env, target).read_bytes()
+    model_state_before = StateStore(isolated_env.paths, target).load()[0].models[MODEL].to_json()
+    damaged = _payload(
+        MODEL,
+        make_endpoint(
+            "venice/fp8",
+            "Venice",
+            prompt="0.000001",
+            completion="0.000002",
+            supported_parameters=["tools"],
+        ),
+        make_endpoint(
+            "together/fp8",
+            "Together",
+            prompt="0.000002",
+            completion="0.000001",
+            supported_parameters=[" "],
+        ),
+    )
+    settings = replace(_settings(retries=0), filters=Filters(require_tools=True))
+    client = _real_client(isolated_env, settings, [1000.0], FakeOpener([FakeResponse(damaged)]))
+    result = _run(isolated_env, target, client, settings=settings)
+    assert result.exit_code == 1
+    assert any("incomplete" in failure for failure in result.failures)
+    assert target.read_bytes() == config_before
+    assert _state_file(isolated_env, target).read_bytes() == state_before
+    _assert_state_model_unchanged(isolated_env, target, MODEL, model_state_before)
+
+
+@pytest.mark.parametrize("kind", ["wrong_type", "legacy_empty"])
+def test_r3_legacy_or_suspicious_cache_preserves_variants_and_state(
+    isolated_env: IsolatedEnv,
+    kind: str,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    config_before = target.read_bytes()
+    state_before = _state_file(isolated_env, target).read_bytes()
+    model_state_before = StateStore(isolated_env.paths, target).load()[0].models[MODEL].to_json()
+    clock = [1000.0]
+    cache = ApiCache(
+        isolated_env.paths.cache_dir,
+        ttl_seconds=3600,
+        now_fn=lambda: clock[0],
+    )
+    normalized = normalize_endpoints_payload(_raw_two_endpoints(), MODEL)
+    if kind == "wrong_type":
+        normalized["endpoints"][1]["supported_parameters"] = False
+    else:
+        normalized.pop("incomplete_fields")
+        normalized["endpoints"][1]["supported_parameters"] = []
+    assert cache.set(f"endpoints:{MODEL}", normalized) is True
+    settings = replace(_settings(ttl=3600), filters=Filters(require_tools=True))
+    client = _real_client(isolated_env, settings, clock, FakeOpener([]), offline=True)
+    result = _run(isolated_env, target, client, settings=settings)
+    assert result.exit_code == 1
+    assert result.failures
+    assert target.read_bytes() == config_before
+    assert _state_file(isolated_env, target).read_bytes() == state_before
+    _assert_state_model_unchanged(isolated_env, target, MODEL, model_state_before)
+
+
+def test_r3_catalog_fallback_protects_free_only_variants_and_state(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    config_before = target.read_bytes()
+    state_before = _state_file(isolated_env, target).read_bytes()
+    model_state_before = StateStore(isolated_env.paths, target).load()[0].models[MODEL].to_json()
+    clock = [1000.0]
+    cache = ApiCache(
+        isolated_env.paths.cache_dir,
+        ttl_seconds=3600,
+        now_fn=lambda: clock[0],
+    )
+    catalog = normalize_models_payload(
+        make_models_payload([make_model_entry(MODEL, prompt="0", completion="0")])
+    )
+    assert cache.set("models", catalog) is True
+    clock[0] = 5000.0
+    settings = _settings(retries=0, ttl=3600)
+    only_venice = _payload(
+        MODEL,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+    )
+    client = OpenRouterClient(
+        settings,
+        cache,
+        now=lambda: clock[0],
+        sleep=lambda _seconds: None,
+        opener=FakeOpener([http_error(503), FakeResponse(only_venice)]),
+    )
+    result = _run(
+        isolated_env,
+        target,
+        client,
+        settings=settings,
+        options=UpdateOptions(free_only=True, allow_stale_cache=True),
+    )
+    assert result.exit_code == 1
+    assert any("http_error" in failure for failure in result.failures)
+    assert target.read_bytes() == config_before
+    assert _state_file(isolated_env, target).read_bytes() == state_before
+    _assert_state_model_unchanged(isolated_env, target, MODEL, model_state_before)
+
+
+def test_r3_explicit_offline_stale_catalog_still_allows_update(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    clock = [1000.0]
+    cache = ApiCache(
+        isolated_env.paths.cache_dir,
+        ttl_seconds=3600,
+        now_fn=lambda: clock[0],
+    )
+    catalog = normalize_models_payload(
+        make_models_payload([make_model_entry(MODEL, prompt="0", completion="0")])
+    )
+    assert cache.set("models", catalog) is True
+    only_venice = _payload(
+        MODEL,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+    )
+    assert cache.set(
+        f"endpoints:{MODEL}",
+        normalize_endpoints_payload(only_venice, MODEL),
+    )
+    clock[0] = 5000.0
+    settings = replace(_settings(ttl=3600), min_providers=1)
+    client = _real_client(
+        isolated_env, settings, clock, FakeOpener([]), offline=True, no_cache=False
+    )
+    result = _run(
+        isolated_env,
+        target,
+        client,
+        settings=settings,
+        options=UpdateOptions(free_only=True, allow_stale_cache=True),
+    )
+    assert result.exit_code == 0
+    assert result.applied is True
+    assert "Provider: Together" not in [v["id"] for v in _variants(target)]
+    state, _ = StateStore(isolated_env.paths, target).load()
+    assert "Provider: Together" not in state.models[MODEL].variants
+
+
+def test_r3_foreign_404_does_not_block_independent_model(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _write(target, _config_text([MODEL, MODEL2]))
+    initial = {MODEL: _two_endpoints(MODEL), MODEL2: _two_endpoints(MODEL2)}
+    assert _run(isolated_env, target, FakeClient(initial)).exit_code == 0
+    model_before = copy.deepcopy(_variants(target, MODEL))
+    state_before = StateStore(isolated_env.paths, target).load()[0].models[MODEL].to_json()
+    updated_model2 = _payload(
+        MODEL2,
+        make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+        make_endpoint("together/fp8", "Together", prompt="0.000002", completion="0.000001"),
+        make_endpoint("cheap/fp8", "Cheap", prompt="0.0000001", completion="0.0000001"),
+    )
+    settings = _settings(retries=0)
+    settings = replace(settings, network=replace(settings.network, max_concurrency=1))
+    client = _real_client(
+        isolated_env,
+        settings,
+        [1000.0],
+        FakeOpener([http_error(404, url=models_url()), FakeResponse(updated_model2)]),
+    )
+    result = _run(isolated_env, target, client, settings=settings)
+    assert result.exit_code == 1
+    assert _variants(target, MODEL) == model_before
+    _assert_state_model_unchanged(isolated_env, target, MODEL, state_before)
+    assert "Provider: Cheap" in [v["id"] for v in _variants(target, MODEL2)]
+    state_after = StateStore(isolated_env.paths, target).load()[0]
+    assert "Provider: Cheap" in state_after.models[MODEL2].variants
+
+
+def test_r3_confirmed_404_still_removes_owned_variants_and_state(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "opencode.jsonc"
+    _prime_target(isolated_env, target)
+    settings = _settings(retries=0)
+    client = _real_client(
+        isolated_env,
+        settings,
+        [1000.0],
+        FakeOpener([http_error(404, url=endpoints_url(MODEL))]),
+    )
+    result = _run(isolated_env, target, client, settings=settings)
+    assert result.exit_code == 0
+    assert result.applied is True
+    assert _variants(target) == []
+    state, _ = StateStore(isolated_env.paths, target).load()
+    assert MODEL not in state.models
 
 
 # --------------------------------------------------------------------------- #

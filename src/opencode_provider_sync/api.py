@@ -158,6 +158,71 @@ def build_default_opener() -> urllib.request.OpenerDirector:
     )
 
 
+def _same_resource_url(requested_url: str, actual_url: str | None) -> bool:
+    if not isinstance(actual_url, str) or not actual_url:
+        return False
+    requested = urllib.parse.urlsplit(requested_url)
+    actual = urllib.parse.urlsplit(actual_url)
+    if actual.username or actual.password:
+        return False
+
+    def identity(parsed: urllib.parse.SplitResult) -> tuple[str, str, str, str, str] | None:
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        if scheme != "https" or host != ALLOWED_HOST:
+            return None
+        if port not in (None, 443):
+            return None
+        return (scheme, host, parsed.path, parsed.query, parsed.fragment)
+
+    req_id = identity(requested)
+    act_id = identity(actual)
+    return req_id is not None and req_id == act_id
+
+
+def _parse_content_length(headers: Any) -> int | None:
+    if headers is None:
+        return None
+    get_all = getattr(headers, "get_all", None)
+    values: list[Any]
+    if callable(get_all):
+        raw_values = get_all("Content-Length")
+        values = list(raw_values) if raw_values else []
+    else:
+        getter = getattr(headers, "get", None)
+        raw_value = getter("Content-Length") if callable(getter) else None
+        if raw_value is None:
+            return None
+        values = list(raw_value) if isinstance(raw_value, (list, tuple)) else [raw_value]
+    if not values:
+        return None
+    parsed: list[int] = []
+    for raw_value in values:
+        if not isinstance(raw_value, str):
+            raise IncompleteResponseError("OpenRouter returned an invalid Content-Length")
+        for piece in raw_value.split(","):
+            text = piece.strip()
+            if not text or not text.isascii() or not text.isdigit():
+                raise IncompleteResponseError("OpenRouter returned an invalid Content-Length")
+            parsed.append(int(text))
+    if not parsed or len(set(parsed)) != 1:
+        raise IncompleteResponseError("OpenRouter returned a contradictory Content-Length")
+    return parsed[0]
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def validate_model_id(model_id: str) -> str:
     """Validate an OpenRouter model id (``author/slug``) to safely place it in a URL path."""
     if not isinstance(model_id, str) or not model_id:
@@ -316,6 +381,80 @@ def _normalize_reasoning_raw(value: Any) -> dict[str, Any] | None:
     }
 
 
+def _legacy_metadata_issues(normalized: dict[str, Any], *, kind: str) -> tuple[MetadataIssue, ...]:
+    if "incomplete_fields" in normalized:
+        return ()
+    issues: list[MetadataIssue] = []
+    if kind == "models":
+        raw_items = normalized.get("models")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                model_id = item.get("id") if isinstance(item.get("id"), str) else None
+                if item.get("supported_parameters") == []:
+                    issues.append(
+                        MetadataIssue(
+                            field="supported_parameters",
+                            model_id=model_id,
+                            reason="legacy_cache",
+                        )
+                    )
+                if item.get("context_length") is None:
+                    issues.append(
+                        MetadataIssue(
+                            field="context_length",
+                            model_id=model_id,
+                            reason="legacy_cache",
+                        )
+                    )
+                if item.get("reasoning") is None:
+                    issues.append(
+                        MetadataIssue(
+                            field="reasoning",
+                            model_id=model_id,
+                            reason="legacy_cache",
+                        )
+                    )
+    else:
+        raw_items = normalized.get("endpoints")
+        raw_model_id = normalized.get("model_id")
+        model_id = raw_model_id if isinstance(raw_model_id, str) else None
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                tag = item.get("tag") if isinstance(item.get("tag"), str) else None
+                if item.get("supported_parameters") == []:
+                    issues.append(
+                        MetadataIssue(
+                            field="supported_parameters",
+                            tag=tag,
+                            model_id=model_id,
+                            reason="legacy_cache",
+                        )
+                    )
+                if item.get("context_length") is None:
+                    issues.append(
+                        MetadataIssue(
+                            field="context_length",
+                            tag=tag,
+                            model_id=model_id,
+                            reason="legacy_cache",
+                        )
+                    )
+                if item.get("quantization") is None:
+                    issues.append(
+                        MetadataIssue(
+                            field="quantization",
+                            tag=tag,
+                            model_id=model_id,
+                            reason="legacy_cache",
+                        )
+                    )
+    return tuple(issues)
+
+
 def metadata_issues_from_normalized(normalized: Any) -> tuple[MetadataIssue, ...]:
     """Read and validate incompleteness markers stored with normalized cache data."""
     if not isinstance(normalized, dict):
@@ -435,7 +574,9 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
             supported = []
             add_issue(model_id, "supported_parameters", "invalid")
         else:
-            supported = [param for param in raw_supported if isinstance(param, str)]
+            supported = [
+                param for param in raw_supported if isinstance(param, str) and param.strip()
+            ]
             if len(supported) != len(raw_supported):
                 add_issue(model_id, "supported_parameters", "invalid")
         raw_reasoning = item.get("reasoning")
@@ -458,6 +599,26 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
     return {"models": models, "incomplete_fields": issues}
 
 
+def _normalized_optional_int(item: dict[str, Any], key: str, *, minimum: int = 0) -> int | None:
+    value = item.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise IncompleteResponseError(f"Normalized entry has invalid {key}")
+    return value
+
+
+def _normalized_supported_parameters(item: dict[str, Any]) -> tuple[str, ...]:
+    if "supported_parameters" not in item:
+        raise IncompleteResponseError("Normalized entry lacks supported_parameters")
+    raw = item.get("supported_parameters")
+    if not isinstance(raw, list):
+        raise IncompleteResponseError("Normalized entry has invalid supported_parameters")
+    if any(not isinstance(param, str) or not param.strip() for param in raw):
+        raise IncompleteResponseError("Normalized entry has invalid supported_parameters")
+    return tuple(raw)
+
+
 def models_from_normalized(normalized: Any) -> list[ModelInfo]:
     if not isinstance(normalized, dict) or not isinstance(normalized.get("models"), list):
         raise IncompleteResponseError("Cached/normalized model list is malformed")
@@ -469,7 +630,12 @@ def models_from_normalized(normalized: Any) -> list[ModelInfo]:
             raise IncompleteResponseError("Normalized model entry is malformed")
         model_id = item.get("id")
         name = item.get("name")
-        if not isinstance(model_id, str) or not model_id or not isinstance(name, str):
+        if (
+            not isinstance(model_id, str)
+            or not model_id
+            or not model_id.strip()
+            or not isinstance(name, str)
+        ):
             raise IncompleteResponseError("Normalized model entry lacks id/name")
         if model_id in seen_ids:
             raise IncompleteResponseError("Normalized model list contains a duplicate id")
@@ -483,17 +649,12 @@ def models_from_normalized(normalized: Any) -> list[ModelInfo]:
             raw_completion is not None and completion is None
         ):
             raise IncompleteResponseError("Normalized model entry has invalid pricing")
-        supported_raw = item.get("supported_parameters")
-        supported = (
-            tuple(p for p in supported_raw if isinstance(p, str))
-            if isinstance(supported_raw, list)
-            else ()
-        )
+        supported = _normalized_supported_parameters(item)
         result.append(
             ModelInfo(
                 id=model_id,
                 name=name,
-                context_length=_int_or_none(item.get("context_length")),
+                context_length=_normalized_optional_int(item, "context_length"),
                 prompt_price=prompt,
                 completion_price=completion,
                 supported_parameters=supported,
@@ -593,7 +754,9 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
                 raise IncompleteResponseError(f"Endpoint #{index} has invalid supported_parameters")
             if any(not isinstance(param, str) for param in supported_raw):
                 raise IncompleteResponseError(f"Endpoint #{index} has invalid supported_parameters")
-            supported = list(supported_raw)
+            supported = [param for param in supported_raw if param.strip()]
+            if len(supported) != len(supported_raw):
+                add_issue(tag, "supported_parameters", "invalid")
         raw_context = item.get("context_length")
         context_length = _int_or_none(raw_context)
         if raw_context is None:
@@ -652,6 +815,10 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
 def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
     if not isinstance(normalized, dict) or not isinstance(normalized.get("endpoints"), list):
         raise IncompleteResponseError("Cached/normalized endpoints list is malformed")
+    if "model_id" in normalized and (
+        not isinstance(normalized.get("model_id"), str) or not normalized["model_id"].strip()
+    ):
+        raise IncompleteResponseError("Normalized endpoints have an invalid model_id")
     metadata_issues_from_normalized(normalized)
     result: list[ProviderEndpoint] = []
     seen: set[str] = set()
@@ -665,6 +832,25 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
             raise IncompleteResponseError(f"Normalized endpoint has invalid {key}")
         return parsed
 
+    def optional_cached_string(item: dict[str, Any], key: str) -> str | None:
+        raw = item.get(key)
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise IncompleteResponseError(f"Normalized endpoint has invalid {key}")
+        return raw
+
+    def optional_cached_uptime(item: dict[str, Any]) -> float | None:
+        raw = item.get("uptime_last_1d")
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise IncompleteResponseError("Normalized endpoint has invalid uptime_last_1d")
+        number = float(raw)
+        if number != number or number < 0 or number > 100:
+            raise IncompleteResponseError("Normalized endpoint has invalid uptime_last_1d")
+        return number
+
     for index, item in enumerate(normalized["endpoints"]):
         if not isinstance(item, dict):
             raise IncompleteResponseError(f"Normalized endpoint #{index} is malformed")
@@ -672,9 +858,9 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
         provider_name = item.get("provider_name")
         if (
             not isinstance(tag, str)
-            or not tag
+            or not tag.strip()
             or not isinstance(provider_name, str)
-            or not provider_name
+            or not provider_name.strip()
         ):
             raise IncompleteResponseError(f"Normalized endpoint #{index} lacks tag/provider_name")
         if tag in seen:
@@ -685,12 +871,9 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
         if input_price is None or output_price is None:
             raise IncompleteResponseError(f"Normalized endpoint #{index} has invalid pricing")
         discount = _parse_decimal(item.get("discount"))
-        supported_raw = item.get("supported_parameters")
-        supported = (
-            tuple(p for p in supported_raw if isinstance(p, str))
-            if isinstance(supported_raw, list)
-            else ()
-        )
+        if discount is None or discount > 1:
+            raise IncompleteResponseError(f"Normalized endpoint #{index} has invalid discount")
+        supported = _normalized_supported_parameters(item)
         result.append(
             ProviderEndpoint(
                 tag=tag,
@@ -699,18 +882,14 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
                 output_price=output_price,
                 request_price=optional_cached_price(item, "request_price", tag),
                 cache_read_price=optional_cached_price(item, "cache_read_price", tag),
-                discount=discount if discount is not None else Decimal(0),
-                context_length=_int_or_none(item.get("context_length")),
-                max_completion_tokens=_int_or_none(item.get("max_completion_tokens")),
-                quantization=item.get("quantization")
-                if isinstance(item.get("quantization"), str)
-                else None,
+                discount=discount,
+                context_length=_normalized_optional_int(item, "context_length"),
+                max_completion_tokens=_normalized_optional_int(item, "max_completion_tokens"),
+                quantization=optional_cached_string(item, "quantization"),
                 supported_parameters=supported,
-                status=_int_or_none(item.get("status"), minimum=-(10**9)),
-                service_tier=item.get("service_tier")
-                if isinstance(item.get("service_tier"), str)
-                else None,
-                uptime_last_1d=_uptime_or_none(item.get("uptime_last_1d")),
+                status=_normalized_optional_int(item, "status", minimum=-(10**9)),
+                service_tier=optional_cached_string(item, "service_tier"),
+                uptime_last_1d=optional_cached_uptime(item),
                 cache_write_price=optional_cached_price(item, "cache_write_price", tag),
                 cache_write_1h_price=optional_cached_price(item, "cache_write_1h_price", tag),
             )
@@ -758,6 +937,8 @@ class OpenRouterClient:
 
         def load_models(raw_normalized: Any) -> _Loaded[list[ModelInfo]]:
             issues = metadata_issues_from_normalized(raw_normalized)
+            if isinstance(raw_normalized, dict):
+                issues = issues + _legacy_metadata_issues(raw_normalized, kind="models")
             return _Loaded(models_from_normalized(raw_normalized), issues)
 
         if self.offline:
@@ -812,6 +993,8 @@ class OpenRouterClient:
                     f"Cached endpoints for {model_id} belong to a different model or are malformed"
                 )
             issues = metadata_issues_from_normalized(raw_normalized)
+            if isinstance(raw_normalized, dict):
+                issues = issues + _legacy_metadata_issues(raw_normalized, kind="endpoints")
             return _Loaded(endpoints_from_normalized(raw_normalized), issues)
 
         if self.offline:
@@ -925,7 +1108,7 @@ class OpenRouterClient:
                 response = self._http_get(url, max_bytes=max_bytes)
                 try:
                     text = response.body.decode("utf-8-sig")
-                    data = json.loads(text)
+                    data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
                 except (UnicodeDecodeError, ValueError):
                     raise _InvalidResponseError("OpenRouter returned invalid JSON") from None
                 if not isinstance(data, (dict, list)):
@@ -979,18 +1162,11 @@ class OpenRouterClient:
                 content_length: int | None = None
                 if headers is not None:
                     content_type = headers.get("Content-Type", "") or ""
-                    raw_length = headers.get("Content-Length")
-                    if raw_length is not None:
-                        try:
-                            content_length = int(raw_length)
-                        except (TypeError, ValueError):
-                            content_length = None
+                    content_length = _parse_content_length(headers)
                 if status != 200:
                     raise ApiError(
                         f"OpenRouter returned unexpected HTTP status {status}", status=status
                     )
-                if content_length is not None and content_length < 0:
-                    raise IncompleteResponseError("OpenRouter returned an invalid Content-Length")
                 if content_length is not None and content_length > max_bytes:
                     raise IncompleteResponseError("OpenRouter response exceeds size limit")
                 body = response.read(max_bytes + 1)
@@ -1027,7 +1203,7 @@ class OpenRouterClient:
                     exc.close()
                 except Exception:
                     pass
-            if status == 404:
+            if status == 404 and _same_resource_url(url, getattr(exc, "url", None)):
                 raise ModelNotFoundError(
                     "OpenRouter returned HTTP 404 (model not found)", status=404
                 ) from None

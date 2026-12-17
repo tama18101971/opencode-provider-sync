@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R2 completed per
+- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R3 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -165,6 +165,21 @@
 - [x] Tests: added regression coverage in `test_state.py`, `test_sync.py`, `test_services.py`,
   `test_write_races.py`; targeted suite 72 passed and related state/recovery/metadata/reasoning
   suites 101 passed (no full K run in R1; it is deferred to A32).
+
+### GUI 0.3.0 - Control point A · R3 untrusted OpenRouter responses and cache
+- [x] HTTP 404 is converted to model absence only when the failing URL exactly matches the requested
+  resource; foreign/redirected 404s remain API errors and preserve variants and ownership state.
+- [x] Invalid/contradictory `Content-Length` and duplicate JSON keys are rejected for network
+  responses and cache reads; missing `Content-Length` is still accepted. Normalized cache entries
+  strictly validate IDs, types and significant fields before use, and legacy entries without
+  completeness markers flag ambiguous supported parameters, context, quantization and reasoning.
+- [x] Stale catalog fallback after a network error protects dependent `--free-only` models in
+  addition to reasoning models, preserving variants/state while explicit offline stale snapshots
+  and independent model updates keep working; confirmed exact 404 removal is unchanged.
+- [x] Tests: new regression coverage in `test_api.py`, `test_metadata_safety.py` (and shared
+  `conftest.py` 404 URL fixture); targeted `test_api.py`/`test_metadata_safety.py` 126 passed;
+  combined related API/plan/sync/services/commit/reasoning/CLI/recovery suites 422 passed (no full
+  K run in R3; it is deferred to A32).
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
