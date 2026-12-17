@@ -17,7 +17,10 @@
   diff previews, legacy-state handling and confirmed recovery completion, and verified
   snapshot-bound backups with safe pair restore, separate state deduplication, guarded cleanup
   and explicit legacy ownership reset; F1 (A32 D1/D6) keeps the last restorable copy under
-  `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable).
+  `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable;
+  F2 (A32 D2/D4/D5) rejects impossible manual ownership, hides unverified preview ids and manifest
+  reasons; F3 (A32 D3/D7) protects the settings TOML path from service-file collisions and reports
+  last-target save failures as safe warnings on applied results).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -308,6 +311,35 @@
   name, tag and body is structurally indistinguishable and still grants ownership; manifest reason
   display is limited to the three known tool values, while unknown future values show a neutral
   placeholder without changing the manifest.
+
+### GUI 0.3.0 - Control point A · F3 TOML path protection and last-target warning
+- [x] Both A32 D3 scenarios reproduced before changes in an isolated profile: TOML settings stored
+  at `last_target_file` were replaced by JSON after update (exit 0), and empty valid TOML at the
+  target lock path became one NUL byte on Windows (exit 1). Both D7 scenarios (`StateError` and
+  `OSError` while saving `last_target` after a confirmed apply) produced `applied` with no warning
+  in `CommitResult`/`UpdateResult` or CLI output; new regressions were 31 failed, 3 passed before
+  changes.
+- [x] `logging_utils.py`/`cli.py`: `validate_target_path` checks both the configuration target and
+  the actual settings TOML path (standard or `--settings`) against the target configuration,
+  ownership state, last-target, target/backup lock files, recovery marker, configured log and
+  scheduled-update log/rotation slots before logging setup, rotation, lock acquisition or service
+  writes; existing normalization/realpath/`samefile`/`_paths_collide` and R5 protection are used.
+- [x] `state.py`/`recovery.py`/`sync.py`: `LastTargetStore.save` propagates failures, `_update_last_target`
+  compares normalized targets and returns a safe `last_target_failed` warning instead of swallowing
+  errors, `commit_pair` reports it in `CommitResult.issues` while keeping `applied`/exit 0, and
+  `run_update` propagates post-commit warnings to `UpdateResult.warnings`, lines and CLI output;
+  restore CLI emits the same warning through `_print_restore_issues`.
+- [x] Tests: added `tests/test_f3_guards.py` (34 tests) covering both A32 D3 scenarios, both roles
+  for all protected paths, Windows case/relative/equivalent/hardlink/symlink paths, CLI
+  update/backup/restore and programmatic update/prepare/commit/restore entry points, no writes before
+  refusal, positive custom TOML and no-TOML flows, and D7 StateError/OSError for update/restore plus
+  already-saved target and secret redaction. Targeted/adjacent runs: 216 passed and 159 passed;
+  ruff format/check, mypy and `git diff --check` clean; no full K run (deferred to A32 re-check), S09
+  not started.
+- [x] Residual risk: path-check-to-syscall race remains in R5 scope; a programmatic `create_copy`
+  called only with a `Settings` object and no settings file path cannot validate an unknown path;
+  ordinary CLI failure logs for unrelated scheduled log paths follow existing policy, while a
+  conflicting journal/lock is never opened.
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

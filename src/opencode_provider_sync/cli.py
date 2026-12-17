@@ -305,13 +305,17 @@ def _target_candidates(
     return target_candidates
 
 
+def _configured_settings_path(args: argparse.Namespace, paths: AppPaths) -> Path:
+    if getattr(args, "settings", None):
+        return Path(args.settings).expanduser()
+    return paths.settings_file
+
+
 def _protected_log_paths(
     args: argparse.Namespace, settings: Settings | None, paths: AppPaths
 ) -> list[Path]:
     protected: list[Path] = []
-    settings_path = (
-        Path(args.settings).expanduser() if getattr(args, "settings", None) else paths.settings_file
-    )
+    settings_path = _configured_settings_path(args, paths)
     protected.append(settings_path)
     protected.append(paths.last_target_file)
     for target in _target_candidates(args, settings, paths):
@@ -326,7 +330,7 @@ def _protected_log_paths(
 def _validate_target_candidates(
     args: argparse.Namespace, settings: Settings, paths: AppPaths
 ) -> None:
-    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+    settings_path = _configured_settings_path(args, paths)
     for target in _target_candidates(args, settings, paths):
         validate_target_path(target, paths, settings=settings, settings_path=settings_path)
 

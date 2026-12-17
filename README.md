@@ -794,6 +794,13 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
   state is never overwritten. Planning uses the measured config/state snapshot bytes, and alias key
   conflicts with a requested API model id are refused before any network request or write.
 - Transactional writes with lock, conflict check, verified backup, atomic replace and rollback.
+- Tool settings TOML (standard or `--settings`) and the target configuration are rejected before
+  opening conflicting logs, rotating logs, acquiring conflicting locks or changing service files
+  when either path collides (normalized/real paths, `samefile`) with the target, ownership state,
+  last-target file, target/backup lock, recovery marker, configured log or scheduled-update log and
+  its rotation slots. If saving the last-target selection fails after a confirmed update/restore,
+  the applied result and exit code stay successful and a safe warning is reported instead of hiding
+  the failure.
 - `--dry-run` writes nothing (no config, backups, state, cache or log file).
 - Secrets, `{env:...}`/`{file:...}` references and control characters are redacted from previews,
   errors, logs and diffs, including the persistent rotating `scheduled-update.log`. Diff projections

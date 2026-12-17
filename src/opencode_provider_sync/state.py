@@ -586,15 +586,11 @@ class LastTargetStore:
         return None
 
     def save(self, target: str | os.PathLike[str]) -> None:
-        try:
-            _atomic_write_json(
-                self.path,
-                {"schema": 1, "target": os.path.abspath(os.path.expanduser(os.fspath(target)))},
-                private=True,
-            )
-        except StateError:
-            # Remembering the last target is a convenience, not critical.
-            return
+        _atomic_write_json(
+            self.path,
+            {"schema": 1, "target": os.path.abspath(os.path.expanduser(os.fspath(target)))},
+            private=True,
+        )
 
 
 class FileLock:

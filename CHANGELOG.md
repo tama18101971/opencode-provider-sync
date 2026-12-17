@@ -191,10 +191,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   `{env:...}`/`{file:...}` references, tokens and control characters; API transport errors omit
   response content, and damaged or foreign backup manifests expose only validated fields or a safe
   reason code.
-- Configuration targets are rejected before any write or scheduled-log rotation when they collide
-  (normalized paths, real paths and `samefile`) with the tool settings, ownership state, last-target
-  file, target lock, recovery marker, configured log, or scheduled-update log and its rotation
-  files; the same check runs in CLI loading and in update/restore/commit entry points.
+- Configuration targets and the actual tool settings TOML path (standard or `--settings`) are
+  rejected before any lock, log write/rotation, service-file change or configuration/state write
+  when either role collides (normalized paths, real paths and `samefile`) with the other role, the
+  target configuration, ownership state, last-target file, target or backup-directory lock,
+  recovery marker, configured log, or scheduled-update log and its rotation files; the same check
+  runs in CLI loading and in update/backup/restore/commit entry points.
+- If remembering the last target fails after a confirmed update or restore, the successful
+  `applied` result, exit code and config/state pair are preserved and a safe `last_target_failed`
+  warning is exposed in `CommitResult.issues`/`UpdateResult.warnings` and CLI output without
+  revealing exception text; no warning is emitted when the saved target already matches.
 - Pair rollback now requires a confirmed replacement by the current commit and an unchanged
   expected config/state pair re-checked before every rollback attempt; external writes matching
   expected new bytes before replacement, external new targets, unknown replace outcomes and

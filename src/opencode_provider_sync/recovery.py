@@ -1313,13 +1313,24 @@ def _clear_marker_best_effort(path: Path) -> list[Issue]:
     return []
 
 
-def _update_last_target(paths: AppPaths, target: Path) -> None:
+def _update_last_target(paths: AppPaths, target: Path) -> list[Issue]:
+    last_store = LastTargetStore(paths)
     try:
-        last_store = LastTargetStore(paths)
-        if last_store.load() != str(target):
-            last_store.save(target)
-    except Exception:  # pragma: no cover - convenience only
-        return
+        saved = last_store.load()
+        if saved is not None and normalize_target_path(saved) == normalize_target_path(target):
+            return []
+        last_store.save(target)
+    except Exception:
+        return [
+            _issue(
+                "last_target_failed",
+                "warning",
+                "Could not remember the last target; future runs may need to select the "
+                "configuration explicitly.",
+                field="state",
+            )
+        ]
+    return []
 
 
 def _backup_verified(
@@ -1691,7 +1702,7 @@ def commit_pair(
             if (marker_needed or preserve_marker)
             else []
         )
-        _update_last_target(paths, target_path)
+        warnings.extend(_update_last_target(paths, target_path))
         if not defer_prune and backup_name is not None:
             if marker_file.exists():
                 warnings.append(

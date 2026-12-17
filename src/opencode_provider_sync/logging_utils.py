@@ -503,15 +503,25 @@ def validate_target_path(
     target_path = Path(target)
     state_path = paths.state_file_for_target(target_path)
     marker = state_path.with_name(state_path.stem + ".recovery.json")
-    protected: list[tuple[Path, str]] = [
-        (paths.settings_file, "tool settings file"),
+    backup_dir = (
+        settings.resolved_backup_dir(paths.backups_dir_for_target(target_path))
+        if settings is not None
+        else paths.backups_dir_for_target(target_path)
+    )
+    service_files: list[tuple[Path, str]] = [
         (paths.last_target_file, "last-target state file"),
         (state_path, "ownership state file"),
         (paths.lock_file_for_target(target_path), "target lock file"),
+        (paths.lock_file_for_target(backup_dir), "backup lock file"),
         (marker, "recovery marker file"),
     ]
-    if settings_path is not None:
-        protected.insert(0, (Path(settings_path), "tool settings file"))
+    settings_file = Path(settings_path) if settings_path is not None else None
+    protected: list[tuple[Path, str]] = [
+        (paths.settings_file, "tool settings file"),
+        *service_files,
+    ]
+    if settings_file is not None:
+        protected.insert(0, (settings_file, "tool settings file"))
     for protected_path, label in protected:
         if _paths_collide(target_path, protected_path):
             raise SettingsError(f"Configuration path must not point to the {label}")
@@ -523,10 +533,19 @@ def validate_target_path(
         raise SettingsError(
             "Configuration path must not point to the scheduled update log or its rotation files"
         )
-    if settings is not None:
-        log_file = settings.resolved_log_file()
-        if log_file is not None and _paths_collide(target_path, log_file):
-            raise SettingsError("Configuration path must not point to the configured logging file")
+    log_file = settings.resolved_log_file() if settings is not None else None
+    if log_file is not None and _paths_collide(target_path, log_file):
+        raise SettingsError("Configuration path must not point to the configured logging file")
+    if settings_file is not None:
+        for protected_path, label in [(target_path, "configuration target"), *service_files]:
+            if _paths_collide(settings_file, protected_path):
+                raise SettingsError(f"Settings file must not point to the {label}")
+        if is_scheduled_log_or_rotation(settings_file, paths):
+            raise SettingsError(
+                "Settings file must not point to the scheduled update log or its rotation files"
+            )
+        if log_file is not None and _paths_collide(settings_file, log_file):
+            raise SettingsError("Settings file must not point to the configured logging file")
 
 
 def validate_log_path(log_path: Path, protected_paths: Iterable[Path | None]) -> None:

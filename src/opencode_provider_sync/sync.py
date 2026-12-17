@@ -2761,6 +2761,17 @@ def _run_update_locked(
     result.status = "partial" if result.failures else "applied"
     result.lines.append(safe_display_text(f"Updated {target}"))
     print_fn(safe_display_text(result.lines[-1]))
+    commit_pair_issues = commit.issues[len(prepared.preview.issues) :]
+    for issue in commit_pair_issues:
+        if issue.severity != "warning":
+            continue
+        warning = safe_display_text(issue.message)
+        if not warning or warning in result.warnings:
+            continue
+        result.warnings.append(warning)
+        log.warning(warning)
+        result.lines.append(f"Warning: {warning}")
+        print_fn(safe_display_text(result.lines[-1]))
     if result.failures:
         result.exit_code = 1
         for failure in result.failures:
