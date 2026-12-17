@@ -33,7 +33,8 @@ from .logging_utils import (
     safe_display_text,
     scheduled_log_path,
     setup_logging,
-    validate_log_path,
+    validate_scheduled_log_paths,
+    validate_target_path,
     write_scheduled_log_result,
     write_scheduled_log_start,
 )
@@ -278,14 +279,9 @@ def _emit(args: argparse.Namespace) -> Any:
     return print
 
 
-def _protected_log_paths(
+def _target_candidates(
     args: argparse.Namespace, settings: Settings | None, paths: AppPaths
 ) -> list[Path]:
-    protected: list[Path] = []
-    settings_path = (
-        Path(args.settings).expanduser() if getattr(args, "settings", None) else paths.settings_file
-    )
-    protected.append(settings_path)
     target_candidates: list[Path] = []
     if getattr(args, "config", None):
         target_candidates.append(Path(args.config).expanduser())
@@ -306,18 +302,40 @@ def _protected_log_paths(
             if not saved.is_absolute():
                 saved = discovery.cwd / saved
             target_candidates.append(saved)
-    for target in target_candidates:
+    return target_candidates
+
+
+def _protected_log_paths(
+    args: argparse.Namespace, settings: Settings | None, paths: AppPaths
+) -> list[Path]:
+    protected: list[Path] = []
+    settings_path = (
+        Path(args.settings).expanduser() if getattr(args, "settings", None) else paths.settings_file
+    )
+    protected.append(settings_path)
+    protected.append(paths.last_target_file)
+    for target in _target_candidates(args, settings, paths):
         protected.append(target)
-        protected.append(paths.state_file_for_target(target))
+        state_path = paths.state_file_for_target(target)
+        protected.append(state_path)
+        protected.append(state_path.with_name(state_path.stem + ".recovery.json"))
         protected.append(paths.lock_file_for_target(target))
     return protected
+
+
+def _validate_target_candidates(
+    args: argparse.Namespace, settings: Settings, paths: AppPaths
+) -> None:
+    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+    for target in _target_candidates(args, settings, paths):
+        validate_target_path(target, paths, settings=settings, settings_path=settings_path)
 
 
 def _scheduled_log_is_safe(
     args: argparse.Namespace, settings: Settings | None, paths: AppPaths
 ) -> bool:
     try:
-        validate_log_path(scheduled_log_path(paths), _protected_log_paths(args, settings, paths))
+        validate_scheduled_log_paths(paths, _protected_log_paths(args, settings, paths))
     except ToolError:
         return False
     return True
@@ -326,9 +344,10 @@ def _scheduled_log_is_safe(
 def _load(args: argparse.Namespace, paths: AppPaths) -> tuple[Settings, logging.Logger]:
     settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
     settings = load_settings(settings_path, paths=paths, explicit=settings_path is not None)
+    _validate_target_candidates(args, settings, paths)
     protected = _protected_log_paths(args, settings, paths)
     if not getattr(args, "dry_run", False):
-        validate_log_path(scheduled_log_path(paths), protected)
+        validate_scheduled_log_paths(paths, protected)
     logger = setup_logging(
         settings,
         verbose=getattr(args, "verbose", False),
@@ -359,9 +378,10 @@ def _load_update_settings(
             raise SettingsError(f"Cannot read settings file {settings_path}: {exc}") from None
         version = FileVersion.from_bytes(settings_path, raw, exists=True)
         settings = parse_settings_bytes(raw, base_dir=settings_path.parent, source=settings_path)
+    _validate_target_candidates(args, settings, paths)
     protected = _protected_log_paths(args, settings, paths)
     if not getattr(args, "dry_run", False):
-        validate_log_path(scheduled_log_path(paths), protected)
+        validate_scheduled_log_paths(paths, protected)
     logger = setup_logging(
         settings,
         verbose=getattr(args, "verbose", False),
@@ -985,18 +1005,21 @@ def cmd_update(args: argparse.Namespace) -> int:
     started_monotonic = time.monotonic()
     dry_run = bool(args.dry_run)
     settings: Settings | None = None
+    protected: list[Path] = []
     try:
         settings, logger, settings_path, explicit_settings, settings_version = (
             _load_update_settings(args, paths)
         )
         settings = _apply_common_overrides(settings, args)
         settings_overrides = _common_overrides(args)
+        protected = _protected_log_paths(args, settings, paths)
         if not dry_run:
             write_scheduled_log_start(
                 paths,
                 settings=settings,
                 started_at=started_at,
                 version=__version__,
+                protected_paths=protected,
             )
         target, source, _discovery = _select_target(args, settings, paths, allow_prompt=True)
         options = UpdateOptions(
@@ -1046,26 +1069,36 @@ def cmd_update(args: argparse.Namespace) -> int:
             warnings = list(result.warnings) + [
                 f"Conflict: {conflict}" for conflict in result.conflicts
             ]
-            write_scheduled_log_result(
-                paths,
-                settings=settings,
-                started_at=started_at,
-                finished_at=finished_at,
-                duration_seconds=duration,
-                version=__version__,
-                exit_code=result.exit_code,
-                result=status,
-                models_processed=result.models_processed,
-                variants_added=result.variants_added,
-                variants_changed=result.variants_updated,
-                variants_removed=result.variants_removed,
-                no_changes=status == "no_changes",
-                message=message,
-                cache_info=_format_cache_sources(result.cache_sources),
-                warnings=warnings,
-                errors=list(result.failures),
-                target=str(target),
-            )
+            try:
+                logged = write_scheduled_log_result(
+                    paths,
+                    settings=settings,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_seconds=duration,
+                    version=__version__,
+                    exit_code=result.exit_code,
+                    result=status,
+                    models_processed=result.models_processed,
+                    variants_added=result.variants_added,
+                    variants_changed=result.variants_updated,
+                    variants_removed=result.variants_removed,
+                    no_changes=status == "no_changes",
+                    message=message,
+                    cache_info=_format_cache_sources(result.cache_sources),
+                    warnings=warnings,
+                    errors=list(result.failures),
+                    target=str(target),
+                    protected_paths=protected,
+                )
+                if result.applied and not logged:
+                    raise OSError("scheduled update log could not be written")
+            except Exception as exc:
+                if not result.applied:
+                    raise
+                warning = safe_display_text(f"Scheduled log maintenance failed after update: {exc}")
+                result.warnings.append(warning)
+                print(f"Warning: {warning}", file=sys.stderr)
         return int(result.exit_code)
     except KeyboardInterrupt:
         if not dry_run:

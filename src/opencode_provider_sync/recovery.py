@@ -27,6 +27,7 @@ from .logging_utils import (
     make_redacted_diff_with_ownership,
     safe_diff_unavailable,
     safe_display_text,
+    validate_target_path,
 )
 from .paths import AppPaths, normalize_target_path, target_id
 from .services import FileVersion, Issue, confirmed_managed_variants
@@ -639,6 +640,7 @@ def create_copy(
 ) -> CopyResult:
     """Create a manual backup copy for the target, optionally as a dry run."""
     target_path = Path(target).expanduser().absolute()
+    validate_target_path(target_path, paths, settings=settings)
     manager = _backup_manager(settings, paths, target_path)
     if dry_run:
         if not target_path.is_file():
@@ -717,6 +719,15 @@ def prepare_restore(
 ) -> PreparedRestore:
     """Verify a selected backup and prepare a bound restore candidate without writing."""
     target_path = Path(target).expanduser().absolute()
+    settings_path: Path | None = Path(settings_version.normalized_path)
+    if settings_version.normalized_path.startswith("<"):
+        settings_path = None
+    validate_target_path(
+        target_path,
+        paths,
+        settings=settings,
+        settings_path=settings_path,
+    )
     manager = _backup_manager(settings, paths, target_path)
     info = manager.resolve(name)
     try:
@@ -954,6 +965,15 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
     target_path = Path(prepared.target)
     settings = prepared._settings
     paths = prepared._paths
+    settings_path: Path | None = Path(prepared.settings_version.normalized_path)
+    if prepared.settings_version.normalized_path.startswith("<"):
+        settings_path = None
+    validate_target_path(
+        target_path,
+        paths,
+        settings=settings,
+        settings_path=settings_path,
+    )
     manager = _backup_manager(settings, paths, target_path)
     try:
         lock = FileLock(
@@ -1080,8 +1100,22 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                 settings_version=prepared.settings_version,
             )
             if result.status == "applied" and result.backup_name is not None:
-                with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
-                    manager.prune(protected={result.backup_name})
+                try:
+                    with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
+                        manager.prune(protected={result.backup_name})
+                except Exception as exc:
+                    result = replace(
+                        result,
+                        issues=tuple(result.issues)
+                        + (
+                            _issue(
+                                "prune_failed",
+                                "warning",
+                                f"Backup maintenance failed after successful restore: {exc}",
+                                field="backup",
+                            ),
+                        ),
+                    )
             return replace(
                 result,
                 issues=tuple(prepared.issues) + tuple(result.issues),
@@ -1234,6 +1268,7 @@ def commit_pair(
     lock_timeout: float = 10.0,
     settings_path: Path | None = None,
     settings_version: FileVersion | None = None,
+    settings: Settings | None = None,
 ) -> CommitResult:
     """Commit config and ownership state as one protected pair under an existing lock.
 
@@ -1245,6 +1280,12 @@ def commit_pair(
     verified.
     """
     target_path = Path(target)
+    validate_target_path(
+        target_path,
+        paths,
+        settings=settings,
+        settings_path=settings_path,
+    )
     state_store = StateStore(paths, target_path)
     state_path = state_store.path
     marker_file = recovery_marker_path(paths, target_path)
@@ -1406,6 +1447,18 @@ def commit_pair(
         _ensure_snapshot(state_path, state_before, "Ownership state")
         ensure_settings_unchanged()
 
+    config_replace_state = "not_started"
+
+    def mark_config_replace_attempt() -> None:
+        nonlocal config_replace_state
+        if config_replace_state == "not_started":
+            config_replace_state = "unknown"
+        guard_state_before_config_replace()
+
+    def mark_config_replaced() -> None:
+        nonlocal config_replace_state
+        config_replace_state = "confirmed"
+
     config_error: Exception | None = None
     if config_changed:
         try:
@@ -1413,8 +1466,11 @@ def commit_pair(
                 target_path,
                 after,
                 expected=before,
-                before_replace=guard_state_before_config_replace,
+                before_replace=mark_config_replace_attempt,
+                on_replaced=mark_config_replaced,
             )
+            if config_replace_state == "not_started":
+                config_replace_state = "confirmed"
         except Exception as exc:
             config_error = exc
 
@@ -1493,6 +1549,18 @@ def commit_pair(
         )
 
     if target_old and state_old:
+        if config_replace_state == "unknown":
+            message = (
+                "Configuration replacement outcome is unknown and the files match the old pair; "
+                "preserving the marker for explicit recovery."
+            )
+            return CommitResult(
+                status="recovery_required",
+                exit_code=1,
+                backup_name=backup_name,
+                issues=(_issue("recovery_required", "error", message),),
+                _error=TransactionError(message),
+            )
         warnings = _clear_marker_best_effort(marker_file) if marker_needed else []
         failed_error: Exception = (
             config_error
@@ -1509,24 +1577,33 @@ def commit_pair(
             _error=failed_error,
         )
 
-    if config_changed and state_changed and target_new and state_old:
-        # Configuration was replaced, ownership state was not. Roll back only when
-        # the configuration bytes still exactly match what this commit wrote.
+    own_config_replaced = config_changed and config_replace_state == "confirmed"
+    if own_config_replaced and state_changed and target_new and state_old:
+        # Configuration was replaced by this commit, ownership state was not. Roll back only
+        # while the configuration still matches our replacement and the state is unchanged.
         rollback_error: Exception | None = None
+
+        def guard_rollback_pair() -> None:
+            _ensure_target_matches(target_path, None, after, "Configuration")
+            _ensure_snapshot(state_path, state_before, "Ownership state")
+            ensure_settings_unchanged()
+
         try:
+            guard_rollback_pair()
             if before.exists:
+                expected_target = take_snapshot(target_path)
                 atomic_write_bytes(
                     target_path,
                     before.data,
-                    expected=final_target,
+                    expected=expected_target,
+                    before_replace=guard_rollback_pair,
                 )
             else:
-                current_before_unlink = take_snapshot(target_path)
-                if not _matches_bytes(current_before_unlink, after):
-                    raise TransactionError(
-                        "created configuration was modified externally; rollback skipped"
-                    )
-                target_path.unlink()
+                # A created target has no verified pre-update backup copy, so it must be
+                # preserved together with the recovery marker instead of being deleted.
+                raise TransactionError(
+                    "created configuration has no verified backup copy; rollback skipped"
+                )
             verify_target = take_snapshot(target_path)
             verify_state = take_snapshot(state_path)
             if not (

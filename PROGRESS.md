@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R4 completed per
+- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R5 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -195,6 +195,26 @@
 - [x] Tests: new regression coverage in `test_update_plan.py`, `test_update_commit.py` and
   `test_cli.py`; targeted suite 78 passed; combined related suites 493 passed (no full K run in R4;
   it is deferred to A32).
+
+### GUI 0.3.0 - Control point A · R5 protected files and truthful result
+- [x] Target paths are validated before writes or scheduled-log rotation against the settings file,
+  config/state, last-target, target lock, recovery marker, configured log and scheduled-update log
+  including numeric rotation slots; collisions use normalization, real paths and `samefile` and are
+  rejected in CLI loading and update/restore/commit entry points. Scheduled-log writes also validate
+  rotation slots before rotating.
+- [x] `commit_pair` tracks whether the config replacement was never started, confirmed or unknown,
+  and only rolls back after a confirmed own replacement with both config and state re-checked
+  against the expected new/old pair before every rollback attempt. Unknown outcomes, external
+  expected-byte writes and external new targets preserve files and the marker; a created target
+  without a verified backup copy is preserved with the marker and returns `recovery_required`.
+- [x] Post-commit progress/notification exceptions become warning issues without changing an
+  applied result; post-commit prune/scheduled-log maintenance failures preserve the applied result;
+  pre-commit cancellation and failures retain `cancelled`/failure behavior, and no-change
+  `apply_update` with model failures keeps exit code 1.
+- [x] Tests: regression coverage added in `test_security.py`, `test_write_races.py`,
+  `test_update_commit.py`, `test_recovery.py` and updated `test_sync.py`; targeted suite 72 passed
+  and related suites 510 passed (no full K run in R5; it is deferred to A32). Full emergency-recovery
+  protocol is excluded from the current plan (not part of R6).
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

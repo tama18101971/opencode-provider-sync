@@ -459,6 +459,76 @@ def _paths_collide(left: Path, right: Path) -> bool:
     return normalize_target_path(left_real) == normalize_target_path(right_real)
 
 
+def _path_within(path: Path, directory: Path) -> bool:
+    candidates = (
+        (normalize_target_path(path), normalize_target_path(directory)),
+        (
+            normalize_target_path(os.path.realpath(path)),
+            normalize_target_path(os.path.realpath(directory)),
+        ),
+    )
+    for candidate, parent in candidates:
+        try:
+            if os.path.commonpath([candidate, parent]) == parent:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_scheduled_log_rotation_name(name: str) -> bool:
+    prefix = SCHEDULED_LOG_FILENAME.casefold() + "."
+    lowered = name.casefold()
+    if not lowered.startswith(prefix):
+        return False
+    suffix = lowered[len(prefix) :]
+    return bool(suffix) and suffix.isdigit()
+
+
+def is_scheduled_log_or_rotation(path: Path, paths: AppPaths) -> bool:
+    main = scheduled_log_path(paths)
+    if _paths_collide(path, main):
+        return True
+    return _paths_collide(path.parent, paths.log_dir) and _is_scheduled_log_rotation_name(path.name)
+
+
+def validate_target_path(
+    target: Path,
+    paths: AppPaths,
+    *,
+    settings: Settings | None = None,
+    settings_path: Path | None = None,
+) -> None:
+    """Refuse a configuration target that collides with protected service files."""
+    target_path = Path(target)
+    state_path = paths.state_file_for_target(target_path)
+    marker = state_path.with_name(state_path.stem + ".recovery.json")
+    protected: list[tuple[Path, str]] = [
+        (paths.settings_file, "tool settings file"),
+        (paths.last_target_file, "last-target state file"),
+        (state_path, "ownership state file"),
+        (paths.lock_file_for_target(target_path), "target lock file"),
+        (marker, "recovery marker file"),
+    ]
+    if settings_path is not None:
+        protected.insert(0, (Path(settings_path), "tool settings file"))
+    for protected_path, label in protected:
+        if _paths_collide(target_path, protected_path):
+            raise SettingsError(f"Configuration path must not point to the {label}")
+    if _path_within(target_path, paths.state_dir):
+        raise SettingsError(
+            "Configuration path must not be placed inside the ownership state directory"
+        )
+    if is_scheduled_log_or_rotation(target_path, paths):
+        raise SettingsError(
+            "Configuration path must not point to the scheduled update log or its rotation files"
+        )
+    if settings is not None:
+        log_file = settings.resolved_log_file()
+        if log_file is not None and _paths_collide(target_path, log_file):
+            raise SettingsError("Configuration path must not point to the configured logging file")
+
+
 def validate_log_path(log_path: Path, protected_paths: Iterable[Path | None]) -> None:
     """Refuse a log path that collides with configuration, settings or state files."""
     for protected in protected_paths:
@@ -471,11 +541,23 @@ def validate_log_path(log_path: Path, protected_paths: Iterable[Path | None]) ->
             )
 
 
+def validate_scheduled_log_paths(paths: AppPaths, protected_paths: Iterable[Path | None]) -> None:
+    """Refuse a scheduled log or any rotation slot that collides with protected paths."""
+    protected = [Path(item) for item in protected_paths if item is not None]
+    validate_log_path(scheduled_log_path(paths), protected)
+    for protected_path in protected:
+        if is_scheduled_log_or_rotation(protected_path, paths):
+            raise SettingsError(
+                "scheduled update log or its rotation files must not point to protected files"
+            )
+
+
 def _validate_log_not_in_state_dir(log_path: Path, paths: AppPaths) -> None:
     name = log_path.name.casefold()
     if _paths_collide(log_path.parent, paths.state_dir) and (
         name == paths.last_target_file.name.casefold()
         or (name.startswith("state-") and name.endswith(".json"))
+        or name.endswith(".recovery.json")
     ):
         raise SettingsError("logging.file must not point to the ownership state file")
     if _paths_collide(log_path.parent, paths.state_dir / "locks"):
@@ -600,9 +682,17 @@ def _rotate_scheduled_log(path: Path, backup_count: int) -> None:
         os.replace(path, path.with_name(f"{path.name}.1"))
 
 
-def _append_scheduled_log(paths: AppPaths, settings: Settings | None, text: str) -> bool:
+def _append_scheduled_log(
+    paths: AppPaths,
+    settings: Settings | None,
+    text: str,
+    *,
+    protected_paths: Iterable[Path | None] = (),
+) -> bool:
     max_bytes, backup_count = _scheduled_log_limits(settings)
     path = scheduled_log_path(paths)
+    if protected_paths:
+        validate_scheduled_log_paths(paths, protected_paths)
     cleaned = _clean_log_value(text)
     if not cleaned.endswith("\n"):
         cleaned += "\n"
@@ -636,10 +726,11 @@ def write_scheduled_log_start(
     settings: Settings | None,
     started_at: datetime,
     version: str,
+    protected_paths: Iterable[Path | None] = (),
 ) -> bool:
     timestamp = started_at.isoformat(timespec="seconds")
     line = f"[scheduled-update] {timestamp} started: version={version}\n"
-    return _append_scheduled_log(paths, settings, line)
+    return _append_scheduled_log(paths, settings, line, protected_paths=protected_paths)
 
 
 def write_scheduled_log_result(
@@ -662,6 +753,7 @@ def write_scheduled_log_result(
     warnings: Sequence[str] = (),
     errors: Sequence[str] = (),
     target: str | None = None,
+    protected_paths: Iterable[Path | None] = (),
 ) -> bool:
     lines = [
         f"[scheduled-update] {finished_at.isoformat(timespec='seconds')} finished",
@@ -691,7 +783,9 @@ def write_scheduled_log_result(
     lines.append(f"  Errors: {len(error_list)}")
     for item in error_list:
         lines.append(f"  Error: {item}")
-    return _append_scheduled_log(paths, settings, "\n".join(lines) + "\n")
+    return _append_scheduled_log(
+        paths, settings, "\n".join(lines) + "\n", protected_paths=protected_paths
+    )
 
 
 def read_last_scheduled_log_result(paths: AppPaths) -> str | None:
@@ -780,6 +874,10 @@ def setup_logging(
             )
         validate_log_path(resolved_log, protected)
         if paths is not None:
+            if is_scheduled_log_or_rotation(resolved_log, paths):
+                raise SettingsError(
+                    "logging.file must not point to the scheduled update log or its rotation files"
+                )
             _validate_log_not_in_state_dir(resolved_log, paths)
         try:
             resolved_log.parent.mkdir(parents=True, exist_ok=True)

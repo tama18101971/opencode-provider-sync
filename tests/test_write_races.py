@@ -354,6 +354,24 @@ def test_state_failure_rollback_preserves_external_edit(
     assert not StateStore(isolated_env.paths, target).path.exists()
 
 
+def test_programmatic_update_refuses_last_target_collision(
+    isolated_env: IsolatedEnv,
+) -> None:
+    original = (
+        "{\n"
+        f'  "model": "openrouter/{MODEL}",\n'
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{}}\n'
+        "  }}}\n"
+        "}\n"
+    )
+    target = isolated_env.paths.last_target_file
+    _write(target, original)
+    with pytest.raises(ToolError):
+        _run(isolated_env, target, FakeClient({MODEL: _two_providers()}))
+    assert target.read_text(encoding="utf-8") == original
+
+
 def test_state_failure_on_new_target_does_not_delete_foreign_file(
     isolated_env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

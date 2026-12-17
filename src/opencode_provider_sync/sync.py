@@ -41,7 +41,7 @@ from .errors import (
 )
 from .logging_utils import make_redacted_diff as _safe_redacted_diff
 from .logging_utils import make_redacted_diff_with_ownership as _safe_redacted_diff_with_ownership
-from .logging_utils import safe_display_text
+from .logging_utils import safe_display_text, validate_target_path
 from .paths import AppPaths, normalize_target_path
 from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_for_all
 from .recovery import (
@@ -1891,6 +1891,12 @@ def _prepare_update_impl(
     _emit_progress(progress, "read", 0, 1)
 
     settings, settings_version = _resolve_update_settings(request)
+    validate_target_path(
+        target,
+        paths,
+        settings=settings,
+        settings_path=request.settings_path,
+    )
     target_snapshot = take_snapshot(target)
     target_version = FileVersion.from_snapshot(target, target_snapshot)
 
@@ -2518,6 +2524,12 @@ def run_update(
         settings_overrides=override_map,
     )
     resolved_settings, resolved_version = _resolve_update_settings(initial_request)
+    validate_target_path(
+        Path(target).expanduser().absolute(),
+        paths,
+        settings=resolved_settings,
+        settings_path=settings_path,
+    )
 
     def acquire_and_run() -> UpdateResult:
         return _run_update_locked(
@@ -2787,6 +2799,7 @@ def _commit_prepared_update(
         lock_timeout=settings.lock_timeout_seconds,
         settings_path=prepared._request.settings_path,
         settings_version=prepared._settings_version,
+        settings=settings,
     )
     combined_issues = tuple(prepared.preview.issues) + tuple(result.issues)
     return replace(
@@ -2822,10 +2835,11 @@ def apply_update(
             counts=preview.counts,
         )
     if not preview.can_apply:
+        failures = int(getattr(preview.counts, "failures", 0))
         return CommitResult(
             status="no_changes",
             applied=False,
-            exit_code=0,
+            exit_code=1 if failures > 0 else 0,
             issues=preview.issues,
             counts=preview.counts,
         )
@@ -2869,15 +2883,23 @@ def apply_update(
             _error=plan_error,
         )
     if not candidate.preview.can_apply:
+        failures = int(getattr(candidate.preview.counts, "failures", 0))
         return CommitResult(
             status="no_changes",
             applied=False,
-            exit_code=0,
+            exit_code=1 if failures > 0 else 0,
             issues=candidate.preview.issues,
             counts=candidate.preview.counts,
         )
     settings = candidate._settings
     target = Path(candidate.preview.target)
+    validate_target_path(
+        target,
+        request.paths,
+        settings=settings,
+        settings_path=request.settings_path,
+    )
+    commit: CommitResult | None = None
     try:
         lock = FileLock(
             request.paths.lock_file_for_target(target),
@@ -2916,7 +2938,6 @@ def apply_update(
                 candidate,
                 paths=request.paths,
             )
-            _emit_progress(progress, "commit", 1, 1)
     except OperationCancelled:
         return CommitResult(
             status="cancelled",
@@ -2930,6 +2951,27 @@ def apply_update(
             issues=(_issue("lock_error", "error", str(exc)),),
             counts=preview.counts,
             _error=exc,
+        )
+    if commit is None:
+        return CommitResult(
+            status="failed",
+            exit_code=1,
+            issues=(_issue("commit_failed", "error", "Update commit did not produce a result"),),
+            counts=preview.counts,
+        )
+    try:
+        _emit_progress(progress, "commit", 1, 1)
+    except Exception as exc:
+        commit = replace(
+            commit,
+            issues=tuple(commit.issues)
+            + (
+                _issue(
+                    "notification_error",
+                    "warning",
+                    f"Progress notification failed after commit: {safe_display_text(str(exc))}",
+                ),
+            ),
         )
     if commit.status == "applied" and commit.counts is not None:
         failures = int(getattr(commit.counts, "failures", 0))

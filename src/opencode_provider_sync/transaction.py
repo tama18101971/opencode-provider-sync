@@ -73,6 +73,7 @@ def _replace_with_retries(
     retry_delay: float,
     sleep: Callable[[float], None],
     before_replace: Callable[[], None] | None = None,
+    on_replaced: Callable[[], None] | None = None,
 ) -> None:
     attempts = max(1, retries)
     for attempt in range(attempts):
@@ -82,6 +83,8 @@ def _replace_with_retries(
             ensure_unchanged(destination, expected)
         try:
             os.replace(source, destination)
+            if on_replaced is not None:
+                on_replaced()
             return
         except OSError as exc:
             winerror = getattr(exc, "winerror", None)
@@ -102,6 +105,7 @@ def atomic_write_bytes(
     retry_delay: float = 0.15,
     sleep: Callable[[float], None] = time.sleep,
     before_replace: Callable[[], None] | None = None,
+    on_replaced: Callable[[], None] | None = None,
 ) -> None:
     """Atomically write bytes to ``path`` via a temp file in the same directory.
 
@@ -156,6 +160,7 @@ def atomic_write_bytes(
                 retry_delay=retry_delay,
                 sleep=sleep,
                 before_replace=before_replace,
+                on_replaced=on_replaced,
             )
             tmp_path = None
         finally:

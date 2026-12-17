@@ -20,6 +20,7 @@ from opencode_provider_sync.errors import (
     TransactionConflictError,
     TransactionError,
 )
+from opencode_provider_sync.recovery import recovery_marker_path
 from opencode_provider_sync.settings import (
     Filters,
     RoutingSettings,
@@ -787,7 +788,7 @@ def test_state_save_failure_rolls_back_config(
     assert len(_backups(env, target)) == 1
 
 
-def test_state_save_failure_on_new_file_removes_created_config(
+def test_state_save_failure_on_new_file_preserves_created_config(
     env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = env.project / "new" / "opencode.jsonc"
@@ -800,7 +801,9 @@ def test_state_save_failure_on_new_file_removes_created_config(
     options = UpdateOptions(cli_models=[MODEL], add_missing=True)
     with pytest.raises(StateError):
         _run(env, target, FakeClient({MODEL: _two_providers()}), options=options)
-    assert not target.exists()
+    assert target.is_file()
+    assert MODEL in _read_text(target)
+    assert recovery_marker_path(env.paths, target).exists()
     assert not env.paths.backup_dir.exists()
 
 

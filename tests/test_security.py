@@ -16,12 +16,14 @@ from conftest import (
     FakeResponse,
     IsolatedEnv,
     make_endpoint,
+    make_endpoints,
     make_model_entry,
     make_models_payload,
 )
 from opencode_provider_sync.backup import BackupManager
 from opencode_provider_sync.config import ConfigDocument
 from opencode_provider_sync.errors import NetworkError
+from opencode_provider_sync.logging_utils import scheduled_log_path
 
 MODEL = "deepseek/test-model"
 SYNTHETIC_ENV_KEY = "sk-or-v1-SYNTHETICENVSECRET0123456789"
@@ -234,6 +236,51 @@ def test_cli_error_output_redacts_synthetic_secret_patterns(
     assert "***" in combined
     assert CONFIG_SENTINEL not in combined
     assert target.read_text(encoding="utf-8") == original
+
+
+def test_cli_refuses_config_colliding_with_last_target_and_log_rotation(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    original = (
+        "{\n"
+        f'  "model": "openrouter/{MODEL}",\n'
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{}}\n'
+        "  }}}\n"
+        "}\n"
+    )
+    fake = FakeClient(
+        {
+            MODEL: make_endpoints(
+                MODEL,
+                make_endpoint("venice/fp8", "Venice", prompt="0.000001", completion="0.000002"),
+                make_endpoint("together/fp8", "Together", prompt="0.000002", completion="0.000001"),
+            )
+        }
+    )
+    monkeypatch.setattr(cli, "OpenRouterClient", lambda *a, **k: fake)
+    monkeypatch.setattr(sync, "OpenRouterClient", lambda *a, **k: fake)
+
+    last_target = env.paths.last_target_file
+    last_target.parent.mkdir(parents=True, exist_ok=True)
+    last_target.write_text(original, encoding="utf-8", newline="")
+    rc = cli.main(["update", "--config", str(last_target), "--yes", "--no-cache"])
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err.lower()
+    assert last_target.read_text(encoding="utf-8") == original
+
+    log = scheduled_log_path(env.paths)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"x" * 1_100_000)
+    rotation = log.with_name(log.name + ".1")
+    rotation.write_text(original, encoding="utf-8", newline="")
+    rc = cli.main(["update", "--config", str(rotation), "--yes", "--no-cache"])
+    assert rc == 1
+    assert rotation.read_text(encoding="utf-8") == original
+    assert log.stat().st_size == 1_100_000
+    assert "error:" in capsys.readouterr().err.lower()
 
 
 def test_redacting_filter_removes_token_from_exception_message(

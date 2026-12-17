@@ -998,6 +998,47 @@ def test_apply_restore_rollback_failure_returns_recovery_required(
     assert marker.exists()
 
 
+def test_apply_restore_prune_failure_after_commit_keeps_applied_result(
+    isolated_env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings(keep=1)
+    settings_version = _settings_version(env)
+    old_config = _config("Old")
+    _write(target, old_config)
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.info is not None
+
+    _write(target, _config("Current"))
+    _write_state(env, target, "Current")
+    prepared = prepare_restore(
+        target,
+        backup.info.name,
+        settings,
+        env.paths,
+        settings_version=settings_version,
+    )
+    real_lock = recovery._backup_dir_lock
+    calls = {"count": 0}
+
+    def second_lock_fails(paths, directory, timeout):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise recovery.LockError("simulated prune lock failure")
+        return real_lock(paths, directory, timeout)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(recovery, "_backup_dir_lock", second_lock_fails)
+        result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "applied"
+    assert result.applied is True
+    assert result.exit_code == 0
+    assert target.read_text(encoding="utf-8") == old_config
+    assert any(issue.severity == "warning" for issue in result.issues)
+
+
 def test_no_op_restore_never_changes_state_and_reports_divergence(
     isolated_env: IsolatedEnv,
 ) -> None:

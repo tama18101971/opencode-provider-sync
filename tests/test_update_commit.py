@@ -30,8 +30,10 @@ from opencode_provider_sync.backup import BackupManager
 from opencode_provider_sync.cache import ApiCache
 from opencode_provider_sync.config import ConfigDocument
 from opencode_provider_sync.errors import (
+    ApiError,
     BackupError,
     NetworkError,
+    OperationCancelled,
     SettingsError,
     StateError,
     ToolError,
@@ -1260,3 +1262,219 @@ def test_commit_pair_noop_direct(tmp_path: Path) -> None:
         )
     assert written.status == "applied"
     assert target.read_bytes() == b'{"new": true}\n'
+
+
+# --------------------------------------------------------------------------- #
+# R5: rollback attribution and post-commit results
+# --------------------------------------------------------------------------- #
+def _direct_commit(
+    env: IsolatedEnv,
+    target: Path,
+    after: bytes,
+    state_after: bytes | None,
+    *,
+    before_bytes: bytes | None = None,
+) -> CommitResult:
+    if before_bytes is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(before_bytes)
+    before = take_snapshot(target)
+    state_path = StateStore(env.paths, target).path
+    state_before = take_snapshot(state_path)
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    lock = FileLock(env.paths.lock_file_for_target(target), timeout=1.0)
+    with lock:
+        return commit_pair(
+            target,
+            before,
+            after,
+            state_before,
+            state_after,
+            paths=env.paths,
+            manager=manager,
+            reason="pre-update",
+        )
+
+
+def test_rollback_skipped_when_external_wrote_expected_new_config_before_replace(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    before = b'{"old": true}\n'
+    after = b'{"new": true}\n'
+    real_marker = recovery._write_marker
+
+    def write_marker_then_external(paths, target_path, marker):
+        marker_path = real_marker(paths, target_path, marker)
+        target_path.write_bytes(after)
+        return marker_path
+
+    monkeypatch.setattr(recovery, "_write_marker", write_marker_then_external)
+    result = _direct_commit(
+        env,
+        target,
+        after,
+        b'{"schema": 1}\n',
+        before_bytes=before,
+    )
+    assert result.status == "recovery_required"
+    assert result.applied is False
+    assert target.read_bytes() == after
+    assert recovery_marker_path(env.paths, target).exists()
+
+
+def test_rollback_skipped_when_external_created_missing_target_before_replace(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "new" / "opencode.jsonc"
+    after = b'{"new": true}\n'
+    real_marker = recovery._write_marker
+
+    def write_marker_then_external(paths, target_path, marker):
+        marker_path = real_marker(paths, target_path, marker)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(after)
+        return marker_path
+
+    monkeypatch.setattr(recovery, "_write_marker", write_marker_then_external)
+    result = _direct_commit(env, target, after, b'{"schema": 1}\n')
+    assert result.status == "recovery_required"
+    assert result.applied is False
+    assert target.read_bytes() == after
+    assert recovery_marker_path(env.paths, target).exists()
+
+
+def test_external_state_change_before_rollback_prevents_config_rollback(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    state_path = StateStore(env.paths, target).path
+    before = b'{"old": true}\n'
+    after = b'{"new": true}\n'
+    external_state = b'{"schema": 1, "external": true}\n'
+
+    def fail_save(self: StateStore, _state: Any) -> None:
+        raise StateError("simulated state failure")
+
+    monkeypatch.setattr(StateStore, "save", fail_save)
+    real_write = recovery.atomic_write_bytes
+    calls = {"count": 0}
+
+    def write_and_change_state(path: Any, data: bytes, **kwargs: Any) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_bytes(external_state)
+        real_write(path, data, **kwargs)
+
+    monkeypatch.setattr(recovery, "atomic_write_bytes", write_and_change_state)
+    result = _direct_commit(env, target, after, b'{"schema": 1}\n', before_bytes=before)
+    assert result.status == "recovery_required"
+    assert result.applied is False
+    assert target.read_bytes() == after
+    assert state_path.read_bytes() == external_state
+    assert recovery_marker_path(env.paths, target).exists()
+
+
+def test_confirmed_rollback_with_unchanged_pair_still_works(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    before = b'{"old": true}\n'
+    after = b'{"new": true}\n'
+
+    def fail_save(self: StateStore, _state: Any) -> None:
+        raise StateError("simulated state failure")
+
+    monkeypatch.setattr(StateStore, "save", fail_save)
+    result = _direct_commit(env, target, after, b'{"schema": 1}\n', before_bytes=before)
+    assert result.status == "failed"
+    assert result.applied is False
+    assert isinstance(result.error, StateError)
+    assert target.read_bytes() == before
+    assert not StateStore(env.paths, target).path.exists()
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_new_target_without_backup_is_preserved_when_state_write_fails(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "new" / "opencode.jsonc"
+    after = b'{"new": true}\n'
+
+    def fail_save(self: StateStore, _state: Any) -> None:
+        raise StateError("simulated state failure")
+
+    monkeypatch.setattr(StateStore, "save", fail_save)
+    result = _direct_commit(env, target, after, b'{"schema": 1}\n')
+    assert result.status == "recovery_required"
+    assert result.applied is False
+    assert result.backup_name is None
+    assert target.read_bytes() == after
+    assert recovery_marker_path(env.paths, target).exists()
+    assert not env.paths.backup_dir.exists()
+
+
+def test_apply_update_callback_cancel_after_commit_stays_applied(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    client = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(_request(env, target), client=client)
+
+    def progress(event: sync.Progress) -> None:
+        if event.phase == "commit" and event.completed == 1:
+            raise OperationCancelled("callback cancelled after commit")
+
+    result = apply_update(
+        prepared,
+        confirmed_id=prepared.preview.plan_id,
+        client=client,
+        progress=progress,
+    )
+    assert result.status == "applied"
+    assert result.applied is True
+    assert result.exit_code == 0
+    assert any(issue.severity == "warning" for issue in result.issues)
+    assert _variants(target)
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_apply_update_notification_error_after_commit_gives_warning(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    client = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(_request(env, target), client=client)
+
+    def progress(event: sync.Progress) -> None:
+        if event.phase == "commit" and event.completed == 1:
+            raise RuntimeError("notification channel unavailable")
+
+    result = apply_update(
+        prepared,
+        confirmed_id=prepared.preview.plan_id,
+        client=client,
+        progress=progress,
+    )
+    assert result.status == "applied"
+    assert result.applied is True
+    assert result.exit_code == 0
+    warnings = [issue for issue in result.issues if issue.severity == "warning"]
+    assert warnings and "notification" in warnings[0].message.lower()
+
+
+def test_apply_update_no_changes_with_model_failure_keeps_exit_code_one(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    client = FakeClient({MODEL: ApiError("OpenRouter returned HTTP 503", status=503)})
+    prepared = prepare_update(_request(env, target), client=client)
+    assert prepared.preview.can_apply is False
+    assert prepared.preview.counts.failures == 1
+    result = apply_update(prepared, confirmed_id=prepared.preview.plan_id, client=client)
+    assert result.applied is False
+    assert result.exit_code == 1

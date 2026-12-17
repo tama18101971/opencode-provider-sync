@@ -146,6 +146,20 @@ adheres to [Semantic Versioning](https://semver.org/).
   `{env:...}`/`{file:...}` references, tokens and control characters; API transport errors omit
   response content, and damaged or foreign backup manifests expose only validated fields or a safe
   reason code.
+- Configuration targets are rejected before any write or scheduled-log rotation when they collide
+  (normalized paths, real paths and `samefile`) with the tool settings, ownership state, last-target
+  file, target lock, recovery marker, configured log, or scheduled-update log and its rotation
+  files; the same check runs in CLI loading and in update/restore/commit entry points.
+- Pair rollback now requires a confirmed replacement by the current commit and an unchanged
+  expected config/state pair re-checked before every rollback attempt; external writes matching
+  expected new bytes before replacement, external new targets, unknown replace outcomes and
+  external state edits are preserved with the recovery marker instead of being rolled back; a
+  newly created target without a verified backup copy is also preserved with the marker and
+  returns `recovery_required` when state cannot be written.
+- Post-commit results are separated from maintenance failures: progress/notification callback
+  exceptions after a confirmed commit are reported as warnings instead of `cancelled`, backup prune
+  or scheduled-log maintenance errors keep the applied result, and no-change `apply_update` results
+  with model failures retain exit code 1.
 
 ## [0.2.0] - 2026-12-16
 
