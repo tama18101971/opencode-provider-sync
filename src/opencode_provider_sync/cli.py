@@ -30,7 +30,7 @@ from .errors import (
 )
 from .logging_utils import (
     read_last_scheduled_log_result,
-    redact_secrets_text,
+    safe_display_text,
     scheduled_log_path,
     setup_logging,
     validate_log_path,
@@ -424,13 +424,15 @@ def _backup_manager(settings: Settings, paths: AppPaths, target: Path) -> Backup
 
 
 def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
-    widths = [len(h) for h in headers]
-    for row in rows:
+    safe_headers = [safe_display_text(header) for header in headers]
+    safe_rows = [[safe_display_text(value) for value in row] for row in rows]
+    widths = [len(h) for h in safe_headers]
+    for row in safe_rows:
         for index, value in enumerate(row):
             if index < len(widths):
                 widths[index] = max(widths[index], len(value))
-    print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip())
-    for row in rows:
+    print("  ".join(h.ljust(widths[i]) for i, h in enumerate(safe_headers)).rstrip())
+    for row in safe_rows:
         print("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(row)).rstrip())
 
 
@@ -440,11 +442,11 @@ def _print_backups(backups: Sequence[BackupInfo]) -> None:
         return
     rows = [
         [
-            info.name,
-            info.created_at,
+            safe_display_text(info.name),
+            safe_display_text(info.created_at),
             str(info.size),
-            info.sha256[:12],
-            info.reason,
+            safe_display_text(info.sha256)[:12],
+            safe_display_text(info.reason),
         ]
         for info in backups
     ]
@@ -456,7 +458,7 @@ def _print_copy_rows(rows: Sequence[CopyRow]) -> None:
     _print_backups(infos)
     for row in rows:
         for issue in row.issues:
-            print(f"warning: {issue.message}", file=sys.stderr)
+            print(f"warning: {safe_display_text(issue.message)}", file=sys.stderr)
 
 
 def _print_restore_issues(issues: Sequence[Any], *, skip_codes: Sequence[str] = ()) -> None:
@@ -464,7 +466,7 @@ def _print_restore_issues(issues: Sequence[Any], *, skip_codes: Sequence[str] = 
     for issue in issues:
         if issue.code in skipped:
             continue
-        print(f"warning: {issue.message}", file=sys.stderr)
+        print(f"warning: {safe_display_text(issue.message)}", file=sys.stderr)
 
 
 def _model_excluded_by(args: argparse.Namespace, settings: Settings, model: ModelInfo) -> bool:
@@ -684,7 +686,7 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
         try:
             result = client.get_endpoints(model_id, allow_stale=True)
         except ToolError as exc:
-            print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+            print(f"error: {safe_display_text(str(exc))}", file=sys.stderr)
             exit_code = 1
             continue
         if result.source == "cache-stale":
@@ -700,7 +702,7 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                 ),
             )
         except ToolError as exc:
-            print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+            print(f"error: {safe_display_text(str(exc))}", file=sys.stderr)
             exit_code = 1
             continue
         model_info: ModelInfo | None = None
@@ -711,7 +713,7 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
         except ToolError as exc:
             model_metadata_warning = (
                 f"model metadata unavailable; reasoning support is unknown: "
-                f"{redact_secrets_text(str(exc))}"
+                f"{safe_display_text(str(exc))}"
             )
         else:
             model_info = next((m for m in models_result.data if m.id == model_id), None)
@@ -1079,7 +1081,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                 started_monotonic=started_monotonic,
                 exit_code=1,
                 result="failed",
-                error=redact_secrets_text(str(exc)),
+                error=safe_display_text(str(exc)),
             )
         raise
 
@@ -1094,13 +1096,16 @@ def cmd_validate(args: argparse.Namespace) -> int:
     try:
         doc = ConfigDocument.load(target, strict=False)
     except ConfigError as exc:
-        print(f"INVALID: {target}: {exc}", file=sys.stderr)
+        print(
+            f"INVALID: {safe_display_text(target)}: {safe_display_text(exc)}",
+            file=sys.stderr,
+        )
         return 1
     problems = check_config_structure(doc.data)
     if problems:
-        print(f"INVALID: {target}", file=sys.stderr)
+        print(f"INVALID: {safe_display_text(target)}", file=sys.stderr)
         for problem in problems:
-            print(f"  - {problem}", file=sys.stderr)
+            print(f"  - {safe_display_text(problem)}", file=sys.stderr)
         return 1
     models = doc.openrouter_models_v2()
     variant_count = sum(
@@ -1147,9 +1152,12 @@ def cmd_status(args: argparse.Namespace) -> int:
                 )
             legacy = doc.has_legacy_provider_variants()
             if legacy:
-                print(f"Legacy variants (untouched): {', '.join(legacy)}")
+                print(
+                    "Legacy variants (untouched): "
+                    + ", ".join(safe_display_text(item) for item in legacy)
+                )
         except ConfigError as exc:
-            print(f"Configuration: invalid ({redact_secrets_text(str(exc))})")
+            print(f"Configuration: invalid ({safe_display_text(str(exc))})")
     else:
         print("Configuration: file does not exist yet")
 
@@ -1161,7 +1169,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"last update: {state.updated_at or 'never'}"
     )
     for warning in warnings:
-        print(f"Warning: {warning}")
+        print(f"Warning: {safe_display_text(warning)}")
 
     reasoning = settings.reasoning
     efforts = (
@@ -1187,7 +1195,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             try:
                 effective = settings.for_model(key, key)
             except ToolError as exc:
-                print(f"  {key}: invalid override ({redact_secrets_text(str(exc))})")
+                print(f"  {key}: invalid override ({safe_display_text(str(exc))})")
                 continue
             eff_reasoning = effective.reasoning
             eff_efforts = (
@@ -1206,7 +1214,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             )
 
     backups = _backup_manager(settings, paths, target).list_backups()
-    latest = f", latest: {backups[0].name} ({backups[0].created_at})" if backups else ""
+    latest = (
+        f", latest: {safe_display_text(backups[0].name)} "
+        f"({safe_display_text(backups[0].created_at)})"
+        if backups
+        else ""
+    )
     print(f"Backups: {len(backups)}{latest}")
 
     cache = ApiCache(
@@ -1222,7 +1235,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         schedule = scheduler.status(task_name=settings.schedule.task_name)
         print(f"Schedule: {schedule.detail}")
     except ToolError as exc:
-        print(f"Schedule: status unavailable ({redact_secrets_text(str(exc))})")
+        print(f"Schedule: status unavailable ({safe_display_text(str(exc))})")
     print(f"Scheduled update log: {scheduled_log_path(paths)}")
     last_scheduled = read_last_scheduled_log_result(paths)
     print(f"Last scheduled update: {last_scheduled or 'none recorded'}")
@@ -1248,23 +1261,26 @@ def cmd_backup(args: argparse.Namespace) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
     )
     for issue in result.issues:
-        print(f"warning: {issue.message}", file=sys.stderr)
+        print(f"warning: {safe_display_text(issue.message)}", file=sys.stderr)
     info = result.info
     if getattr(args, "dry_run", False):
         if result.status == "no_change" and info is not None:
             print(
                 "Dry run: no new backup copy would be created: latest backup already matches "
-                f"current configuration ({info.name})"
+                f"current configuration ({safe_display_text(info.name)})"
             )
         else:
-            print(f"Dry run: would create backup of {target} (no files were written).")
+            print(
+                f"Dry run: would create backup of {safe_display_text(target)} "
+                "(no files were written)."
+            )
         return 0
     if result.status == "created" and info is not None:
-        print(f"Created backup: {info.path}")
+        print(f"Created backup: {safe_display_text(info.path)}")
     elif info is not None:
         print(
             "No new backup created: latest backup already matches current configuration "
-            f"({info.name})"
+            f"({safe_display_text(info.name)})"
         )
     return 0
 
@@ -1293,7 +1309,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
             raise BackupError("Specify a backup name or --latest (use --list to view backups)")
         print("Available backups:")
         for index, info in enumerate(infos, start=1):
-            print(f"  {index}. {info.name}  {info.created_at}  {info.reason}")
+            print(
+                f"  {index}. {safe_display_text(info.name)}  "
+                f"{safe_display_text(info.created_at)}  {safe_display_text(info.reason)}"
+            )
         answer = input("Select backup number to restore: ").strip()
         if not answer.isdigit() or not (1 <= int(answer) <= len(infos)):
             raise BackupError("Invalid backup selection; nothing was changed")
@@ -1307,19 +1326,32 @@ def cmd_restore(args: argparse.Namespace) -> int:
         settings_version=settings_version,
     )
     if prepared.no_change:
-        print(f"Configuration already matches selected backup {prepared.name}; nothing to restore.")
+        print(
+            "Configuration already matches selected backup "
+            f"{safe_display_text(prepared.name)}; nothing to restore."
+        )
         _print_restore_issues(prepared.issues, skip_codes=("replaces_configuration",))
         return 0
     _print_restore_issues(prepared.issues)
     if getattr(args, "diff", False):
         print(prepared.redacted_diff)
     if getattr(args, "dry_run", False):
-        print(f"Dry run: would restore backup {prepared.name} to {target} (source: {source}).")
+        print(
+            f"Dry run: would restore backup {safe_display_text(prepared.name)} to "
+            f"{safe_display_text(target)} (source: {safe_display_text(source)})."
+        )
         return 0
     if not getattr(args, "yes", False):
         if not sys.stdin.isatty():
             raise ToolError("Refusing to restore without --yes in non-interactive mode")
-        answer = input(f"Restore backup {prepared.name} over {target}? [y/N]: ").strip().lower()
+        answer = (
+            input(
+                f"Restore backup {safe_display_text(prepared.name)} over "
+                f"{safe_display_text(target)}? [y/N]: "
+            )
+            .strip()
+            .lower()
+        )
         if answer not in ("y", "yes"):
             print("Aborted; nothing was written.")
             return 0
@@ -1332,15 +1364,18 @@ def cmd_restore(args: argparse.Namespace) -> int:
         if error is not None:
             raise error
         for issue in result.issues:
-            print(f"error: {issue.message}", file=sys.stderr)
+            print(f"error: {safe_display_text(issue.message)}", file=sys.stderr)
         return int(result.exit_code)
     if result.status == "no_changes":
-        print(f"Configuration already matches selected backup {prepared.name}; nothing to restore.")
+        print(
+            "Configuration already matches selected backup "
+            f"{safe_display_text(prepared.name)}; nothing to restore."
+        )
         _print_restore_issues(result.issues, skip_codes=("replaces_configuration",))
         return 0
-    print(f"Restored backup {prepared.name} to {target}")
+    print(f"Restored backup {safe_display_text(prepared.name)} to {safe_display_text(target)}")
     if result.backup_name:
-        print(f"Safety backup of previous configuration: {result.backup_name}")
+        print(f"Safety backup of previous configuration: {safe_display_text(result.backup_name)}")
     _print_restore_issues(result.issues, skip_codes=("replaces_configuration",))
     return 0
 
@@ -1405,13 +1440,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except ToolError as exc:
-        print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+        print(f"error: {safe_display_text(str(exc))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)
         return 130
     except OSError as exc:
-        print(f"error: {redact_secrets_text(str(exc))}", file=sys.stderr)
+        print(f"error: {safe_display_text(str(exc))}", file=sys.stderr)
         return 1
 
 

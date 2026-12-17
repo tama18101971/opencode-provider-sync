@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +40,7 @@ _PLAIN_SECRET_PAIR_RE = re.compile(
     r"(?i)(\b(?:api[_-]?key|token|secret|password|passwd|authorization|credential)\b"
     r"\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;{}\[\]]+)"
 )
+_REFERENCE_RE = re.compile(r"(?i)\{(?:env|file):[^}\r\n]*\}")
 _SAFE_DIFF_KEYS = {
     "$schema",
     "id",
@@ -88,16 +89,25 @@ class SafeJsoncProjection:
     hidden_digest: str
 
 
-def _safe_display_text(value: str, *, max_length: int = 200) -> str:
-    cleaned = _CONTROL_CHAR_RE.sub(" ", value)
+def safe_display_text(value: object, *, max_length: int = 1000) -> str:
+    """Return a single-line display value with references, tokens and controls hidden."""
+    cleaned = _CONTROL_CHAR_RE.sub(" ", str(value))
     cleaned = redact_secrets_text(cleaned)
     if len(cleaned) > max_length:
         cleaned = cleaned[: max_length - 3] + "..."
     return cleaned
 
 
+def _safe_display_text(value: str, *, max_length: int = 200) -> str:
+    return safe_display_text(value, max_length=max_length)
+
+
 def _safe_display_path(path: Path) -> str:
     return _safe_display_text(str(path), max_length=500)
+
+
+def _is_plain_safe_value(value: str) -> bool:
+    return safe_display_text(value, max_length=len(value)) == value
 
 
 def _safe_managed_variant_id(value: Any) -> str | None:
@@ -107,19 +117,25 @@ def _safe_managed_variant_id(value: Any) -> str | None:
         return None
     if len(value) > 200 or _CONTROL_CHAR_RE.search(value):
         return None
-    return _safe_display_text(value)
+    if not _is_plain_safe_value(value):
+        return None
+    return value
 
 
 def _safe_model_key(value: Any) -> str | None:
     if not isinstance(value, str) or not _SAFE_MODEL_KEY_RE.match(value):
         return None
-    return _safe_display_text(value)
+    if not _is_plain_safe_value(value):
+        return None
+    return value
 
 
 def _safe_endpoint_tag(value: Any) -> str | None:
     if not isinstance(value, str) or not _SAFE_ENDPOINT_TAG_RE.match(value):
         return None
-    return _safe_display_text(value)
+    if not _is_plain_safe_value(value):
+        return None
+    return value
 
 
 def _safe_only_tags(value: Any) -> list[str] | None:
@@ -134,12 +150,15 @@ def _safe_only_tags(value: Any) -> list[str] | None:
     return tags
 
 
-def _project_variant(item: Any) -> dict[str, Any]:
+def _project_variant(item: Any, managed_ids: Collection[str]) -> dict[str, Any]:
     if not isinstance(item, dict):
         return {}
-    variant_id = _safe_managed_variant_id(item.get("id"))
+    raw_id = item.get("id")
+    if not isinstance(raw_id, str) or raw_id not in managed_ids:
+        # Variants without confirmed R1 ownership are hidden from the projection.
+        return {}
+    variant_id = _safe_managed_variant_id(raw_id)
     if variant_id is None:
-        # User-owned variants are entirely hidden from the display projection.
         return {}
     projected: dict[str, Any] = {"id": variant_id}
     settings = item.get("settings")
@@ -171,7 +190,10 @@ def _project_variant(item: Any) -> dict[str, Any]:
     return projected
 
 
-def _project_document(data: dict[str, Any]) -> dict[str, Any]:
+def _project_document(
+    data: dict[str, Any],
+    managed: Mapping[str, Collection[str]] | None,
+) -> dict[str, Any]:
     providers = data.get("providers")
     if not isinstance(providers, dict):
         return {}
@@ -181,6 +203,7 @@ def _project_document(data: dict[str, Any]) -> dict[str, Any]:
     models = openrouter.get("models")
     if not isinstance(models, dict):
         return {}
+    managed_map = managed or {}
     projected_models: dict[str, Any] = {}
     for raw_key, model_cfg in models.items():
         model_key = _safe_model_key(raw_key)
@@ -189,12 +212,14 @@ def _project_document(data: dict[str, Any]) -> dict[str, Any]:
         variants = model_cfg.get("variants")
         if not isinstance(variants, list):
             continue
+        managed_ids = managed_map.get(raw_key, ())
         projected_variants: list[dict[str, Any]] = []
         for item in variants:
-            projected = _project_variant(item)
+            projected = _project_variant(item, managed_ids)
             if projected:
                 projected_variants.append(projected)
-        projected_models[model_key] = {"variants": projected_variants}
+        if projected_variants:
+            projected_models[model_key] = {"variants": projected_variants}
     return {"providers": {"openrouter": {"models": projected_models}}}
 
 
@@ -244,11 +269,16 @@ def _hidden_body(body: dict[str, Any]) -> dict[str, Any]:
     return hidden
 
 
-def _hidden_variant(item: Any) -> Any:
+def _hidden_variant(item: Any, managed_ids: Collection[str]) -> Any:
     if not isinstance(item, dict):
         return item
-    if _safe_managed_variant_id(item.get("id")) is None:
-        # User variants are never part of the visible projection, so keep them whole.
+    raw_id = item.get("id")
+    if (
+        not isinstance(raw_id, str)
+        or raw_id not in managed_ids
+        or _safe_managed_variant_id(raw_id) is None
+    ):
+        # Hidden variants are never part of the display projection; keep them whole.
         return item
     hidden: dict[str, Any] = {}
     for key, value in item.items():
@@ -267,21 +297,28 @@ def _hidden_variant(item: Any) -> Any:
     return hidden
 
 
-def _hidden_openrouter(openrouter: dict[str, Any]) -> dict[str, Any]:
+def _hidden_openrouter(
+    openrouter: dict[str, Any],
+    managed: Mapping[str, Collection[str]] | None,
+) -> dict[str, Any]:
     hidden: dict[str, Any] = {}
+    managed_map = managed or {}
     for key, value in openrouter.items():
         if key == "models" and isinstance(value, dict):
             hidden_models: list[Any] = []
             for model_key, model_cfg in value.items():
                 safe_key = _safe_model_key(model_key)
                 display_key = _HIDDEN_SENTINEL if safe_key is not None else model_key
+                managed_ids = managed_map.get(model_key, ())
                 if isinstance(model_cfg, dict):
                     hidden_cfg: dict[str, Any] = {}
                     for model_key_name, model_value in model_cfg.items():
                         if model_key_name == "variants" and isinstance(model_value, list):
                             hidden_variants = [
                                 hidden_item
-                                for hidden_item in (_hidden_variant(item) for item in model_value)
+                                for hidden_item in (
+                                    _hidden_variant(item, managed_ids) for item in model_value
+                                )
                                 if hidden_item
                             ]
                             if hidden_variants:
@@ -299,11 +336,14 @@ def _hidden_openrouter(openrouter: dict[str, Any]) -> dict[str, Any]:
     return hidden
 
 
-def _hidden_providers(providers: dict[str, Any]) -> dict[str, Any]:
+def _hidden_providers(
+    providers: dict[str, Any],
+    managed: Mapping[str, Collection[str]] | None,
+) -> dict[str, Any]:
     hidden: dict[str, Any] = {}
     for key, value in providers.items():
         if key == "openrouter" and isinstance(value, dict):
-            hidden_openrouter = _hidden_openrouter(value)
+            hidden_openrouter = _hidden_openrouter(value, managed)
             if hidden_openrouter:
                 hidden[key] = hidden_openrouter
         else:
@@ -311,11 +351,14 @@ def _hidden_providers(providers: dict[str, Any]) -> dict[str, Any]:
     return hidden
 
 
-def _hidden_view(data: dict[str, Any]) -> dict[str, Any]:
+def _hidden_view(
+    data: dict[str, Any],
+    managed: Mapping[str, Collection[str]] | None,
+) -> dict[str, Any]:
     hidden: dict[str, Any] = {}
     for key, value in data.items():
         if key == "providers" and isinstance(value, dict):
-            hidden_providers = _hidden_providers(value)
+            hidden_providers = _hidden_providers(value, managed)
             if hidden_providers:
                 hidden[key] = hidden_providers
         else:
@@ -323,7 +366,10 @@ def _hidden_view(data: dict[str, Any]) -> dict[str, Any]:
     return hidden
 
 
-def _project_jsonc_text(text: str) -> SafeJsoncProjection | None:
+def _project_jsonc_text(
+    text: str,
+    managed: Mapping[str, Collection[str]] | None = None,
+) -> SafeJsoncProjection | None:
     try:
         if not text.strip():
             data: Any = {}
@@ -336,9 +382,11 @@ def _project_jsonc_text(text: str) -> SafeJsoncProjection | None:
             if not isinstance(data, dict):
                 return None
             comments = extract_comments(text)
-        projection = _project_document(data)
+        projection = _project_document(data, managed)
         projection_text = pretty_value(projection, "  ", "\n", "")
-        hidden_payload = canonical_dumps({"data": _hidden_view(data), "comments": comments})
+        hidden_payload = canonical_dumps(
+            {"data": _hidden_view(data, managed), "comments": comments}
+        )
         hidden_digest = hashlib.sha256(hidden_payload.encode("utf-8")).hexdigest()
         return SafeJsoncProjection(projection_text, hidden_digest)
     except (JsoncError, TypeError, ValueError):
@@ -355,10 +403,17 @@ def safe_diff_unavailable(path: Path) -> str:
     )
 
 
-def make_redacted_diff(old_text: str, new_text: str, path: Path) -> str:
-    """Return a safe unified diff built from AST projections, never raw JSONC."""
-    old_projection = _project_jsonc_text(old_text)
-    new_projection = _project_jsonc_text(new_text)
+def make_redacted_diff_with_ownership(
+    old_text: str,
+    new_text: str,
+    path: Path,
+    *,
+    old_managed: Mapping[str, Collection[str]] | None = None,
+    new_managed: Mapping[str, Collection[str]] | None = None,
+) -> str:
+    """Return a safe unified diff using confirmed ownership evidence per side."""
+    old_projection = _project_jsonc_text(old_text, old_managed)
+    new_projection = _project_jsonc_text(new_text, new_managed)
     if old_projection is None or new_projection is None:
         return safe_diff_unavailable(path)
     display_path = _safe_display_path(path)
@@ -374,6 +429,14 @@ def make_redacted_diff(old_text: str, new_text: str, path: Path) -> str:
     if old_projection.hidden_digest != new_projection.hidden_digest:
         lines.append(_HIDDEN_CHANGED_LINE)
     return "\n".join(lines)
+
+
+def make_redacted_diff(old_text: str, new_text: str, path: Path) -> str:
+    """Return a safe unified diff built from AST projections, never raw JSONC.
+
+    Without supplied ownership evidence only the hidden-change summary is shown.
+    """
+    return make_redacted_diff_with_ownership(old_text, new_text, path)
 
 
 def _paths_collide(left: Path, right: Path) -> bool:
@@ -466,6 +529,7 @@ def redact_secrets_text(
         lambda m: _replace_pair(m, conservative=conservative),
         result,
     )
+    result = _REFERENCE_RE.sub("***", result)
     for pattern in _TOKEN_PATTERNS:
         result = pattern.sub("***", result)
     result = _PLAIN_SECRET_PAIR_RE.sub(lambda m: f"{m.group(1)}***", result)
@@ -482,7 +546,7 @@ class RedactingFilter(logging.Filter):
             message = record.getMessage()
         except Exception:
             message = str(record.msg)
-        record.msg = redact_secrets_text(message)
+        record.msg = safe_display_text(message, max_length=_MAX_LOG_MESSAGE_CHARS)
         record.args = ()
         return True
 
@@ -497,8 +561,12 @@ def _scheduled_log_limits(settings: Settings | None) -> tuple[int, int]:
     return settings.logging.scheduled_max_bytes, settings.logging.scheduled_backup_count
 
 
+_LOG_CONTROL_EXCEPT_NEWLINE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+
+
 def _clean_log_value(value: object) -> str:
     text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    text = _LOG_CONTROL_EXCEPT_NEWLINE_RE.sub(" ", text)
     if len(text) > _MAX_LOG_MESSAGE_CHARS:
         text = text[:_MAX_LOG_MESSAGE_CHARS] + " ...[truncated]"
     return redact_secrets_text(text)
@@ -599,24 +667,24 @@ def write_scheduled_log_result(
         f"[scheduled-update] {finished_at.isoformat(timespec='seconds')} finished",
         f"  Started: {started_at.isoformat(timespec='seconds')}",
         f"  Finished: {finished_at.isoformat(timespec='seconds')}",
-        f"  Version: {version}",
-        f"  Result: {result}",
-        f"  Exit code: {exit_code}",
+        f"  Version: {safe_display_text(version)}",
+        f"  Result: {safe_display_text(result)}",
+        f"  Exit code: {int(exit_code)}",
         f"  Duration: {duration_seconds:.2f}s",
-        f"  Models processed: {models_processed}",
-        f"  Variants added: {variants_added}",
-        f"  Variants changed: {variants_changed}",
-        f"  Variants removed: {variants_removed}",
+        f"  Models processed: {int(models_processed)}",
+        f"  Variants added: {int(variants_added)}",
+        f"  Variants changed: {int(variants_changed)}",
+        f"  Variants removed: {int(variants_removed)}",
         f"  No changes: {'yes' if no_changes else 'no'}",
     ]
     if message:
-        lines.append(f"  Message: {message}")
+        lines.append(f"  Message: {safe_display_text(message)}")
     if target:
-        lines.append(f"  Target: {target}")
+        lines.append(f"  Target: {safe_display_text(target)}")
     if cache_info:
-        lines.append(f"  Cache: {cache_info}")
-    warning_list = [str(item) for item in warnings if str(item).strip()]
-    error_list = [str(item) for item in errors if str(item).strip()]
+        lines.append(f"  Cache: {safe_display_text(cache_info)}")
+    warning_list = [safe_display_text(item) for item in warnings if safe_display_text(item).strip()]
+    error_list = [safe_display_text(item) for item in errors if safe_display_text(item).strip()]
     lines.append(f"  Warnings: {len(warning_list)}")
     for item in warning_list:
         lines.append(f"  Warning: {item}")

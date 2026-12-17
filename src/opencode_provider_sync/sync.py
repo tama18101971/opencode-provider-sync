@@ -40,7 +40,8 @@ from .errors import (
     TransactionError,
 )
 from .logging_utils import make_redacted_diff as _safe_redacted_diff
-from .logging_utils import redact_secrets_text
+from .logging_utils import make_redacted_diff_with_ownership as _safe_redacted_diff_with_ownership
+from .logging_utils import safe_display_text
 from .paths import AppPaths, normalize_target_path
 from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_for_all
 from .recovery import (
@@ -768,11 +769,7 @@ def _plan_model(
                 )
             continue
         record = owned_records.get(item.id)
-        if (
-            record is not None
-            and record.spec.get("id") == item.id
-            and _semantic_equal(record.spec, item.data)
-        ):
+        if services.confirmed_variant_record(record, item):
             owned_ids.add(item.id)
         else:
             if record is not None:
@@ -1360,7 +1357,7 @@ def _outcome_payload(outcome: _FetchOutcome) -> dict[str, Any]:
     return {
         "status": outcome.status,
         "reason_code": outcome.reason_code,
-        "error": redact_secrets_text(str(outcome.payload)),
+        "error": safe_display_text(str(outcome.payload)),
     }
 
 
@@ -1374,23 +1371,26 @@ def _issue(
     field: str | None = None,
     params: tuple[tuple[str, str], ...] = (),
 ) -> Issue:
-    safe_params = tuple((str(key), str(value)) for key, value in params)
+    safe_params = tuple(
+        (safe_display_text(str(key)), safe_display_text(str(value))) for key, value in params
+    )
     return Issue(
-        code=code,
-        severity=severity,
-        message=redact_secrets_text(message),
-        model_key=model_key,
-        tag=tag,
-        field=field,
+        code=safe_display_text(code),
+        severity=safe_display_text(severity),
+        message=safe_display_text(message),
+        model_key=safe_display_text(model_key) if model_key is not None else None,
+        tag=safe_display_text(tag) if tag is not None else None,
+        field=safe_display_text(field) if field is not None else None,
         params=safe_params,
     )
 
 
 def _failure_message(plan: _ModelPlan) -> str:
     message = plan.error or "unknown error"
+    model_key = safe_display_text(plan.model_key)
     if not message.startswith(f"Model {plan.model_key}:"):
-        message = f"Model {plan.model_key}: {message}"
-    return message
+        message = f"Model {model_key}: {message}"
+    return safe_display_text(message)
 
 
 def _model_issues(plan: _ModelPlan) -> tuple[Issue, ...]:
@@ -1579,7 +1579,17 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                 _decision_source(plan, "skip"),
             )
         )
-    return tuple(decisions)
+    return tuple(
+        replace(
+            decision,
+            variant_id=(
+                safe_display_text(decision.variant_id) if decision.variant_id is not None else None
+            ),
+            old_tag=safe_display_text(decision.old_tag) if decision.old_tag is not None else None,
+            new_tag=safe_display_text(decision.new_tag) if decision.new_tag is not None else None,
+        )
+        for decision in decisions
+    )
 
 
 def _build_model_delta(plan: _ModelPlan, catalog_source: str | None) -> ModelDelta:
@@ -1598,13 +1608,13 @@ def _build_model_delta(plan: _ModelPlan, catalog_source: str | None) -> ModelDel
         skip_reasons = (plan.reason_code or plan.status,)
     dropped_reasons = ("max_variants",) if plan.dropped_variant_ids else ()
     return ModelDelta(
-        key=plan.model_key,
-        api_id=plan.api_model_id,
+        key=safe_display_text(plan.model_key),
+        api_id=safe_display_text(plan.api_model_id),
         status=plan.status,
         sources=tuple(sources),
-        selected_tags=tuple(plan.selected_tags),
-        spec_ids=tuple(plan.spec_ids),
-        accepted_ids=tuple(spec.id for spec in plan.accepted),
+        selected_tags=tuple(safe_display_text(tag) for tag in plan.selected_tags),
+        spec_ids=tuple(safe_display_text(item) for item in plan.spec_ids),
+        accepted_ids=tuple(safe_display_text(spec.id) for spec in plan.accepted),
         added=plan.added,
         updated=plan.updated,
         removed=plan.removed,
@@ -1615,7 +1625,7 @@ def _build_model_delta(plan: _ModelPlan, catalog_source: str | None) -> ModelDel
         issues=_model_issues(plan),
         skip_reasons=skip_reasons,
         dropped_reasons=dropped_reasons,
-        dropped_ids=tuple(plan.dropped_variant_ids),
+        dropped_ids=tuple(safe_display_text(item) for item in plan.dropped_variant_ids),
     )
 
 
@@ -1833,7 +1843,7 @@ def _prepare_update_impl(
         try:
             models_result = get_catalog()
         except ToolError as exc:
-            metadata_error = redact_secrets_text(str(exc))
+            metadata_error = safe_display_text(str(exc))
             metadata_reason_code = (
                 "incomplete_response"
                 if isinstance(exc, ModelNotFoundError)
@@ -2080,7 +2090,19 @@ def _prepare_update_impl(
         if config_changed
         else (target_snapshot.data if target_snapshot.exists else b"")
     )
-    redacted_diff = make_redacted_diff(original_text, new_text, target) if config_changed else ""
+    old_managed = services.confirmed_managed_variants(doc, state)
+    new_managed = services.confirmed_managed_variants(work_doc, new_state)
+    redacted_diff = (
+        _safe_redacted_diff_with_ownership(
+            original_text,
+            new_text,
+            target,
+            old_managed=old_managed,
+            new_managed=new_managed,
+        )
+        if config_changed
+        else ""
+    )
 
     catalog_result = catalog_state["result"]
     catalog_source = catalog_result.source if catalog_result is not None else None
@@ -2147,7 +2169,7 @@ def _prepare_update_impl(
                     "source": None,
                     "fallback_reason": None,
                     "metadata_issues": [],
-                    "error": redact_secrets_text(str(outcome.payload)),
+                    "error": safe_display_text(str(outcome.payload)),
                 }
             )
         resource_entries.append(entry)
@@ -2388,40 +2410,44 @@ def _run_update_locked(
         allow_cache_write=not options.dry_run,
     )
     for warning in prepared._state_warnings:
-        log.warning(warning)
+        log.warning(safe_display_text(warning))
     for warning in prepared._selection_warnings:
-        log.warning(warning)
+        log.warning(safe_display_text(warning))
 
     if prepared._no_models_selected:
         result.status = "no_changes"
         result.lines.append("No OpenRouter models selected for update; nothing to do.")
-        print_fn(result.lines[-1])
+        print_fn(safe_display_text(result.lines[-1]))
         return result
 
     plans = prepared._plans
     config_changed = prepared.preview.config_changed
     state_changed = prepared.preview.state_changed
 
-    result.warnings.extend(prepared._initial_warnings)
+    result.warnings.extend(safe_display_text(warning) for warning in prepared._initial_warnings)
     for plan in plans:
         result.models_processed += 1
-        result.conflicts.extend(plan.conflict_lines)
-        result.warnings.extend(plan.warnings)
+        result.conflicts.extend(safe_display_text(conflict) for conflict in plan.conflict_lines)
+        result.warnings.extend(safe_display_text(warning) for warning in plan.warnings)
         result.selected_endpoints += plan.selected_endpoints
         result.reasoning_variants += plan.reasoning_variants
         result.auto_variants += plan.auto_variants
         if options.explain and plan.explain_lines:
-            result.lines.extend(plan.explain_lines)
+            result.lines.extend(safe_display_text(line) for line in plan.explain_lines)
         if plan.status == "failed":
             result.failures.append(_failure_message(plan))
             continue
         if plan.status == "empty":
             result.lines.append(
-                f"Model {plan.model_key}: OpenRouter reports no endpoints; existing variants kept"
+                safe_display_text(
+                    f"Model {plan.model_key}: OpenRouter reports no endpoints; existing variants kept"
+                )
             )
             continue
         if plan.status == "conflict":
-            result.conflicts.append(plan.error or f"Model {plan.model_key}: conflict")
+            result.conflicts.append(
+                safe_display_text(plan.error or f"Model {plan.model_key}: conflict")
+            )
             continue
         result.variants_added += plan.added
         result.variants_updated += plan.updated
@@ -2437,12 +2463,16 @@ def _run_update_locked(
             if not parts and plan.config_changed:
                 parts.append("reordered")
             if parts:
-                result.lines.append(f"Model {plan.model_key}: {' '.join(parts)} variant(s)")
+                result.lines.append(
+                    safe_display_text(f"Model {plan.model_key}: {' '.join(parts)} variant(s)")
+                )
         if plan.status == "ok":
             result.lines.append(
-                f"Model {plan.model_key}: {plan.selected_endpoints} endpoint(s) selected, "
-                f"{plan.reasoning_variants} reasoning variant(s), "
-                f"{plan.auto_variants} auto variant(s)"
+                safe_display_text(
+                    f"Model {plan.model_key}: {plan.selected_endpoints} endpoint(s) selected, "
+                    f"{plan.reasoning_variants} reasoning variant(s), "
+                    f"{plan.auto_variants} auto variant(s)"
+                )
             )
 
     # Raw document text may contain secrets; never expose it through the result DTO.
@@ -2456,7 +2486,10 @@ def _run_update_locked(
     for plan in plans:
         if plan.status == "not_found":
             result.lines.append(
-                f"Model {plan.model_key}: not found in OpenRouter (HTTP 404); tool-owned variants removed"
+                safe_display_text(
+                    f"Model {plan.model_key}: not found in OpenRouter (HTTP 404); "
+                    "tool-owned variants removed"
+                )
             )
     for warning in result.warnings:
         log.warning(warning)
@@ -2471,7 +2504,7 @@ def _run_update_locked(
         result.status = "no_changes"
         result.lines.append("No changes: configuration is already up to date.")
         for line in result.lines:
-            print_fn(line)
+            print_fn(safe_display_text(line))
         if result.failures:
             result.exit_code = 1
             for failure in result.failures:
@@ -2479,17 +2512,17 @@ def _run_update_locked(
         return result
 
     if config_changed:
-        result.lines.append(f"Configuration: {target} ({target_source})")
+        result.lines.append(safe_display_text(f"Configuration: {target} ({target_source})"))
     if result.diff and options.show_diff:
         print_fn(result.diff)
 
     for line in result.lines:
-        print_fn(line)
+        print_fn(safe_display_text(line))
 
     if options.dry_run:
         result.status = "dry_run"
         result.lines.append("Dry run: no files were modified.")
-        print_fn(result.lines[-1])
+        print_fn(safe_display_text(result.lines[-1]))
         if result.failures:
             result.exit_code = 1
         return result
@@ -2499,7 +2532,7 @@ def _run_update_locked(
         if answer not in ("y", "yes"):
             result.status = "aborted"
             result.lines.append("Aborted; nothing was written.")
-            print_fn(result.lines[-1])
+            print_fn(safe_display_text(result.lines[-1]))
             return result
 
     _verify_prepared_unchanged(prepared)
@@ -2509,7 +2542,7 @@ def _run_update_locked(
         result.config_changed = False
         result.state_changed = False
         result.lines.append("No changes: configuration is already up to date.")
-        print_fn(result.lines[-1])
+        print_fn(safe_display_text(result.lines[-1]))
         if result.failures:
             result.exit_code = 1
             for failure in result.failures:
@@ -2525,11 +2558,11 @@ def _run_update_locked(
     result.backup_name = commit.backup_name
     if result.backup_name:
         log.debug("Backup verified: %s", result.backup_name)
-        result.lines.append(f"Backup: {result.backup_name}")
-        print_fn(result.lines[-1])
+        result.lines.append(f"Backup: {safe_display_text(result.backup_name)}")
+        print_fn(safe_display_text(result.lines[-1]))
     result.status = "partial" if result.failures else "applied"
-    result.lines.append(f"Updated {target}")
-    print_fn(result.lines[-1])
+    result.lines.append(safe_display_text(f"Updated {target}"))
+    print_fn(safe_display_text(result.lines[-1]))
     if result.failures:
         result.exit_code = 1
         for failure in result.failures:

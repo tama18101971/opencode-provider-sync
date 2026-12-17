@@ -622,6 +622,65 @@ def test_backup_and_restore_commands(
     assert "not found" in capsys.readouterr().err.lower()
 
 
+def test_backup_list_sanitizes_manifest_reason_and_control_chars(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    manager.create(
+        original.encode("utf-8"),
+        target_path=str(target),
+        reason="manual\n\x1b[31m{env:SYNTHETIC_MANIFEST_ENV}",
+    )
+    assert cli.main(["backup", "--config", str(target), "--list"]) == 0
+    captured = capsys.readouterr()
+    for channel in (captured.out, captured.err):
+        assert "SYNTHETIC_MANIFEST_ENV" not in channel
+        assert "\x1b" not in channel
+    assert "manual" not in captured.out
+
+
+def test_restore_diff_hides_unowned_provider_variant_secret(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    current = (
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{{\n'
+        '      "id": "Provider: {env:SYNTHETIC_RESTORE_CURRENT}",\n'
+        '      "body": {"provider": {"only": ["org/SYNTHETIC_RESTORE_CURRENT_TAG"]}}\n'
+        "    }]}\n"
+        "  }}}\n"
+        "}\n"
+    )
+    backup = (
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{{\n'
+        '      "id": "Provider: {env:SYNTHETIC_RESTORE_BACKUP}",\n'
+        '      "body": {"provider": {"only": ["org/SYNTHETIC_RESTORE_BACKUP_TAG"]}}\n'
+        "    }]}\n"
+        "  }}}\n"
+        "}\n"
+    )
+    _write(target, current)
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    info, _ = manager.create(backup.encode("utf-8"), target_path=str(target), reason="manual")
+    assert cli.main(["restore", "--config", str(target), info.name, "--dry-run", "--diff"]) == 0
+    captured = capsys.readouterr()
+    for channel in (captured.out, captured.err):
+        for marker in (
+            "SYNTHETIC_RESTORE_CURRENT",
+            "SYNTHETIC_RESTORE_BACKUP",
+            "SYNTHETIC_RESTORE_CURRENT_TAG",
+            "SYNTHETIC_RESTORE_BACKUP_TAG",
+        ):
+            assert marker not in channel
+
+
 def test_backup_dry_run_writes_nothing(
     env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:

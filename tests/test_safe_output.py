@@ -12,21 +12,26 @@ import opencode_provider_sync.logging_utils as logging_utils
 import opencode_provider_sync.sync as sync
 from conftest import (
     FakeClient,
+    FakeOpener,
+    FakeResponse,
     IsolatedEnv,
     make_endpoint,
     make_endpoints,
     make_model_info,
 )
+from opencode_provider_sync.api import OpenRouterClient
 from opencode_provider_sync.backup import BackupManager
 from opencode_provider_sync.errors import SettingsError
 from opencode_provider_sync.logging_utils import (
     make_redacted_diff,
+    make_redacted_diff_with_ownership,
+    scheduled_log_path,
     setup_logging,
 )
 from opencode_provider_sync.paths import AppPaths
 from opencode_provider_sync.providers import ModelReasoning
 from opencode_provider_sync.settings import LoggingSettings, Settings
-from opencode_provider_sync.sync import UpdateOptions, run_update
+from opencode_provider_sync.sync import UpdateOptions, UpdateRequest, prepare_update, run_update
 
 MODEL = "deepseek/test-model"
 
@@ -120,7 +125,13 @@ def test_make_redacted_diff_projects_safe_fields_and_hides_markers() -> None:
             '"only": ["together/fp8"],',
         )
     )
-    diff = make_redacted_diff(old, new, Path("opencode.jsonc"))
+    diff = make_redacted_diff_with_ownership(
+        old,
+        new,
+        Path("opencode.jsonc"),
+        old_managed={MODEL: frozenset({"Provider: Existing | High"})},
+        new_managed={MODEL: frozenset({"Provider: Together | High"})},
+    )
     assert "Provider: Existing | High" in diff
     assert "Provider: Together | High" in diff
     assert '"effort": "high"' in diff
@@ -188,11 +199,246 @@ def test_make_redacted_diff_handles_crlf_and_ignores_invalid_safe_values() -> No
         "}\r\n"
     )
     new = old.replace('"only": ["venice/fp8"]', '"only": ["together/fp8"]')
-    diff = make_redacted_diff(old, new, Path("opencode.jsonc"))
+    diff = make_redacted_diff_with_ownership(
+        old,
+        new,
+        Path("opencode.jsonc"),
+        old_managed={MODEL: frozenset({"Provider: Venice"})},
+        new_managed={MODEL: frozenset({"Provider: Venice"})},
+    )
     assert "Provider: Venice" in diff
     assert "together/fp8" in diff
     assert "bogus" not in diff
     assert "SYNTHETIC_CRLF_COMMENT" not in diff
+
+
+def test_make_redacted_diff_requires_ownership_evidence_and_redacts_references() -> None:
+    old = '{"providers": {"openrouter": {"models": {}}}}\n'
+    new = (
+        "{\n"
+        '  "providers": {\n'
+        '    "openrouter": {\n'
+        '      "models": {\n'
+        f'        "{MODEL}": {{\n'
+        '          "variants": [\n'
+        "            {\n"
+        '              "id": "Provider: {env:AUDIT_DIFF_NAME}",\n'
+        '              "body": {"provider": {"only": ["org/AUDIT_TAG_42"]}}\n'
+        "            },\n"
+        "            {\n"
+        '              "id": "{file:AUDIT_PRIVATE_PATH}",\n'
+        '              "body": {"provider": {"only": ["org/PRIVATE_TAG"]}}\n'
+        "            }\n"
+        "          ]\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    # The public three-argument signature stays compatible and without ownership
+    # evidence it must not project any variant data.
+    diff = make_redacted_diff(old, new, Path("opencode.jsonc"))
+    for marker in (
+        "AUDIT_DIFF_NAME",
+        "AUDIT_TAG_42",
+        "AUDIT_PRIVATE_PATH",
+        "PRIVATE_TAG",
+    ):
+        assert marker not in diff
+    assert "Hidden configuration content changed" in diff
+
+    # Supplying an unrelated managed id is not ownership for this variant either.
+    unrelated = make_redacted_diff_with_ownership(
+        old,
+        new,
+        Path("opencode.jsonc"),
+        old_managed={},
+        new_managed={MODEL: frozenset({"Provider: Other"})},
+    )
+    for marker in ("AUDIT_DIFF_NAME", "AUDIT_TAG_42", "AUDIT_PRIVATE_PATH"):
+        assert marker not in unrelated
+
+
+def test_make_redacted_diff_checks_ownership_separately_for_each_side() -> None:
+    old = _config_with_markers()
+    new = old.replace('"only": ["venice/fp8"]', '"only": ["org/SYNTHETIC_NEW_TAG"]').replace(
+        '"effort": "high"', '"effort": "low"'
+    )
+    diff = make_redacted_diff_with_ownership(
+        old,
+        new,
+        Path("opencode.jsonc"),
+        old_managed={MODEL: frozenset({"Provider: Existing | High"})},
+        new_managed={},
+    )
+    assert "Provider: Existing | High" in diff
+    assert "SYNTHETIC_NEW_TAG" not in diff
+    assert '"effort": "low"' not in diff
+    assert "Hidden configuration content changed" in diff
+
+
+def test_update_preview_hides_unowned_provider_variant_and_keeps_managed_diff(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = (
+        "{\n"
+        '  "providers": {\n'
+        '    "openrouter": {\n'
+        '      "models": {\n'
+        f'        "{MODEL}": {{\n'
+        '          "variants": [\n'
+        "            {\n"
+        '              "id": "Provider: {env:SYNTHETIC_PREVIEW_ENV}",\n'
+        '              "body": {"provider": {"only": ["org/SYNTHETIC_PREVIEW_TAG"]}}\n'
+        "            },\n"
+        "            {\n"
+        '              "id": "{file:SYNTHETIC_PREVIEW_FILE}",\n'
+        '              "body": {"provider": {"only": ["org/SYNTHETIC_PREVIEW_TAG"]}}\n'
+        "            }\n"
+        "          ]\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    _write(target, original)
+    request = UpdateRequest(
+        target=target,
+        target_source="test",
+        paths=env.paths,
+        settings=Settings(min_providers=2),
+        options=UpdateOptions(),
+    )
+    prepared = prepare_update(request, client=FakeClient({MODEL: _endpoints()}))
+    assert "Provider: Venice" in prepared.preview.redacted_diff
+    public_preview = (
+        prepared.preview.redacted_diff
+        + repr(prepared.preview)
+        + repr(prepared.preview.models)
+        + repr(prepared.preview.issues)
+        + repr(prepared)
+    )
+    for marker in (
+        "SYNTHETIC_PREVIEW_ENV",
+        "SYNTHETIC_PREVIEW_TAG",
+        "SYNTHETIC_PREVIEW_FILE",
+    ):
+        assert marker not in public_preview
+
+
+def test_cli_update_hides_manual_provider_secret_from_all_channels(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{{\n'
+        '      "id": "Provider: {env:SYNTHETIC_MANUAL_ENV}",\n'
+        '      "body": {"provider": {"only": ["org/SYNTHETIC_MANUAL_TAG"]}}\n'
+        "    }]}\n"
+        "  }}}\n"
+        "}\n",
+    )
+    log_file = env.root / "logs" / "manual-safe.log"
+    settings_file = env.root / "manual-settings.toml"
+    settings_file.write_text(
+        f'min_providers = 2\n[logging]\nlevel = "DEBUG"\nfile = "{log_file.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    rc = cli.main(
+        [
+            "update",
+            "--config",
+            str(target),
+            "--settings",
+            str(settings_file),
+            "--yes",
+            "--no-cache",
+            "--diff",
+            "--verbose",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "Provider: Venice" in captured.out
+    channels = [captured.out, captured.err]
+    if log_file.is_file():
+        channels.append(log_file.read_text(encoding="utf-8"))
+    if scheduled_log_path(env.paths).is_file():
+        channels.append(scheduled_log_path(env.paths).read_text(encoding="utf-8"))
+    for channel in channels:
+        for marker in (
+            "SYNTHETIC_MANUAL_ENV",
+            "SYNTHETIC_MANUAL_TAG",
+            "{env:",
+        ):
+            assert marker not in channel
+
+
+def test_cli_update_hides_http_error_content_from_all_channels(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": []}}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    log_file = env.root / "logs" / "http-safe.log"
+    settings_file = env.root / "http-settings.toml"
+    settings_file.write_text(
+        f'min_providers = 2\n[logging]\nlevel = "DEBUG"\nfile = "{log_file.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    payload = {
+        "data": {
+            "id": {"value": "{file:SYNTHETIC_HTTP_SECRET}"},
+            "endpoints": [],
+        }
+    }
+    client = OpenRouterClient(
+        Settings(),
+        None,
+        no_cache=True,
+        dry_run=True,
+        opener=FakeOpener([FakeResponse(payload)]),
+    )
+    _patch_fake(monkeypatch, client)
+    rc = cli.main(
+        [
+            "update",
+            "--config",
+            str(target),
+            "--settings",
+            str(settings_file),
+            "--yes",
+            "--no-cache",
+            "--verbose",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    channels = [captured.out, captured.err]
+    if log_file.is_file():
+        channels.append(log_file.read_text(encoding="utf-8"))
+    if scheduled_log_path(env.paths).is_file():
+        channels.append(scheduled_log_path(env.paths).read_text(encoding="utf-8"))
+    for channel in channels:
+        assert "SYNTHETIC_HTTP_SECRET" not in channel
+        assert "{file:" not in channel
 
 
 def test_make_redacted_diff_swallows_parse_exception_without_leaking(

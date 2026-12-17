@@ -168,14 +168,14 @@ def validate_model_id(model_id: str) -> str:
         raise ApiError("Invalid OpenRouter model id: leading/trailing whitespace")
     parts = model_id.split("/")
     if len(parts) != 2 or any(not part for part in parts):
-        raise ApiError(f"Invalid OpenRouter model id (expected author/model): {model_id!r}")
+        raise ApiError("Invalid OpenRouter model id (expected author/model)")
     allowed_extra = set("._~:@+-")
     for part in parts:
         if part in (".", ".."):
-            raise ApiError(f"Invalid OpenRouter model id: {model_id!r}")
+            raise ApiError("Invalid OpenRouter model id")
         for ch in part:
             if not (ch.isascii() and (ch.isalnum() or ch in allowed_extra)):
-                raise ApiError(f"Invalid character in OpenRouter model id: {model_id!r}")
+                raise ApiError("Invalid character in OpenRouter model id")
     return model_id
 
 
@@ -411,18 +411,18 @@ def normalize_models_payload(raw: Any) -> dict[str, Any]:
         if not isinstance(model_id, str) or not model_id.strip():
             raise IncompleteResponseError(f"Model list entry #{index} has no valid id")
         if model_id in seen:
-            raise IncompleteResponseError(f"Model list contains duplicate id {model_id!r}")
+            raise IncompleteResponseError(f"Model list entry #{index} duplicates an earlier id")
         seen.add(model_id)
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
             name = model_id
         pricing = item.get("pricing")
         if not isinstance(pricing, dict):
-            raise IncompleteResponseError(f"Model {model_id!r} has no pricing object")
+            raise IncompleteResponseError(f"Model list entry #{index} has no pricing object")
         prompt_valid, prompt = _parse_model_list_price(pricing.get("prompt"))
         completion_valid, completion = _parse_model_list_price(pricing.get("completion"))
         if not prompt_valid or not completion_valid:
-            raise IncompleteResponseError(f"Model {model_id!r} has invalid pricing")
+            raise IncompleteResponseError(f"Model list entry #{index} has invalid pricing")
         raw_context = item.get("context_length")
         context = _int_or_none(raw_context)
         if raw_context is not None and context is None:
@@ -472,9 +472,7 @@ def models_from_normalized(normalized: Any) -> list[ModelInfo]:
         if not isinstance(model_id, str) or not model_id or not isinstance(name, str):
             raise IncompleteResponseError("Normalized model entry lacks id/name")
         if model_id in seen_ids:
-            raise IncompleteResponseError(
-                f"Normalized model list contains duplicate id {model_id!r}"
-            )
+            raise IncompleteResponseError("Normalized model list contains a duplicate id")
         seen_ids.add(model_id)
 
         raw_prompt = item.get("prompt_price")
@@ -517,7 +515,7 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
     response_id = data.get("id")
     if not isinstance(response_id, str) or response_id != expected_model_id:
         raise IncompleteResponseError(
-            f"Endpoints response is for a different model ({response_id!r} != {expected_model_id!r})"
+            "Endpoints response field 'id' does not match the requested model"
         )
     endpoints_raw = data.get("endpoints")
     if not isinstance(endpoints_raw, list):
@@ -556,21 +554,23 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
         tag = item.get("tag")
         provider_name = item.get("provider_name")
         if not isinstance(tag, str) or not tag.strip():
-            raise IncompleteResponseError(f"Endpoint #{index} has no valid tag")
+            raise IncompleteResponseError(f"Endpoint #{index} has no valid tag field")
         if not isinstance(provider_name, str) or not provider_name.strip():
-            raise IncompleteResponseError(f"Endpoint #{index} ({tag}) has no valid provider_name")
+            raise IncompleteResponseError(f"Endpoint #{index} has no valid provider_name field")
         tag = tag.strip()
         provider_name = provider_name.strip()
         if tag in seen_tags:
-            raise IncompleteResponseError(f"Endpoints response contains duplicate tag {tag!r}")
+            raise IncompleteResponseError(f"Endpoints response duplicates tag at index #{index}")
         seen_tags.add(tag)
         pricing = item.get("pricing")
         if not isinstance(pricing, dict):
-            raise IncompleteResponseError(f"Endpoint {tag} has no pricing object")
+            raise IncompleteResponseError(f"Endpoint #{index} has no pricing object")
         prompt = _parse_decimal(pricing.get("prompt"))
         completion = _parse_decimal(pricing.get("completion"))
         if prompt is None or completion is None:
-            raise IncompleteResponseError(f"Endpoint {tag} has invalid prompt/completion pricing")
+            raise IncompleteResponseError(
+                f"Endpoint #{index} has invalid prompt/completion pricing"
+            )
         raw_discount = pricing.get("discount")
         discount = _parse_discount(raw_discount)
         if "discount" in pricing and raw_discount is not None:
@@ -590,9 +590,9 @@ def normalize_endpoints_payload(raw: Any, expected_model_id: str) -> dict[str, A
         else:
             supported_raw = item.get("supported_parameters")
             if not isinstance(supported_raw, list):
-                raise IncompleteResponseError(f"Endpoint {tag} has invalid supported_parameters")
+                raise IncompleteResponseError(f"Endpoint #{index} has invalid supported_parameters")
             if any(not isinstance(param, str) for param in supported_raw):
-                raise IncompleteResponseError(f"Endpoint {tag} has invalid supported_parameters")
+                raise IncompleteResponseError(f"Endpoint #{index} has invalid supported_parameters")
             supported = list(supported_raw)
         raw_context = item.get("context_length")
         context_length = _int_or_none(raw_context)
@@ -662,12 +662,12 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
             return None
         parsed = _parse_decimal(raw)
         if parsed is None:
-            raise IncompleteResponseError(f"Normalized endpoint {tag} has invalid {key}")
+            raise IncompleteResponseError(f"Normalized endpoint has invalid {key}")
         return parsed
 
-    for item in normalized["endpoints"]:
+    for index, item in enumerate(normalized["endpoints"]):
         if not isinstance(item, dict):
-            raise IncompleteResponseError("Normalized endpoint entry is malformed")
+            raise IncompleteResponseError(f"Normalized endpoint #{index} is malformed")
         tag = item.get("tag")
         provider_name = item.get("provider_name")
         if (
@@ -676,14 +676,14 @@ def endpoints_from_normalized(normalized: Any) -> list[ProviderEndpoint]:
             or not isinstance(provider_name, str)
             or not provider_name
         ):
-            raise IncompleteResponseError("Normalized endpoint entry lacks tag/provider_name")
+            raise IncompleteResponseError(f"Normalized endpoint #{index} lacks tag/provider_name")
         if tag in seen:
-            raise IncompleteResponseError(f"Normalized endpoints contain duplicate tag {tag!r}")
+            raise IncompleteResponseError(f"Normalized endpoints duplicate tag at index #{index}")
         seen.add(tag)
         input_price = _parse_decimal(item.get("input_price"))
         output_price = _parse_decimal(item.get("output_price"))
         if input_price is None or output_price is None:
-            raise IncompleteResponseError(f"Normalized endpoint {tag} has invalid pricing")
+            raise IncompleteResponseError(f"Normalized endpoint #{index} has invalid pricing")
         discount = _parse_decimal(item.get("discount"))
         supported_raw = item.get("supported_parameters")
         supported = (
@@ -926,10 +926,8 @@ class OpenRouterClient:
                 try:
                     text = response.body.decode("utf-8-sig")
                     data = json.loads(text)
-                except (UnicodeDecodeError, ValueError) as exc:
-                    raise _InvalidResponseError(
-                        f"OpenRouter returned invalid JSON: {exc}"
-                    ) from None
+                except (UnicodeDecodeError, ValueError):
+                    raise _InvalidResponseError("OpenRouter returned invalid JSON") from None
                 if not isinstance(data, (dict, list)):
                     raise _InvalidResponseError("OpenRouter returned an unexpected JSON value")
                 return data
@@ -1008,9 +1006,7 @@ class OpenRouterClient:
                 if not body:
                     raise IncompleteResponseError("OpenRouter returned an empty response body")
                 if content_type and "json" not in content_type.lower():
-                    raise _InvalidResponseError(
-                        f"OpenRouter returned unexpected Content-Type {content_type!r}"
-                    )
+                    raise _InvalidResponseError("OpenRouter returned unexpected Content-Type")
                 return _HttpResponse(
                     status=status,
                     content_type=content_type,
@@ -1048,10 +1044,8 @@ class OpenRouterClient:
         except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
-                raise _TimeoutNetworkError(
-                    f"Network error while contacting OpenRouter: {reason}"
-                ) from None
-            raise NetworkError(f"Network error while contacting OpenRouter: {reason}") from None
+                raise _TimeoutNetworkError("Network timeout while contacting OpenRouter") from None
+            raise NetworkError("Network error while contacting OpenRouter") from None
 
 
 class _RetryableHttpError(Exception):

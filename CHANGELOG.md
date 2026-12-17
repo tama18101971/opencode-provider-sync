@@ -119,6 +119,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Atomic replacement re-checks the expected snapshot before every retry attempt, and rollback after
   a state write failure only reverts bytes that match what was just written, leaving external edits
   and foreign new files untouched.
+- Update and restore diffs now project variant fields only when R1 ownership is confirmed separately
+  for each side of the comparison; otherwise only the hidden-change summary is shown. The public
+  `make_redacted_diff(old_text, new_text, path)` signature remains compatible.
+- Displayed configuration previews, CLI output, errors, logs and scheduled logs now redact
+  `{env:...}`/`{file:...}` references, tokens and control characters; API transport errors omit
+  response content, and damaged or foreign backup manifests expose only validated fields or a safe
+  reason code.
 
 ## [0.2.0] - 2026-12-16
 

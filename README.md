@@ -752,8 +752,10 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
   API model id are refused before any network request or write.
 - Transactional writes with lock, conflict check, verified backup, atomic replace and rollback.
 - `--dry-run` writes nothing (no config, backups, state, cache or log file).
-- Secrets are redacted from logs and diffs, including the persistent rotating
-  `scheduled-update.log`.
+- Secrets, `{env:...}`/`{file:...}` references and control characters are redacted from previews,
+  errors, logs and diffs, including the persistent rotating `scheduled-update.log`. Diff projections
+  show variant fields only when ownership is confirmed for that side of the comparison; damaged
+  manifests and HTTP errors expose only safe fields/codes.
 - No admin rights; installer does not change PowerShell execution policy; no background tasks
   without consent; scheduled-update logs are bounded by size and archive count.
 

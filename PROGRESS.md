@@ -5,9 +5,10 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 and control-point A task R1 completed per
+- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R2 completed per
   `docs/GUI_PROGRESS.md`
-  (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
+  (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
+  safe diff/preview/output redaction, metadata
   reliability/generation completion, safe AST-projected diff/output with log path collision
   protection, shared read services/client configuration with metadata refresh and cache
   token pricing, read-only update plan preparation with fingerprints/decisions/issues,

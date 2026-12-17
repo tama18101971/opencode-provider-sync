@@ -404,6 +404,86 @@ def test_prepare_and_apply_restore_roundtrip_with_pre_restore_backup(
     assert sorted(p.name for p in backup.info.path.parent.iterdir()) == backups_before
 
 
+def test_restore_diff_uses_ownership_evidence_for_each_side(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings()
+    settings_version = _settings_version(env)
+
+    def config_with(managed_provider: str, secret_name: str, secret_tag: str) -> str:
+        managed_id = f"Provider: {managed_provider}"
+        managed_tag = f"{managed_provider.lower()}/fp8"
+        return (
+            "{\n"
+            '  "providers": {"openrouter": {"models": {\n'
+            f'    "{MODEL}": {{"variants": [\n'
+            "      {\n"
+            f'        "id": "{managed_id}",\n'
+            f'        "body": {{"provider": {{"only": ["{managed_tag}"]}}}}\n'
+            "      },\n"
+            "      {\n"
+            f'        "id": "Provider: {{env:{secret_name}}}",\n'
+            f'        "body": {{"provider": {{"only": ["org/{secret_tag}"]}}}}\n'
+            "      }\n"
+            "    ]}\n"
+            "  }}}\n"
+            "}\n"
+        )
+
+    current_config = config_with(
+        "CurrentManaged", "SYNTHETIC_CURRENT_SECRET", "SYNTHETIC_CURRENT_TAG"
+    )
+    backup_config = config_with("BackupManaged", "SYNTHETIC_BACKUP_SECRET", "SYNTHETIC_BACKUP_TAG")
+    _write(target, current_config)
+    _write_state(env, target, "CurrentManaged")
+    manager = _manager(env, target)
+    info, _ = manager.create(
+        backup_config.encode("utf-8"),
+        target_path=str(target),
+        reason="manual",
+        state_data=_state_bytes(target, "BackupManaged"),
+    )
+    prepared = prepare_restore(
+        target,
+        info.name,
+        settings,
+        env.paths,
+        settings_version=settings_version,
+    )
+    diff = prepared.redacted_diff
+    assert "Provider: CurrentManaged" in diff
+    assert "Provider: BackupManaged" in diff
+    for marker in (
+        "SYNTHETIC_CURRENT_SECRET",
+        "SYNTHETIC_CURRENT_TAG",
+        "SYNTHETIC_BACKUP_SECRET",
+        "SYNTHETIC_BACKUP_TAG",
+    ):
+        assert marker not in diff
+        assert marker not in repr(prepared)
+
+
+def test_list_copies_sanitizes_manifest_reason_references_and_controls(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    manager = _manager(env, target)
+    info, _ = manager.create(
+        _config().encode("utf-8"),
+        target_path=str(target),
+        reason="manual\n\x1b[31m{env:SYNTHETIC_MANIFEST_REASON}",
+    )
+    rows = list_copies(target, _settings(), env.paths)
+    row = next(row for row in rows if row.info is not None and row.info.name == info.name)
+    assert "SYNTHETIC_MANIFEST_REASON" not in row.info.reason
+    assert "\x1b" not in row.info.reason
+    assert "\n" not in row.info.reason
+
+
 def test_prepare_restore_rejects_corrupt_invalid_and_bad_state(
     isolated_env: IsolatedEnv,
 ) -> None:

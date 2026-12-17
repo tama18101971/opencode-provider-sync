@@ -10,21 +10,22 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from .api import FetchResult, OpenRouterClient
 from .cache import ApiCache
-from .config import ConfigDocument, check_config_structure
+from .config import ConfigDocument, VariantItemInfo, check_config_structure
 from .errors import ConfigError, ToolError
-from .logging_utils import redact_secrets_text
+from .jsonc import semantic_equal
+from .logging_utils import safe_display_text
 from .paths import AppPaths, normalize_target_path
 from .providers import ModelInfo, ProviderEndpoint, sort_value_unavailable_for_all
 from .selection import SelectionPlan, plan_selection
 from .settings import Settings
-from .state import StateStore
+from .state import ModelRecord, StateStore, TargetState, VariantRecord
 from .transaction import FileSnapshot
 
 
@@ -147,6 +148,58 @@ def configured_models(doc: ConfigDocument) -> tuple[ModelRef, ...]:
     return tuple(refs)
 
 
+def confirmed_variant_record(record: VariantRecord | None, item: VariantItemInfo) -> bool:
+    """R1 ownership confirmation for one configured variant."""
+    return (
+        record is not None
+        and item.id is not None
+        and record.spec.get("id") == item.id
+        and semantic_equal(record.spec, item.data)
+    )
+
+
+def confirmed_managed_ids(
+    api_id: str,
+    state_model: ModelRecord | None,
+    items: Sequence[VariantItemInfo],
+) -> set[str]:
+    """Return variant ids confirmed by R1 ownership for one model side."""
+    if state_model is None or state_model.api_model_id != api_id:
+        return set()
+    id_counts: dict[str, int] = {}
+    for item in items:
+        if item.id is not None:
+            id_counts[item.id] = id_counts.get(item.id, 0) + 1
+    owned: set[str] = set()
+    for item in items:
+        if item.id is None or id_counts.get(item.id, 0) > 1:
+            continue
+        if confirmed_variant_record(state_model.variants.get(item.id), item):
+            owned.add(item.id)
+    return owned
+
+
+def confirmed_managed_variants(
+    doc: ConfigDocument, state: TargetState
+) -> dict[str, frozenset[str]]:
+    """Build per-model ownership evidence for diff projection from config and state."""
+    evidence: dict[str, frozenset[str]] = {}
+    for model_key, model_cfg in doc.openrouter_models_v2().items():
+        raw_model_id = model_cfg.get("modelID")
+        api_id = (
+            raw_model_id.strip()
+            if isinstance(raw_model_id, str) and raw_model_id.strip()
+            else model_key
+        )
+        info = doc.get_variant_info(model_key)
+        if info.model_exists and info.variants_present and not info.variants_is_array:
+            continue
+        owned = confirmed_managed_ids(api_id, state.models.get(model_key), info.items)
+        if owned:
+            evidence[model_key] = frozenset(owned)
+    return evidence
+
+
 def effective_settings(
     settings: Settings,
     key: str,
@@ -251,7 +304,7 @@ def inspect_target(target: Path, settings: Settings, paths: AppPaths) -> TargetI
             Issue(
                 code="config_invalid",
                 severity="error",
-                message=redact_secrets_text(str(exc)),
+                message=safe_display_text(str(exc)),
                 field="configuration",
             )
         )
@@ -265,7 +318,7 @@ def inspect_target(target: Path, settings: Settings, paths: AppPaths) -> TargetI
                     Issue(
                         code="config_structure",
                         severity="error",
-                        message=redact_secrets_text(problem),
+                        message=safe_display_text(problem),
                         field="configuration",
                     )
                 )
@@ -291,7 +344,7 @@ def inspect_target(target: Path, settings: Settings, paths: AppPaths) -> TargetI
             Issue(
                 code="state_warning",
                 severity="warning",
-                message=redact_secrets_text(warning),
+                message=safe_display_text(warning),
                 field="state",
             )
         )
@@ -310,7 +363,7 @@ def inspect_target(target: Path, settings: Settings, paths: AppPaths) -> TargetI
             Issue(
                 code="cache_stats_error",
                 severity="warning",
-                message=redact_secrets_text(f"Cannot read API cache statistics: {exc}"),
+                message=safe_display_text(f"Cannot read API cache statistics: {exc}"),
                 field="cache",
             )
         )

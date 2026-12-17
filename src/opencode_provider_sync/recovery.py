@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -22,9 +23,13 @@ from .errors import (
     ToolError,
     TransactionError,
 )
-from .logging_utils import make_redacted_diff, redact_secrets_text, safe_diff_unavailable
+from .logging_utils import (
+    make_redacted_diff_with_ownership,
+    safe_diff_unavailable,
+    safe_display_text,
+)
 from .paths import AppPaths, normalize_target_path, target_id
-from .services import FileVersion, Issue
+from .services import FileVersion, Issue, confirmed_managed_variants
 from .settings import Settings
 from .state import (
     FileLock,
@@ -127,7 +132,7 @@ class PreparedRestore:
     def __repr__(self) -> str:
         return (
             f"PreparedRestore(prepared_id={self.prepared_id!r}, "
-            f"target={str(self.target)!r}, name={self.name!r}, "
+            f"target={safe_display_text(self.target)!r}, name={safe_display_text(self.name)!r}, "
             f"state_present={self.state_present!r}, no_change={self.no_change!r})"
         )
 
@@ -172,10 +177,10 @@ marker_path = recovery_marker_path
 
 def _issue(code: str, severity: str, message: str, *, field: str = "recovery") -> Issue:
     return Issue(
-        code=code,
-        severity=severity,
-        message=redact_secrets_text(message),
-        field=field,
+        code=safe_display_text(code),
+        severity=safe_display_text(severity),
+        message=safe_display_text(message),
+        field=safe_display_text(field),
     )
 
 
@@ -333,9 +338,9 @@ def _recovery_required_check(
     return RecoveryCheck(
         status="recovery_required",
         marker_path=marker_path_value,
-        backup_name=backup_name,
+        backup_name=safe_display_text(backup_name) if backup_name is not None else None,
         issues=(_issue("recovery_required", "error", message),),
-        message=redact_secrets_text(message),
+        message=safe_display_text(message),
     )
 
 
@@ -410,17 +415,16 @@ def _backup_dir_lock(paths: AppPaths, directory: Path, timeout: float) -> FileLo
     return FileLock(paths.lock_file_for_target(directory), timeout=timeout)
 
 
-def _strict_parse_backup(target: Path, backup_bytes: bytes) -> str:
+def _strict_parse_backup(target: Path, backup_bytes: bytes) -> ConfigDocument:
     encoding = detect_codec(backup_bytes)
     try:
         text = backup_bytes.decode(encoding)
-    except UnicodeDecodeError as exc:
-        raise BackupError(f"Backup cannot be decoded: {exc}") from None
+    except UnicodeDecodeError:
+        raise BackupError("Backup cannot be decoded") from None
     try:
-        ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
-    except ConfigError as exc:
-        raise BackupError(f"Backup is not a valid OpenCode configuration: {exc}") from None
-    return text
+        return ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
+    except ConfigError:
+        raise BackupError("Backup is not a valid OpenCode configuration") from None
 
 
 def _version_payload(version: FileVersion) -> dict[str, Any]:
@@ -445,25 +449,25 @@ def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[Copy
         return ()
     rows: list[CopyRow] = []
     seen_names: set[str] = set()
-    for info in manager.list_backups():
-        seen_names.add(info.name)
+    for raw_info in manager.list_backups():
+        seen_names.add(raw_info.name)
         issues: list[Issue] = []
         integrity = "ok"
         try:
-            manager.verify(info)
+            manager.verify(raw_info)
         except BackupError:
             integrity = "invalid"
             issues.append(
                 _issue(
                     "backup_corrupt",
                     "warning",
-                    f"Backup {info.name} failed integrity verification.",
+                    f"Backup {raw_info.name} failed integrity verification.",
                     field="backup",
                 )
             )
-        state_present = info.state_present if isinstance(info.state_present, bool) else None
+        state_present = raw_info.state_present if isinstance(raw_info.state_present, bool) else None
         try:
-            state_bytes = manager.verify_state(info)
+            state_bytes = manager.verify_state(raw_info)
         except BackupError:
             integrity = "invalid"
             state_bytes = None
@@ -471,7 +475,7 @@ def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[Copy
                 _issue(
                     "backup_state_invalid",
                     "warning",
-                    f"Backup {info.name} has invalid ownership state metadata.",
+                    f"Backup {raw_info.name} has invalid ownership state metadata.",
                     field="backup",
                 )
             )
@@ -483,10 +487,27 @@ def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[Copy
                     _issue(
                         "backup_state_invalid",
                         "warning",
-                        f"Backup {info.name} has invalid ownership state ({problem}).",
+                        f"Backup {raw_info.name} has invalid ownership state ({problem}).",
                         field="backup",
                     )
                 )
+        reason = raw_info.reason
+        safe_reason = (
+            reason if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", reason) else "invalid"
+        )
+        digest = raw_info.sha256
+        safe_digest = digest if re.fullmatch(r"[0-9a-fA-F]{64}", digest) else "invalid"
+        try:
+            datetime.fromisoformat(raw_info.created_at)
+            safe_created = safe_display_text(raw_info.created_at)
+        except (TypeError, ValueError, OverflowError):
+            safe_created = "invalid"
+        info = replace(
+            raw_info,
+            reason=safe_reason,
+            created_at=safe_created,
+            sha256=safe_digest,
+        )
         rows.append(
             CopyRow(
                 info=info,
@@ -739,7 +760,8 @@ def prepare_restore(
                 field="backup",
             )
         )
-    backup_text = _strict_parse_backup(target_path, backup_bytes)
+    backup_doc = _strict_parse_backup(target_path, backup_bytes)
+    backup_text = backup_doc.text
 
     try:
         current_settings_version = FileVersion.from_path(Path(settings_version.normalized_path))
@@ -762,11 +784,12 @@ def prepare_restore(
 
     current_text = ""
     current_decode_failed = False
+    current_doc: ConfigDocument | None = None
     if target_snapshot.exists:
         try:
             encoding = detect_codec(target_snapshot.data)
             current_text = target_snapshot.data.decode(encoding)
-            ConfigDocument.from_text(
+            current_doc = ConfigDocument.from_text(
                 target_path,
                 current_text,
                 exists=True,
@@ -776,6 +799,7 @@ def prepare_restore(
         except (UnicodeDecodeError, ConfigError):
             current_text = ""
             current_decode_failed = True
+            current_doc = None
             issues.append(
                 _issue(
                     "current_config_unreadable",
@@ -832,7 +856,31 @@ def prepare_restore(
     elif current_decode_failed:
         redacted_diff = safe_diff_unavailable(target_path)
     else:
-        redacted_diff = make_redacted_diff(current_text, backup_text, target_path)
+        current_state, _ = state_store.load_bytes(
+            state_snapshot.data if state_snapshot.exists else None,
+            exists=state_snapshot.exists,
+        )
+        if state_present is True and state_bytes is not None:
+            backup_state, _ = state_store.load_bytes(state_bytes, exists=True)
+        else:
+            backup_state, _ = state_store.load_bytes(None, exists=False)
+        old_managed = (
+            confirmed_managed_variants(current_doc, current_state)
+            if current_doc is not None
+            else {}
+        )
+        new_managed = (
+            confirmed_managed_variants(backup_doc, backup_state)
+            if state_present is True and state_bytes is not None
+            else {}
+        )
+        redacted_diff = make_redacted_diff_with_ownership(
+            current_text,
+            backup_text,
+            target_path,
+            old_managed=old_managed,
+            new_managed=new_managed,
+        )
 
     warning = "Restoring this backup replaces the entire OpenCode configuration file."
     issues.insert(
@@ -889,11 +937,12 @@ def prepare_restore(
 
 
 def _restore_stale(message: str) -> CommitResult:
-    error = PlanChanged(message)
+    safe_message = safe_display_text(message)
+    error = PlanChanged(safe_message)
     return CommitResult(
         status="stale",
         exit_code=1,
-        issues=(_issue("plan_changed", "error", str(error)),),
+        issues=(_issue("plan_changed", "error", safe_message),),
         _error=error,
     )
 
