@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from isolated_profile import SessionProfile
 from opencode_provider_sync.discovery import (
     _system_config_dir,
     choose_write_target,
@@ -12,6 +13,12 @@ from opencode_provider_sync.discovery import (
 from opencode_provider_sync.errors import DiscoveryError
 from opencode_provider_sync.paths import AppPaths
 from opencode_provider_sync.state import LastTargetStore
+
+
+@pytest.fixture
+def tmp_path(session_profile: SessionProfile) -> Path:
+    """Keep discovery fixtures inside the active temporary profile root."""
+    return session_profile.new_case_dir("discovery")
 
 
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
@@ -248,8 +255,37 @@ def test_system_config_is_discovered_read_only(tmp_path: Path) -> None:
     assert system_candidates[0].writable is False
     assert system_candidates[0].read_only_reason
     assert system_candidates[0] not in result.writable
+
+
+def test_standard_system_config_paths_are_preserved(tmp_path: Path) -> None:
+    env = _env(tmp_path)
     assert _system_config_dir(env, "linux") == Path("/etc/opencode")
     assert _system_config_dir(env, "darwin") == Path("/Library/Application Support/opencode")
+
+
+def test_posix_system_config_uses_substituted_temp_directory(
+    session_profile: SessionProfile,
+) -> None:
+    case = session_profile.new_case_dir("posix-system")
+    system_file = session_profile.system_dir / "opencode.json"
+    _write(system_file, '{"model": "a/b"}')
+    env = session_profile.environment()
+    env.update(
+        {
+            "XDG_CONFIG_HOME": str(case / "xdg"),
+            "OPENCODE_PROVIDER_SYNC_HOME": str(case / "app"),
+        }
+    )
+    try:
+        for platform in ("linux", "darwin"):
+            result = discover_configs(cwd=case / "project", env=env, platform=platform)
+            system_candidates = [c for c in result.candidates if c.kind == "system"]
+            assert len(system_candidates) == 1
+            assert system_candidates[0].path == system_file.absolute()
+            assert system_candidates[0].writable is False
+            assert system_candidates[0].read_only_reason
+    finally:
+        system_file.unlink(missing_ok=True)
 
 
 def test_deduplicates_same_path_from_env_and_project(tmp_path: Path) -> None:

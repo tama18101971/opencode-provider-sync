@@ -400,7 +400,7 @@ def test_module_entry_point_runs_outside_checkout(env: IsolatedEnv) -> None:
     proc = subprocess.run(
         [sys.executable, "-m", "opencode_provider_sync", "--version"],
         cwd=env.project,
-        env=os.environ.copy(),
+        env=env.child_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -430,7 +430,7 @@ def test_cli_import_does_not_load_qt_or_tomlkit(env: IsolatedEnv) -> None:
     proc = subprocess.run(
         [sys.executable, "-c", script],
         cwd=env.project,
-        env=os.environ.copy(),
+        env=env.child_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
