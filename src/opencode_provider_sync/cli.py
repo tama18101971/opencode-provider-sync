@@ -1338,7 +1338,12 @@ def cmd_restore(args: argparse.Namespace) -> int:
         _print_copy_rows(rows)
         return 0
     if not infos:
-        raise BackupError("No backups found for this target")
+        raise BackupError(
+            "No backups found for this target; without a restorable verified backup recovery "
+            "remains blocked and requires manual inspection of the configuration and ownership "
+            "state. Run 'opencode-provider-sync restore --list' with the same --config and "
+            "--settings arguments to check listed backups."
+        )
     selected_name: str
     if getattr(args, "latest", False):
         selected_name = infos[0].name
@@ -1346,25 +1351,60 @@ def cmd_restore(args: argparse.Namespace) -> int:
         selected_name = str(args.backup)
     else:
         if not sys.stdin.isatty() or getattr(args, "yes", False):
-            raise BackupError("Specify a backup name or --latest (use --list to view backups)")
+            raise BackupError(
+                "Specify a backup name or --latest (use 'opencode-provider-sync restore --list' "
+                "with the same --config and --settings arguments to view backups and choose a "
+                "verified backup name)"
+            )
         print("Available backups:")
+        row_by_name = {row.info.name: row for row in rows if row.info is not None}
         for index, info in enumerate(infos, start=1):
+            suffix = (
+                ""
+                if row_by_name[info.name].integrity == "ok"
+                else "  (not restorable; see --list warnings)"
+            )
             print(
                 f"  {index}. {safe_display_text(info.name)}  "
                 f"{safe_display_text(info.created_at)}  {safe_display_text(info.reason)}"
+                f"{suffix}"
             )
         answer = input("Select backup number to restore: ").strip()
         if not answer.isdigit() or not (1 <= int(answer) <= len(infos)):
             raise BackupError("Invalid backup selection; nothing was changed")
         selected_name = infos[int(answer) - 1].name
 
-    prepared = prepare_restore(
-        target,
-        selected_name,
-        settings,
-        paths,
-        settings_version=settings_version,
-    )
+    try:
+        prepared = prepare_restore(
+            target,
+            selected_name,
+            settings,
+            paths,
+            settings_version=settings_version,
+        )
+    except BackupError as exc:
+        if not getattr(args, "latest", False):
+            raise
+        has_restorable = any(row.integrity == "ok" for row in rows if row.info is not None)
+        detail = safe_display_text(str(exc))
+        if has_restorable:
+            guidance = (
+                "Run 'opencode-provider-sync restore --list' with the same --config and "
+                "--settings arguments and select a verified backup name explicitly with "
+                "'opencode-provider-sync restore <backup-name> --yes' using the same target and "
+                "settings."
+            )
+        else:
+            guidance = (
+                "No restorable verified backup is available for this target; manual inspection "
+                "of the configuration and ownership state is required. Run "
+                "'opencode-provider-sync restore --list' with the same --config and --settings "
+                "arguments to check listed backups."
+            )
+        raise BackupError(
+            f"Latest backup {safe_display_text(selected_name)} is not suitable for restore: "
+            f"{detail}. {guidance}"
+        ) from None
     if prepared.no_change:
         print(
             "Configuration already matches selected backup "

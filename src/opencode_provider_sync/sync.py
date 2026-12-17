@@ -2581,7 +2581,7 @@ def _run_update_locked(
     settings_overrides: Mapping[str, Any] | None = None,
 ) -> UpdateResult:
     if not options.dry_run:
-        recovery_check = check_recovery(paths, target, cleanup=True)
+        recovery_check = check_recovery(paths, target, cleanup=True, settings=settings)
         if recovery_check.status == "recovery_required":
             raise RecoveryRequiredError(
                 recovery_check.message
@@ -2906,7 +2906,7 @@ def apply_update(
             timeout=settings.lock_timeout_seconds,
         )
         with lock:
-            recovery_check = check_recovery(request.paths, target, cleanup=True)
+            recovery_check = check_recovery(request.paths, target, cleanup=True, settings=settings)
             if recovery_check.status == "recovery_required":
                 recovery_error = RecoveryRequiredError(
                     recovery_check.message

@@ -1360,3 +1360,245 @@ def test_cli_restore_mixed_pair_restores_state_and_rejects_paths(
     captured = capsys.readouterr()
     assert "plain file name" in captured.err
     assert StateStore(env.paths, target).path.read_bytes() == expected_state
+
+
+# --------------------------------------------------------------------------- #
+# F1: D1 restorable retention and D6 recovery guidance
+# --------------------------------------------------------------------------- #
+def test_d1_keep_one_backup_of_broken_config_preserves_restorable_copy(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings(keep=1)
+    settings_version = _settings_version(env)
+    original = _config("Old")
+    _write(target, original)
+    first = create_copy(target, settings, env.paths)
+    assert first.status == "created" and first.info is not None
+    old = first.info
+    old_bytes = old.path.read_bytes()
+    old_meta = old.meta_path.read_bytes()
+    initial = prepare_restore(
+        target, old.name, settings, env.paths, settings_version=settings_version
+    )
+    assert initial.name == old.name
+
+    _write(target, '{"providers":')
+    second = create_copy(target, settings, env.paths)
+    assert second.status == "created" and second.info is not None
+    assert second.info.name != old.name
+    assert any(issue.code == "backup_not_restorable" for issue in second.issues)
+    assert old.path.exists()
+    assert old.path.read_bytes() == old_bytes
+    assert old.meta_path.read_bytes() == old_meta
+    assert old.path.read_bytes() == original.encode("utf-8")
+    assert second.info.path.read_bytes() == b'{"providers":'
+
+    rows = {row.info.name: row for row in list_copies(target, settings, env.paths) if row.info}
+    assert rows[old.name].integrity == "ok"
+    assert rows[second.info.name].integrity == "invalid"
+    assert any(issue.code == "backup_not_restorable" for issue in rows[second.info.name].issues)
+
+    prepared = prepare_restore(
+        target, old.name, settings, env.paths, settings_version=settings_version
+    )
+    assert prepared.name == old.name
+    result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "applied"
+    assert result.exit_code == 0
+    assert target.read_bytes() == original.encode("utf-8")
+    assert old.path.exists() and old.meta_path.exists()
+    assert old.path.read_bytes() == old_bytes
+    assert old.meta_path.read_bytes() == old_meta
+
+
+def test_d1_keep_one_restore_over_broken_config_preserves_selected_copy(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings(keep=1)
+    settings_version = _settings_version(env)
+    old_config = _config("Old")
+    old_state = _state_bytes(target, "Old")
+    _write(target, old_config)
+    _write_state(env, target, "Old")
+    first = create_copy(target, settings, env.paths)
+    assert first.status == "created" and first.info is not None
+    selected = first.info
+    selected_bytes = selected.path.read_bytes()
+    selected_meta = selected.meta_path.read_bytes()
+
+    broken_bytes = b'{"providers":'
+    _write(target, broken_bytes)
+    _write_state(env, target, "Current")
+    prepared = prepare_restore(
+        target, selected.name, settings, env.paths, settings_version=settings_version
+    )
+    assert "current_config_unreadable" in {issue.code for issue in prepared.issues}
+    result = apply_restore(prepared, confirmed_id=prepared.prepared_id)
+    assert result.status == "applied"
+    assert result.exit_code == 0
+    assert result.backup_name is not None
+    assert target.read_bytes() == old_config.encode("utf-8")
+    assert StateStore(env.paths, target).path.read_bytes() == old_state
+    assert selected.path.exists() and selected.meta_path.exists()
+    assert selected.path.read_bytes() == selected_bytes
+    assert selected.meta_path.read_bytes() == selected_meta
+
+    safety = _manager(env, target, keep=1).resolve(result.backup_name)
+    assert safety.path.read_bytes() == broken_bytes
+    safety_problem = _manager(env, target, keep=1).restore_problem(safety)
+    assert safety_problem is not None
+    assert safety_problem[0] == "backup_not_restorable"
+    rows = {row.info.name: row for row in list_copies(target, settings, env.paths) if row.info}
+    assert rows[selected.name].integrity == "ok"
+    assert rows[safety.name].integrity == "invalid"
+    assert any(issue.code == "backup_not_restorable" for issue in rows[safety.name].issues)
+
+    reprepared = prepare_restore(
+        target, selected.name, settings, env.paths, settings_version=settings_version
+    )
+    assert reprepared.name == selected.name
+    assert reprepared.no_change is True
+
+
+def test_recovery_guidance_requires_manual_inspection_without_restorable_backup(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings()
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.info is not None
+    _write(target, _config("Current"))
+    _write_state(env, target, "Current")
+    marker_path = recovery_marker_path(env.paths, target)
+    marker = {
+        "schema": 1,
+        "target_id": target_id(target),
+        "operation": "update",
+        "backup_name": backup.info.name,
+        "config_before": {"exists": True, "sha256": "a" * 64},
+        "config_after": {"exists": True, "sha256": "b" * 64},
+        "state_before": {"exists": True, "sha256": "c" * 64},
+        "state_after": {"exists": True, "sha256": "d" * 64},
+    }
+    _write(marker_path, json.dumps(marker))
+
+    check = recovery.check_recovery(env.paths, target, cleanup=False, settings=settings)
+    assert check.status == "recovery_required"
+    assert check.message is not None
+    assert "opencode-provider-sync restore --list" in check.message
+    assert "opencode-provider-sync restore <backup-name> --yes" in check.message
+    assert "--config" in check.message and "--settings" in check.message
+    assert backup.info.name in check.message
+    with pytest.raises(BackupError, match="Recovery is required") as exc:
+        create_copy(target, settings, env.paths)
+    assert "opencode-provider-sync restore --list" in str(exc.value)
+    assert "opencode-provider-sync restore <backup-name> --yes" in str(exc.value)
+
+    # A marker name that cannot be verified must not be exposed in the message.
+    marker["backup_name"] = "UNVERIFIED-MARKER-VALUE"
+    _write(marker_path, json.dumps(marker))
+    hidden = recovery.check_recovery(env.paths, target, cleanup=False, settings=settings)
+    assert hidden.message is not None
+    assert "UNVERIFIED-MARKER-VALUE" not in hidden.message
+    assert "Verified backup:" not in hidden.message
+
+    backup.info.path.unlink()
+    backup.info.meta_path.unlink()
+    absent = recovery.check_recovery(env.paths, target, cleanup=False, settings=settings)
+    assert absent.status == "recovery_required"
+    assert absent.message is not None
+    assert "No restorable verified backup" in absent.message
+    assert "recovery remains blocked" in absent.message
+    assert "manual inspection" in absent.message
+    assert "opencode-provider-sync restore --list" in absent.message
+    assert "restore <backup-name> --yes" not in absent.message
+    assert "delete" not in absent.message.lower()
+    assert "remove" not in absent.message.lower()
+    with pytest.raises(BackupError, match="Recovery is required") as exc2:
+        create_copy(target, settings, env.paths)
+    assert "No restorable verified backup" in str(exc2.value)
+    assert "manual inspection" in str(exc2.value)
+    assert marker_path.exists()
+
+
+def test_recovery_suggested_commands_are_executable(
+    isolated_env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings_file = env.paths.settings_file
+    _write(settings_file, "[backups]\nkeep = 1\n")
+    settings = _settings(keep=1)
+    settings_version = _settings_version(env)
+    old_config = _config("Old")
+    old_state = _state_bytes(target, "Old")
+    _write(target, old_config)
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.status == "created" and backup.info is not None
+    _write(target, _config("Current"))
+    _write_state(env, target, "Current")
+    marker_path = recovery_marker_path(env.paths, target)
+    marker = {
+        "schema": 1,
+        "target_id": target_id(target),
+        "operation": "update",
+        "backup_name": backup.info.name,
+        "config_before": {"exists": True, "sha256": "a" * 64},
+        "config_after": {"exists": True, "sha256": "b" * 64},
+        "state_before": {"exists": True, "sha256": "c" * 64},
+        "state_after": {"exists": True, "sha256": "d" * 64},
+    }
+    _write(marker_path, json.dumps(marker))
+    check = recovery.check_recovery(env.paths, target, cleanup=False, settings=settings)
+    assert check.message is not None
+    assert "opencode-provider-sync restore --list" in check.message
+    assert "opencode-provider-sync restore <backup-name> --yes" in check.message
+    assert "--config" in check.message and "--settings" in check.message
+
+    assert (
+        cli.main(
+            [
+                "restore",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                "--list",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert backup.info.name in captured.out
+    prepared = prepare_restore(
+        target, backup.info.name, settings, env.paths, settings_version=settings_version
+    )
+    assert "recovery_pending" in {issue.code for issue in prepared.issues}
+
+    assert (
+        cli.main(
+            [
+                "restore",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                backup.info.name,
+                "--yes",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "Restored backup" in captured.out
+    assert target.read_bytes() == old_config.encode("utf-8")
+    assert StateStore(env.paths, target).path.read_bytes() == old_state
+    assert not marker_path.exists()

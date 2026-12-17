@@ -16,7 +16,8 @@
   manual backup/restore services with manifest/version checks, deferred retention, safe
   diff previews, legacy-state handling and confirmed recovery completion, and verified
   snapshot-bound backups with safe pair restore, separate state deduplication, guarded cleanup
-  and explicit legacy ownership reset).
+  and explicit legacy ownership reset; F1 (A32 D1/D6) keeps the last restorable copy under
+  `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -244,6 +245,31 @@
   four-file suite 112 passed, related suites 414 passed, ruff format/check and mypy clean (no full
   K run in R6; it is deferred to A32). `cli.py` and `state.py` needed no code changes.
   Full emergency-recovery protocol remains excluded from the current plan.
+
+### GUI 0.3.0 - Control point A · F1 restorable retention and recovery guidance
+- [x] Both A32 D1 scenarios reproduced before changes in an isolated profile: with `keep=1` a
+  backup of broken JSONC removed the only restorable copy, and restoring a valid copy over broken
+  JSONC removed the selected backup while leaving only the non-restorable pre-restore safety copy.
+- [x] `backup.py`/`recovery.py`: one shared strict snapshot suitability check (manifest, target,
+  state metadata/validation and strict OpenCode JSONC parsing via `parse_restorable_config`) is
+  used by restore preparation/re-verification, listing and retention. Emergency copies of broken
+  documents remain on disk, are reported as non-restorable in copy listings/create warnings, do
+  not count toward `keep` and cannot evict the last restorable copy; normal pruning of multiple
+  valid copies, deduplication, legacy manifests, manual-copy protection and foreign-file
+  protection remain intact.
+- [x] `recovery.py`/`cli.py`/`sync.py`: recovery and backup-block guidance now lists `restore
+  --list`, explicit restore by verified backup name with the same `--config`/`--settings`, and
+  manual inspection/block status when no restorable backup exists; unverified marker names are
+  not shown. `restore --latest` reports an unsuitable newest copy and suggests explicit selection,
+  never silently restoring an unverified copy; `restore`/`backup` warnings and copy rows expose
+  non-restorable snapshots.
+- [x] Tests: added F1 regressions in `test_transaction_backup.py`, `test_recovery.py`,
+  `test_cli.py` and extended recovery-message assertions in `test_update_commit.py`; targeted
+  five-file suite 154 passed; ruff format/check and mypy clean; no full K run (deferred to the
+  next A32 re-check), S09 not started.
+- [x] Residual risk: non-restorable emergency copies are intentionally preserved and could
+  accumulate until removed manually; `restore --latest` still selects only the newest copy rather
+  than automatically choosing an older restorable one.
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

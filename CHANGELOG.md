@@ -86,6 +86,17 @@ adheres to [Semantic Versioning](https://semver.org/).
   treats restored variants as user-owned) and stop before writing if current state cannot be
   safely reset. Recovery markers are preserved on unconfirmed/mixed results, cleanup is skipped
   while a marker remains, and the block message refers only to the existing `restore` command.
+- Restorable snapshot checks (F1/D1): restore, listing and retention share one strict suitability
+  check (manifest/target/hash/state validation and the same strict OpenCode JSONC parser used by
+  restore). Emergency copies of broken documents are preserved but marked as not restorable in
+  `list_copies`/`backup --list` warnings, do not count toward `backups.keep` and cannot displace
+  the last restorable copy (`keep=1`); restoring a valid copy over a broken working JSONC still
+  succeeds. `restore --latest` reports an unsuitable newest copy and suggests explicit selection
+  instead of silently choosing another copy.
+- Recovery guidance (F1/D6): recovery and backup-block messages now point to `restore --list`
+  with the same `--config`/`--settings` arguments and to explicit restoration by verified backup
+  name, or explain that recovery remains blocked and requires manual inspection when no
+  restorable verified copy exists. Unverified marker names are not included in messages.
 - Backup retention (`BackupManager.prune`) can protect named copies and never removes protected
   names; `BackupManager.resolve` rejects ambiguous stems; `BackupManager.create` accepts
   `refresh_duplicate_state=False`/`prune=False` for manual creation and deferred retention while

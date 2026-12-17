@@ -1020,7 +1020,7 @@ def test_crash_between_files_blocks_until_old_pair_restored_and_new_target_not_d
     assert not StateStore(env.paths, new_target).path.exists()
     assert new_marker.exists()
     new_bytes = new_target.read_bytes()
-    with pytest.raises(RecoveryRequiredError):
+    with pytest.raises(RecoveryRequiredError) as exc:
         run_update(
             new_target,
             "test",
@@ -1031,6 +1031,11 @@ def test_crash_between_files_blocks_until_old_pair_restored_and_new_target_not_d
             print_fn=lambda _message: None,
             client=FakeClient({MODEL: _endpoints()}),
         )
+    message = str(exc.value)
+    assert "No restorable verified backup" in message
+    assert "manual inspection" in message
+    assert "opencode-provider-sync restore --list" in message
+    assert "restore <backup-name> --yes" not in message
     assert new_target.read_bytes() == new_bytes
     assert new_marker.exists()
 

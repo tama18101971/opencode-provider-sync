@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import transaction
-from .backup import BACKUP_SCHEMA, BackupInfo, BackupManager
+from .backup import BACKUP_SCHEMA, BackupInfo, BackupManager, parse_restorable_config
 from .config import ConfigDocument, detect_codec
 from .errors import (
     BackupError,
@@ -36,7 +36,6 @@ from .state import (
     FileLock,
     LastTargetStore,
     StateStore,
-    validate_backup_state_bytes,
     validate_state_bytes,
 )
 from .transaction import FileSnapshot, sha256_bytes, take_snapshot
@@ -345,7 +344,47 @@ def _recovery_required_check(
     )
 
 
-def check_recovery(paths: AppPaths, target: Path | str, *, cleanup: bool = True) -> RecoveryCheck:
+def _restore_guidance(*, restorable_available: bool) -> str:
+    if restorable_available:
+        return (
+            "Run 'opencode-provider-sync restore --list' with the same --config and --settings "
+            "arguments to view backups, choose a verified backup name, and restore it explicitly "
+            "with 'opencode-provider-sync restore <backup-name> --yes' using the same --config "
+            "target and, when one was used, the same --settings file; '--latest' selects only the "
+            "newest backup."
+        )
+    return (
+        "No restorable verified backup is available for this target; recovery remains blocked and "
+        "requires manual inspection of the configuration, ownership state and recovery marker. "
+        "Run 'opencode-provider-sync restore --list' with the same --config and --settings "
+        "arguments to check listed backups."
+    )
+
+
+def _restorable_backup_names(
+    paths: AppPaths, target_path: Path, settings: Settings | None
+) -> list[str]:
+    try:
+        if settings is not None:
+            manager = _backup_manager(settings, paths, target_path)
+        else:
+            manager = BackupManager(
+                paths.backups_dir_for_target(target_path), target_path=str(target_path)
+            )
+        return [
+            info.name for info in manager.list_backups() if manager.restore_problem(info) is None
+        ]
+    except Exception:
+        return []
+
+
+def check_recovery(
+    paths: AppPaths,
+    target: Path | str,
+    *,
+    cleanup: bool = True,
+    settings: Settings | None = None,
+) -> RecoveryCheck:
     """Diagnose a pending pair-transition marker; clear only consistent old/new pairs."""
     target_path = Path(target)
     marker_file = recovery_marker_path(paths, target_path)
@@ -398,12 +437,16 @@ def check_recovery(paths: AppPaths, target: Path | str, *, cleanup: bool = True)
             marker_path=marker_file,
             backup_name=marker.backup_name,
         )
-    backup_note = f" Verified backup: {marker.backup_name}." if marker.backup_name else ""
+    restorable_names = _restorable_backup_names(paths, target_path, settings)
+    verified_backup = marker.backup_name if marker.backup_name in restorable_names else None
+    backup_note = (
+        f" Verified backup: {safe_display_text(verified_backup)}." if verified_backup else ""
+    )
+    guidance = _restore_guidance(restorable_available=bool(restorable_names))
     message = (
         f"Recovery required: configuration/state pair for {target_path} does not match "
         f"the old or new state recorded in {marker_file.name}; refusing to update.{backup_note} "
-        "Restore a verified backup with 'opencode-provider-sync restore --yes' to replace "
-        "the pair; normal updates remain blocked until the pair is consistent."
+        f"{guidance} Normal updates remain blocked until the pair is consistent."
     )
     return _recovery_required_check(marker_file, message, backup_name=marker.backup_name)
 
@@ -418,15 +461,7 @@ def _backup_dir_lock(paths: AppPaths, directory: Path, timeout: float) -> FileLo
 
 
 def _strict_parse_backup(target: Path, backup_bytes: bytes) -> ConfigDocument:
-    encoding = detect_codec(backup_bytes)
-    try:
-        text = backup_bytes.decode(encoding)
-    except UnicodeDecodeError:
-        raise BackupError("Backup cannot be decoded") from None
-    try:
-        return ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
-    except ConfigError:
-        raise BackupError("Backup is not a valid OpenCode configuration") from None
+    return parse_restorable_config(target, backup_bytes)
 
 
 def _version_payload(version: FileVersion) -> dict[str, Any]:
@@ -455,44 +490,20 @@ def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[Copy
         seen_names.add(raw_info.name)
         issues: list[Issue] = []
         integrity = "ok"
-        try:
-            manager.verify(raw_info)
-        except BackupError:
+        problem = manager.restore_problem(raw_info)
+        if problem is not None:
+            code, _detail = problem
             integrity = "invalid"
-            issues.append(
-                _issue(
-                    "backup_corrupt",
-                    "warning",
-                    f"Backup {raw_info.name} failed integrity verification.",
-                    field="backup",
+            if code == "backup_state_invalid":
+                message = f"Backup {raw_info.name} has invalid ownership state metadata."
+            elif code == "backup_not_restorable":
+                message = (
+                    f"Backup {raw_info.name} is not a valid OpenCode configuration for restore."
                 )
-            )
+            else:
+                message = f"Backup {raw_info.name} failed integrity verification."
+            issues.append(_issue(code, "warning", message, field="backup"))
         state_present = raw_info.state_present if isinstance(raw_info.state_present, bool) else None
-        try:
-            state_bytes = manager.verify_state(raw_info)
-        except BackupError:
-            integrity = "invalid"
-            state_bytes = None
-            issues.append(
-                _issue(
-                    "backup_state_invalid",
-                    "warning",
-                    f"Backup {raw_info.name} has invalid ownership state metadata.",
-                    field="backup",
-                )
-            )
-        if state_bytes is not None and state_present is True:
-            problem = validate_backup_state_bytes(state_bytes, target=target_path)
-            if problem is not None:
-                integrity = "invalid"
-                issues.append(
-                    _issue(
-                        "backup_state_invalid",
-                        "warning",
-                        f"Backup {raw_info.name} has invalid ownership state ({problem}).",
-                        field="backup",
-                    )
-                )
         reason = raw_info.reason
         safe_reason = (
             reason if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", reason) else "invalid"
@@ -651,16 +662,20 @@ def _backup_matches_pair(
     return info.state_present == (state_data is not None) and verified_state == state_data
 
 
-def _check_no_pending_recovery_for_backup(paths: AppPaths, target_path: Path) -> bool:
+def _check_no_pending_recovery_for_backup(
+    paths: AppPaths, target_path: Path, settings: Settings | None = None
+) -> bool:
     marker_exists = recovery_marker_path(paths, target_path).exists()
     if not marker_exists:
         return False
-    check = check_recovery(paths, target_path, cleanup=False)
+    check = check_recovery(paths, target_path, cleanup=False, settings=settings)
     if check.status == "recovery_required":
+        guidance = _restore_guidance(
+            restorable_available=bool(_restorable_backup_names(paths, target_path, settings))
+        )
         raise BackupError(
-            f"Recovery is required before creating a backup for {target_path}; restore a "
-            "verified backup with 'opencode-provider-sync restore --yes' or inspect the "
-            "recovery marker."
+            f"Recovery is required before creating a backup for {target_path}; refusing to "
+            f"create a backup. {guidance}"
         )
     return True
 
@@ -688,7 +703,7 @@ def create_copy(
     manager = _backup_manager(settings, paths, target_path)
     state_path = StateStore(paths, target_path).path
     if dry_run:
-        _check_no_pending_recovery_for_backup(paths, target_path)
+        _check_no_pending_recovery_for_backup(paths, target_path, settings)
         target_snapshot, state_snapshot = _read_working_pair(target_path, state_path)
         verified_target, verified_state = _read_working_pair(target_path, state_path)
         if not _snapshot_matches(verified_target, target_snapshot) or not _snapshot_matches(
@@ -709,8 +724,12 @@ def create_copy(
         paths.lock_file_for_target(target_path),
         timeout=settings.lock_timeout_seconds,
     ):
-        unfinished_recovery = _check_no_pending_recovery_for_backup(paths, target_path)
-        check = check_recovery(paths, target_path, cleanup=False) if unfinished_recovery else None
+        unfinished_recovery = _check_no_pending_recovery_for_backup(paths, target_path, settings)
+        check = (
+            check_recovery(paths, target_path, cleanup=False, settings=settings)
+            if unfinished_recovery
+            else None
+        )
         target_snapshot, state_snapshot = _read_working_pair(target_path, state_path)
         verified_target, verified_state = _read_working_pair(target_path, state_path)
         if not _snapshot_matches(verified_target, target_snapshot) or not _snapshot_matches(
@@ -744,9 +763,22 @@ def create_copy(
                 protected.add(check.backup_name)
             with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
                 manager.prune(protected=protected)
+        result_issues: tuple[Issue, ...] = ()
+        if manager.restore_problem(info) is not None:
+            result_issues = (
+                _issue(
+                    "backup_not_restorable",
+                    "warning",
+                    f"Backup {info.name} was saved for emergency recovery only; it is not a "
+                    "valid OpenCode configuration for restore and does not count as a "
+                    "restorable copy for retention.",
+                    field="backup",
+                ),
+            )
         return CopyResult(
             status="created" if created else "deduplicated",
             info=info,
+            issues=result_issues,
         )
 
 
@@ -776,34 +808,18 @@ def prepare_restore(
     except OSError as exc:
         raise BackupError(f"Cannot read backup manifest for {info.name}: {exc}") from None
     manifest_sha = sha256_bytes(manifest_bytes)
-    backup_bytes = manager.verify(info)
+    backup_bytes, verified_state, backup_doc = manager.verify_restorable(info)
     backup_sha = sha256_bytes(backup_bytes)
     state_present = info.state_present if isinstance(info.state_present, bool) else None
-    verified_state = manager.verify_state(info)
     issues: list[Issue] = []
     state_bytes: bytes | None = None
     state_sha: str | None = None
     if state_present is True:
-        if verified_state is None:
-            raise BackupError(
-                "Ownership state stored in the backup is missing; refusing to restore"
-            )
-        problem = validate_backup_state_bytes(verified_state, target=target_path)
-        if problem is not None:
-            raise BackupError(
-                f"Ownership state stored in the backup is invalid ({problem}); refusing to restore"
-            )
+        assert verified_state is not None
         state_bytes = verified_state
         state_sha = sha256_bytes(verified_state)
-    elif state_present is False:
-        if verified_state is not None:
-            raise BackupError(
-                "Ownership state stored in the backup is inconsistent; refusing to restore"
-            )
-    else:
-        if verified_state is not None:
-            state_sha = sha256_bytes(verified_state)
-    backup_doc = _strict_parse_backup(target_path, backup_bytes)
+    elif state_present is None and verified_state is not None:
+        state_sha = sha256_bytes(verified_state)
     backup_text = backup_doc.text
 
     try:
@@ -853,7 +869,7 @@ def prepare_restore(
                 )
             )
 
-    recovery_check = check_recovery(paths, target_path, cleanup=False)
+    recovery_check = check_recovery(paths, target_path, cleanup=False, settings=settings)
     if recovery_check.status == "recovery_required":
         issues.append(
             _issue(
@@ -1105,7 +1121,7 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                     "Backup manifest changed after restore preview; prepare a new restore"
                 )
             try:
-                backup_bytes = manager.verify(info)
+                backup_bytes, verified_state, _backup_doc = manager.verify_restorable(info)
             except BackupError as exc:
                 return _restore_stale(
                     f"Selected backup changed or became corrupt after preview: {exc}"
@@ -1113,12 +1129,6 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
             if sha256_bytes(backup_bytes) != prepared.backup_sha256:
                 return _restore_stale(
                     "Selected backup changed after restore preview; prepare a new restore"
-                )
-            try:
-                verified_state = manager.verify_state(info)
-            except BackupError as exc:
-                return _restore_stale(
-                    f"Selected backup ownership state changed after preview: {exc}"
                 )
             state_present = info.state_present if isinstance(info.state_present, bool) else None
             if state_present != prepared.state_present:
@@ -1134,17 +1144,6 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                     "Selected backup ownership state changed after restore preview; "
                     "prepare a new restore"
                 )
-            if state_present is True:
-                if verified_state is None:
-                    return _restore_stale(
-                        "Selected backup ownership state is missing; prepare a new restore"
-                    )
-                problem = validate_backup_state_bytes(verified_state, target=target_path)
-                if problem is not None:
-                    return _restore_stale(
-                        f"Selected backup ownership state is invalid ({problem}); "
-                        "prepare a new restore"
-                    )
             if prepared.no_change:
                 return CommitResult(
                     status="no_changes",
@@ -1417,7 +1416,7 @@ def commit_pair(
     preserve_marker = marker_existed and allow_existing_recovery
 
     if not preserve_marker:
-        check = check_recovery(paths, target_path, cleanup=True)
+        check = check_recovery(paths, target_path, cleanup=True, settings=settings)
         if check.status == "recovery_required":
             message = check.message or "Recovery is required before updating this target"
             return CommitResult(

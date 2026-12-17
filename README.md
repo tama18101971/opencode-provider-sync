@@ -641,28 +641,37 @@ decisions and reasoning support before updating.
   **and** identical ownership state. The same configuration with a different state creates a
   separate copy; automatic backups never rewrite or refresh an earlier manual copy or its
   manifest.
-- Retention removes only verified tool-created copies for this target, and only after the
-  operation succeeds. Foreign files, manifests that fail verification and copies referenced by
-  an unfinished recovery are preserved; with `keep=1`, a corrupt or failed new copy never deletes
-  the last working copy. Automatic cleanup is skipped while a recovery marker exists.
+- Retention removes only verified tool-created copies for this target that are also restorable
+  (strict manifest, target, state and OpenCode JSONC checks), and only after the operation
+  succeeds. Emergency copies of broken documents are kept and flagged as not restorable in
+  `restore --list`/`backup --list`, but they do not count toward `keep` and never displace a
+  restorable copy; with `keep=1`, a corrupt, unparseable or failed new copy never deletes the last
+  restorable copy. Foreign files, manifests that fail verification and copies referenced by an
+  unfinished recovery are preserved. Automatic cleanup is skipped while a recovery marker exists.
 - `restore` verifies the manifest, schema, target, configuration and stored ownership state,
   validates that the backup is valid OpenCode JSONC, shows a redacted diff with `--diff`,
   requires `--yes` in non-interactive mode, creates a safety backup of the current
   configuration/state pair and restores the matching ownership state. Success is reported only
   after both configuration and ownership state are confirmed; matching configuration bytes alone
-  are not enough, so a mixed pair restores the expected state. Corrupt or inconsistent backups
-  abort without touching the working pair.
+  are not enough, so a mixed pair restores the expected state. Corrupt, inconsistent or
+  non-restorable backups abort without touching the working pair. `restore --latest` selects
+  only the newest copy; if it is unsuitable, the command reports a clear error suggesting
+  `restore --list` and explicit selection by verified backup name instead of silently skipping
+  it.
 - A legacy backup without a trustworthy `state_present` flag does not transfer old ownership:
   restoring a different document resets ownership by removing the current ownership state and
   preserves the original config/state pair in the pre-restore safety backup; if the current state
   cannot be reset safely, restore stops before writing. A legacy restore whose configuration
   already matches stays a no-op. After a legacy reset, the next update treats restored variants
   as user-owned because no ownership proof exists.
-- A pending recovery marker keeps normal updates blocked and its message points to restoring a
-  verified backup with the existing `restore` command. There is no separate "accept current
-  file" CLI command, and an interrupted transition (especially a newly created target without a
-  verified copy) may require manual inspection/restoring a verified backup; a full automatic
-  crash-recovery protocol is out of scope for this release.
+- A pending recovery marker keeps normal updates blocked. Its message points to `restore --list`
+  with the same `--config`/`--settings` arguments and to explicit restoration by verified backup
+  name (`restore <backup-name> --config ... --yes` with the same target and settings). If no
+  restorable verified backup exists, it reports that recovery remains blocked and requires
+  manual inspection of the configuration, ownership state and recovery marker instead of
+  promising a restore. There is no separate "accept current file" CLI command and the message does
+  not suggest deleting the marker; a full automatic crash-recovery protocol is out of scope for
+  this release.
 - Backups are unencrypted byte-for-byte copies and can contain sensitive data, including API keys
   and other credentials present in the OpenCode configuration. Do not put them in Git, public
   folders or cloud sync; protect the per-user data directory and disk.

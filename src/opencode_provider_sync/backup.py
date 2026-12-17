@@ -15,13 +15,27 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .errors import BackupError
+from .config import ConfigDocument, detect_codec
+from .errors import BackupError, ConfigError
 from .paths import normalize_target_path
 from .transaction import sha256_bytes
 
 BACKUP_SCHEMA = 1
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _META_SUFFIX = ".meta.json"
+
+
+def parse_restorable_config(target: Path, data: bytes) -> ConfigDocument:
+    """Parse backup bytes with the strict OpenCode rules required for restore."""
+    encoding = detect_codec(data)
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        raise BackupError("Backup cannot be decoded") from None
+    try:
+        return ConfigDocument.from_text(target, text, exists=True, encoding=encoding, strict=True)
+    except ConfigError:
+        raise BackupError("Backup is not a valid OpenCode configuration") from None
 
 
 @dataclass(frozen=True)
@@ -335,6 +349,69 @@ class BackupManager:
             self.prune(protected={info.name})
         return info, True
 
+    def _check_restorable_snapshot(
+        self, info: BackupInfo
+    ) -> tuple[bytes | None, bytes | None, ConfigDocument | None, str | None, str | None]:
+        try:
+            data = self.verify(info)
+        except BackupError as exc:
+            return None, None, None, "backup_corrupt", str(exc)
+        try:
+            state_bytes = self.verify_state(info)
+        except BackupError as exc:
+            return None, None, None, "backup_state_invalid", str(exc)
+        state_present = info.state_present if isinstance(info.state_present, bool) else None
+        if state_present is False and state_bytes is not None:
+            return (
+                None,
+                None,
+                None,
+                "backup_state_invalid",
+                "Ownership state stored in the backup is inconsistent; refusing to restore",
+            )
+        if state_present is True and state_bytes is None:
+            return (
+                None,
+                None,
+                None,
+                "backup_state_invalid",
+                "Ownership state stored in the backup is missing; refusing to restore",
+            )
+        if state_bytes is not None:
+            from .state import validate_backup_state_bytes
+
+            problem = validate_backup_state_bytes(state_bytes, target=info.target)
+            if problem is not None:
+                return (
+                    None,
+                    None,
+                    None,
+                    "backup_state_invalid",
+                    f"Ownership state stored in the backup is invalid ({problem}); "
+                    "refusing to restore",
+                )
+        try:
+            document = parse_restorable_config(Path(info.target), data)
+        except BackupError as exc:
+            return None, None, None, "backup_not_restorable", str(exc)
+        return data, state_bytes, document, None, None
+
+    def restore_problem(self, info: BackupInfo) -> tuple[str, str] | None:
+        """Return ``(issue_code, message)`` when a snapshot cannot be restored."""
+        _data, _state, _doc, code, message = self._check_restorable_snapshot(info)
+        if code is None:
+            return None
+        assert message is not None
+        return code, message
+
+    def verify_restorable(self, info: BackupInfo) -> tuple[bytes, bytes | None, ConfigDocument]:
+        """Verify manifest, target, state metadata and strict JSONC for restore/retention."""
+        data, state_bytes, document, code, message = self._check_restorable_snapshot(info)
+        if code is not None:
+            raise BackupError(message or "Backup is not a valid OpenCode configuration")
+        assert data is not None and document is not None
+        return data, state_bytes, document
+
     def _is_verified_own_copy(self, info: BackupInfo) -> bool:
         if Path(info.name).name != info.name:
             return False
@@ -355,23 +432,13 @@ class BackupManager:
         if re.fullmatch(name_pattern, info.name) is None:
             return False
         try:
-            self.verify(info)
-            state_bytes = self.verify_state(info)
+            self.verify_restorable(info)
         except BackupError:
             return False
-        if info.state_present is False:
-            return state_bytes is None
-        if info.state_present is True and state_bytes is None:
-            return False
-        if state_bytes is not None:
-            from .state import validate_backup_state_bytes
-
-            if validate_backup_state_bytes(state_bytes, target=info.target) is not None:
-                return False
         return True
 
     def prune(self, *, protected: Collection[str] = ()) -> list[BackupInfo]:
-        """Keep the newest verified own copies; never touch foreign or invalid files."""
+        """Keep the newest restorable verified own copies; never touch other files."""
         infos = self.list_backups()
         protected_names = set(protected)
         removed: list[BackupInfo] = []

@@ -1237,3 +1237,174 @@ def test_update_constraint_conflict_exit_code_and_diagnostics(
     assert "max_providers=1" in captured.err and "min_providers=2" in captured.err
     assert _read(target) == original
     assert not StateStore(env.paths, target).path.exists()
+
+
+# --------------------------------------------------------------------------- #
+# F1: D1/D6 backup retention, restore --latest and recovery instructions
+# --------------------------------------------------------------------------- #
+def test_cli_d1_keep_one_preserves_restorable_backup_and_latest_diagnostics(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    settings_file = env.root / "f1-settings.toml"
+    settings_file.write_text("[backups]\nkeep = 1\n", encoding="utf-8")
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+
+    assert cli.main(["backup", "--config", str(target), "--settings", str(settings_file)]) == 0
+    capsys.readouterr()
+    old = manager.list_backups()[0]
+    old_bytes = old.path.read_bytes()
+    old_meta = old.meta_path.read_bytes()
+
+    broken = '{"providers":'
+    _write(target, broken)
+    assert cli.main(["backup", "--config", str(target), "--settings", str(settings_file)]) == 0
+    captured = capsys.readouterr()
+    assert "not a valid OpenCode configuration for restore" in captured.err
+    assert "does not count as a restorable copy" in captured.err
+    assert old.path.exists() and old.meta_path.exists()
+    assert old.path.read_bytes() == old_bytes
+    assert old.meta_path.read_bytes() == old_meta
+    assert manager.restore_problem(old) is None
+    assert len(manager.list_backups()) == 2
+
+    assert (
+        cli.main(
+            [
+                "restore",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                "--latest",
+                "--yes",
+            ]
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert "Latest backup" in captured.err
+    assert "is not suitable for restore" in captured.err
+    assert "opencode-provider-sync restore --list" in captured.err
+    assert "opencode-provider-sync restore <backup-name> --yes" in captured.err
+    assert _read(target) == broken
+    assert not StateStore(env.paths, target).path.exists()
+
+    assert (
+        cli.main(
+            [
+                "restore",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                old.name,
+                "--yes",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "Restored backup" in captured.out
+    assert _read(target) == original
+    assert old.path.exists() and old.meta_path.exists()
+    assert old.path.read_bytes() == old_bytes
+    assert old.meta_path.read_bytes() == old_meta
+
+
+def test_cli_d1_keep_one_restore_over_broken_jsonc_keeps_selected_copy(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    settings_file = env.root / "f1-keep-one.toml"
+    settings_file.write_text("[backups]\nkeep = 1\n", encoding="utf-8")
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+
+    assert cli.main(["backup", "--config", str(target), "--settings", str(settings_file)]) == 0
+    capsys.readouterr()
+    selected = manager.list_backups()[0]
+    selected_bytes = selected.path.read_bytes()
+    selected_meta = selected.meta_path.read_bytes()
+
+    broken = '{"providers":'
+    _write(target, broken)
+    assert (
+        cli.main(
+            [
+                "restore",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                selected.name,
+                "--yes",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "Restored backup" in captured.out
+    assert "Safety backup of previous configuration:" in captured.out
+    assert _read(target) == original
+    assert selected.path.exists() and selected.meta_path.exists()
+    assert selected.path.read_bytes() == selected_bytes
+    assert selected.meta_path.read_bytes() == selected_meta
+    assert manager.restore_problem(selected) is None
+
+    backups = manager.list_backups()
+    assert len(backups) == 2
+    safety = next(info for info in backups if info.name != selected.name)
+    assert safety.path.read_bytes() == broken.encode("utf-8")
+    assert safety.meta_path.exists()
+    safety_problem = manager.restore_problem(safety)
+    assert safety_problem is not None
+    assert safety_problem[0] == "backup_not_restorable"
+
+    assert (
+        cli.main(["restore", "--config", str(target), "--settings", str(settings_file), "--list"])
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert selected.name in captured.out
+    assert safety.name in captured.out
+    assert "not a valid OpenCode configuration for restore" in captured.err
+
+
+def test_cli_restore_no_backups_and_only_unsuitable_latest_guidance(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+
+    assert cli.main(["restore", "--config", str(target), "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "No backups found for this target" in captured.err
+    assert "manual inspection" in captured.err
+    assert "opencode-provider-sync restore --list" in captured.err
+    assert "restore <backup-name> --yes" not in captured.err
+    assert "delete" not in captured.err.lower()
+    assert "remove" not in captured.err.lower()
+    assert _read(target) == original
+
+    assert cli.main(["restore", "--config", str(target), "--list"]) == 0
+    assert "No backups found." in capsys.readouterr().out
+
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    broken, _ = manager.create(b'{"providers":', target_path=str(target), reason="manual")
+    assert cli.main(["restore", "--config", str(target), "--latest", "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "Latest backup" in captured.err
+    assert "is not suitable for restore" in captured.err
+    assert "No restorable verified backup" in captured.err
+    assert "manual inspection" in captured.err
+    assert "opencode-provider-sync restore --list" in captured.err
+    assert "restore <backup-name> --yes" not in captured.err
+    assert _read(target) == original
+
+    assert cli.main(["restore", "--config", str(target), broken.name, "--yes"]) == 1
+    assert _read(target) == original

@@ -403,3 +403,90 @@ def test_create_keep_one_corrupt_new_copy_preserves_previous_backup(
     assert old.path.read_bytes() == old_bytes
     assert old.meta_path.read_bytes() == old_meta
     assert manager.verify_state(old) == b"{}"
+
+
+def test_retention_keeps_restorable_and_never_counts_unsuitable_snapshot_keep_one(
+    tmp_path: Path,
+) -> None:
+    now = [datetime(2026, 12, 16, 8, 0, 0, tzinfo=timezone.utc)]
+    target = "/x/opencode.jsonc"
+    manager = BackupManager(tmp_path / "b", keep=1, now_fn=lambda: now[0], target_path=target)
+    valid_one = b'{"providers": {}}\n'
+    first, _ = manager.create(
+        valid_one,
+        target_path=target,
+        reason="manual",
+        state_data=_state_bytes(target),
+    )
+    first_bytes = first.path.read_bytes()
+    first_meta = first.meta_path.read_bytes()
+    assert manager.restore_problem(first) is None
+
+    now[0] += timedelta(seconds=1)
+    broken_bytes = b'{"providers":'
+    broken, created = manager.create(
+        broken_bytes,
+        target_path=target,
+        reason="manual",
+        state_data=_state_bytes(target),
+    )
+    assert created is True
+    assert manager.restore_problem(broken) == (
+        "backup_not_restorable",
+        "Backup is not a valid OpenCode configuration",
+    )
+    with pytest.raises(BackupError, match="valid"):
+        manager.verify_restorable(broken)
+    assert first.path.exists()
+    assert first.path.read_bytes() == first_bytes
+    assert first.meta_path.read_bytes() == first_meta
+    assert manager.restore_problem(first) is None
+    assert broken.path.read_bytes() == broken_bytes
+    assert broken.meta_path.exists()
+
+    now[0] += timedelta(seconds=1)
+    valid_two = b'{"providers": {"openrouter": {}}}\n'
+    second, _ = manager.create(
+        valid_two,
+        target_path=target,
+        reason="manual",
+        state_data=_state_bytes(target),
+    )
+    assert second.path.exists()
+    assert not first.path.exists()
+    assert not first.meta_path.exists()
+    # The unsuitable emergency copy neither counted toward keep nor was deleted.
+    assert broken.path.exists()
+    assert broken.meta_path.exists()
+
+    now[0] += timedelta(seconds=1)
+    valid_three = b'{"providers": {"openrouter": {"models": {}}}}\n'
+    third, _ = manager.create(
+        valid_three,
+        target_path=target,
+        reason="manual",
+        state_data=_state_bytes(target),
+    )
+    assert third.path.exists()
+    assert not second.path.exists()
+    assert not second.meta_path.exists()
+    assert broken.path.exists()
+    assert broken.meta_path.exists()
+
+
+def test_restorable_check_rejects_verified_hash_with_invalid_state(tmp_path: Path) -> None:
+    target = "/x/opencode.jsonc"
+    manager = BackupManager(tmp_path / "b", keep=1, target_path=target)
+    info, _ = manager.create(
+        b'{"providers": {}}\n',
+        target_path=target,
+        reason="manual",
+        state_data=b"not json",
+    )
+    # The manifest, size and SHA-256 are valid, but the embedded state is unusable.
+    assert manager.verify(info) == b'{"providers": {}}\n'
+    problem = manager.restore_problem(info)
+    assert problem is not None
+    assert problem[0] == "backup_state_invalid"
+    with pytest.raises(BackupError, match="invalid"):
+        manager.verify_restorable(info)
