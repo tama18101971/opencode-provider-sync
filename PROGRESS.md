@@ -341,6 +341,23 @@
   ordinary CLI failure logs for unrelated scheduled log paths follow existing policy, while a
   conflicting journal/lock is never opened.
 
+### GUI 0.3.0 - Control point A · F2.1 case-insensitive reserved Auto ownership
+- [x] Reproduced the remaining A32 D2 scenario on revision `4ff82e4`: a manual variant with id
+  `Provider: auto (openrouter)` (and other casing variants, with and without reasoning) and a
+  matching pin-shaped state passed both validators, and update applied (+3/-1, manual removed)
+  instead of rejecting the state; 10 new regression cases failed before the fix.
+- [x] `state.py`: `_pinned_label_is_valid` compares the unsuffixed pinned base label against the
+  reserved Auto label case-insensitively (`casefold()`), matching `variants.py`. The fix applies to
+  live and backup validation; suffixed generator conflict labels such as `auto (openrouter)
+  (mine/pin)` (also with reasoning) remain valid, as do canonical Auto and Auto reasoning ids.
+- [x] Tests: added case-insensitive Auto rejection (pinned and Auto-id forms, with/without
+  reasoning), real `build_variant_specs` positive checks for lowercase/mixed Auto-like provider
+  names, duplicate-name and reasoning conflict suffixes, and an update-level regression preserving
+  the manual variant and exact config/state bytes with `StateError`. v0.2.0 output test remains
+  green.
+- [x] Checks: targeted state/sync/update-commit/write-races plus D2 CLI regression — 111 passed;
+  ruff format/check, mypy and `git diff --check` clean; no full K run, no S09, commit/push not done.
+
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
       `CHANGELOG.md`, `AGENTS.md`, `examples/config.toml`, `examples/opencode.before.jsonc`,

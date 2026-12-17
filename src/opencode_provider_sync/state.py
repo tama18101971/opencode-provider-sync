@@ -87,9 +87,9 @@ def _pinned_label_is_valid(label: str, *, provider_name: str, tag: str) -> bool:
         return False
     base_name = sanitize_label(provider_name, fallback=tag, max_length=60)
     if label == base_name:
-        # The Auto id is always reserved; a pinned provider with this base label
-        # would have received a tag suffix from the generator.
-        return base_name != _AUTO_LABEL
+        # The Auto id is always reserved (case-insensitively by the generator); a
+        # pinned provider with this base label would have received a tag suffix.
+        return base_name.casefold() != _AUTO_LABEL.casefold()
 
     def old_candidate(suffix: int | None) -> str:
         suffix_text = "" if suffix is None else f" {suffix}"

@@ -1147,6 +1147,59 @@ def test_d2_untrusted_manual_pin_preserves_variant_and_state(
     assert not env.paths.backup_dir.exists()
 
 
+@pytest.mark.parametrize("label", ["auto (openrouter)", "AUTO (OPENROUTER)"])
+def test_f21_case_insensitive_auto_pin_preserves_variant_and_state(
+    env: IsolatedEnv, label: str
+) -> None:
+    target = env.project / "opencode.jsonc"
+    variant_id = f"Provider: {label}"
+    manual = {
+        "id": variant_id,
+        "body": {"provider": {"only": ["mine/pin"], "allow_fallbacks": False}},
+    }
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{json.dumps(manual)}]}}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    state_payload = {
+        "schema": 1,
+        "target": str(target),
+        "tool_version": "0.2.0",
+        "models": {
+            MODEL: {
+                "api_model_id": MODEL,
+                "variants": {
+                    variant_id: {
+                        "tag": "mine/pin",
+                        "provider_name": label,
+                        "spec": manual,
+                    }
+                },
+            }
+        },
+    }
+    state_bytes = (json.dumps(state_payload, indent=2) + "\n").encode("utf-8")
+    store.path.write_bytes(state_bytes)
+    config_before = target.read_bytes()
+    endpoints = make_endpoints(
+        MODEL,
+        make_endpoint("alpha/fp8", "Alpha"),
+        make_endpoint("bravo/fp8", "Bravo"),
+    )
+    with pytest.raises(StateError, match="cannot be safely overwritten"):
+        _run(env, target, FakeClient({MODEL: endpoints}))
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == state_bytes
+    assert _variants(target) == [manual]
+    assert not env.paths.backup_dir.exists()
+
+
 def test_backup_failure_aborts_before_any_config_change(
     env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

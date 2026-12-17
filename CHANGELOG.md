@@ -104,7 +104,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   mandatory boolean `allow_fallbacks`, a consistent reasoning effort/settings/`require_parameters`
   shape, or the exact Auto shape. Manual variants whose id/pin body is impossible for the generator
   no longer receive ownership; untrusted live/backup state is preserved and never overwritten.
-  Output from the real v0.2.0 generator remains accepted.
+  Output from the real v0.2.0 generator remains accepted. (F2.1) The reserved Auto label check now
+  uses the same case-insensitive comparison as the generator, so case variants of `Auto
+  (OpenRouter)` without a suffix cannot claim ownership, while valid generator-suffixed conflicts
+  and canonical Auto/reasoning variants remain accepted.
 - Public preview decisions (F2/D4): unowned variants now use `variant_id=None` in
   `VariantDecision`/`ModelDelta`, and unverified ids are omitted from modified/duplicate conflict
   messages while managed decisions keep informative ids. The internal plan and the actual user

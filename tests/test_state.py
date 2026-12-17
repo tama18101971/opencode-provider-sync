@@ -606,3 +606,139 @@ def test_d2_impossible_manual_pin_and_structure_are_rejected(tmp_path: Path) -> 
         loaded, warnings = store.load_bytes(data, exists=True)
         assert warnings
         assert loaded.models == {}
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["auto (openrouter)", "AUTO (OPENROUTER)", "Auto (openrouter)", "aUtO (OpEnRoUtEr)"],
+)
+@pytest.mark.parametrize("reasoning", [False, True])
+def test_f21_reserved_auto_base_label_is_rejected_case_insensitively(
+    tmp_path: Path, label: str, reasoning: bool
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    variant_id = f"Provider: {label}" + (" | High" if reasoning else "")
+    spec: dict = {
+        "id": variant_id,
+        "body": {"provider": {"only": ["mine/pin"], "allow_fallbacks": False}},
+    }
+    if reasoning:
+        spec["settings"] = {"reasoning": {"effort": "high"}}
+    payload = _single_variant_payload(
+        target,
+        variant_id=variant_id,
+        tag="mine/pin",
+        provider_name=label,
+        spec=spec,
+    )
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    assert validate_state_bytes(data, target=target) is not None
+    assert validate_backup_state_bytes(data, target=target) is not None
+    store = StateStore(paths, target)
+    loaded, warnings = store.load_bytes(data, exists=True)
+    assert warnings
+    assert loaded.models == {}
+
+
+@pytest.mark.parametrize(
+    ("variant_id", "reasoning"),
+    [
+        ("Provider: auto (openrouter)", False),
+        ("Provider: AUTO (OPENROUTER)", False),
+        ("Provider: auto (openrouter) | High", True),
+        ("Provider: AUTO (OPENROUTER) | high", True),
+    ],
+)
+def test_f21_auto_id_case_variants_are_rejected(
+    tmp_path: Path, variant_id: str, reasoning: bool
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    provider: dict = {"sort": "price"}
+    spec: dict = {"id": variant_id, "body": {"provider": provider}}
+    if reasoning:
+        provider["require_parameters"] = True
+        spec["settings"] = {"reasoning": {"effort": "high"}}
+    payload = _single_variant_payload(
+        target,
+        variant_id=variant_id,
+        tag=None,
+        provider_name=None,
+        spec=spec,
+    )
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    assert validate_state_bytes(data, target=target) is not None
+    assert validate_backup_state_bytes(data, target=target) is not None
+    loaded, warnings = StateStore(paths, target).load_bytes(data, exists=True)
+    assert warnings
+    assert loaded.models == {}
+
+
+def test_f21_generator_output_for_auto_like_names_is_accepted(tmp_path: Path) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    auto_named = make_endpoints(
+        "a/b",
+        make_endpoint("mine/pin", "auto (openrouter)"),
+        make_endpoint("other/fp8", "Other"),
+    )
+    mixed = make_endpoints(
+        "a/b",
+        make_endpoint("mine/pin", "AUTO (OPENROUTER)"),
+        make_endpoint("other/fp8", "Other"),
+    )
+    duplicate_auto = make_endpoints(
+        "a/b",
+        make_endpoint("mine/pin", "auto (openrouter)"),
+        make_endpoint("other/fp8", "auto (openrouter)"),
+    )
+    suffixed_name = make_endpoints(
+        "a/b",
+        make_endpoint("mine/pin", "Auto (OpenRouter) | High"),
+        make_endpoint("other/fp8", "Other"),
+    )
+    cases = [
+        (auto_named, Settings(), ("(mine/pin)",)),
+        (mixed, Settings(), ("(mine/pin)",)),
+        (duplicate_auto, Settings(), ("(mine/pin)",)),
+        (suffixed_name, Settings(), ("Auto (OpenRouter) | High",)),
+        (
+            auto_named,
+            replace(Settings(), reasoning=ReasoningSettings(mode="fixed", default_effort="high")),
+            ("(mine/pin)", " | High"),
+        ),
+        (
+            auto_named,
+            replace(
+                Settings(),
+                routing=RoutingSettings(allow_fallbacks=True),
+                reasoning=ReasoningSettings(mode="fixed", default_effort="high"),
+            ),
+            ("(mine/pin)", " | High"),
+        ),
+    ]
+    for endpoints, settings, expected_fragments in cases:
+        specs = build_variant_specs(endpoints, settings)
+        ids = {spec.id for spec in specs}
+        assert any("Auto (OpenRouter)" in item for item in ids)
+        pinned = next(spec for spec in specs if spec.tag == "mine/pin" and not spec.is_auto)
+        for fragment in expected_fragments:
+            assert fragment in pinned.id
+        if settings.reasoning.mode == "disabled":
+            assert "Provider: Auto (OpenRouter)" in ids
+        else:
+            assert "Provider: Auto (OpenRouter) | High" in ids
+        payload = _state_payload_from_specs(target, specs)
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        assert validate_state_bytes(data, target=target) is None
+        assert validate_backup_state_bytes(data, target=target) is None
+        loaded, warnings = StateStore(paths, target).load_bytes(data, exists=True)
+        assert warnings == []
+        assert set(loaded.models["a/b"].variants) == ids
