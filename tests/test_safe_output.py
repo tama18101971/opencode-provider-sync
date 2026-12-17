@@ -701,3 +701,41 @@ def test_restore_diff_marks_hidden_only_changes_without_leaking(
     assert "SYNTHETIC_CURRENT_HIDDEN" not in captured.out
     assert "SYNTHETIC_BACKUP_HIDDEN" not in captured.out
     assert target.read_text(encoding="utf-8") == current
+
+
+def test_cli_update_preview_hides_arbitrary_manual_marker(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "F2CLIMANUALMARKER"
+    target = env.project / "opencode.jsonc"
+    original = (
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{{\n'
+        f'      "id": "Provider: {marker}",\n'
+        '      "body": {"provider": {"only": ["org/F2_CLI_TAG"], "allow_fallbacks": false}}\n'
+        "    }]}\n"
+        "  }}}\n"
+        "}\n"
+    )
+    _write(target, original)
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+    rc = cli.main(
+        [
+            "update",
+            "--config",
+            str(target),
+            "--dry-run",
+            "--diff",
+            "--verbose",
+            "--no-cache",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert marker not in captured.out
+    assert marker not in captured.err
+    assert "Provider: Venice" in captured.out
+    assert target.read_text(encoding="utf-8") == original

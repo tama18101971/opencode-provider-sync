@@ -38,12 +38,13 @@ from opencode_provider_sync.settings import (
     Settings,
     parse_settings_bytes,
 )
-from opencode_provider_sync.state import StateStore
+from opencode_provider_sync.state import StateStore, VariantRecord
 from opencode_provider_sync.sync import (
     FileVersion,
     Preview,
     UpdateOptions,
     UpdateRequest,
+    apply_update,
     prepare_update,
     run_update,
 )
@@ -289,7 +290,14 @@ def test_state_only_preview_is_marked_and_applicable(env: IsolatedEnv) -> None:
     _prime(env, target, client)
     store = StateStore(env.paths, target)
     state, _warnings = store.load()
-    state.models[MODEL].variants["Provider: Alpha"].provider_name = "Old Name"
+    state.models[MODEL].variants["Provider: Charlie"] = VariantRecord(
+        tag="charlie/fp8",
+        provider_name="Charlie",
+        spec={
+            "id": "Provider: Charlie",
+            "body": {"provider": {"only": ["charlie/fp8"], "allow_fallbacks": False}},
+        },
+    )
     store.save(state)
     config_before = target.read_bytes()
 
@@ -330,8 +338,8 @@ def test_not_found_plan_and_decisions(env: IsolatedEnv) -> None:
     assert delta.removed == 3
     assert prepared.preview.config_changed is True
     decisions = {item.variant_id: item for item in delta.decisions}
-    assert decisions["user"].action == "keep"
-    assert decisions["user"].reason_code == "user_owned"
+    assert decisions[None].action == "keep"
+    assert decisions[None].reason_code == "user_owned"
     assert decisions["Provider: Alpha"].action == "remove"
     assert decisions["Provider: Alpha"].reason_code == "model_not_found"
     assert any(issue.code == "model_not_found" for issue in delta.issues)
@@ -588,8 +596,8 @@ def test_decisions_explain_removal_user_keep_filter_and_incomplete(
     decisions = {item.variant_id: item for item in removed.preview.models[0].decisions}
     assert decisions["Provider: Alpha"].action == "remove"
     assert decisions["Provider: Alpha"].reason_code == "endpoint_absent"
-    assert decisions["high"].action == "keep"
-    assert decisions["high"].reason_code == "user_owned"
+    assert decisions[None].action == "keep"
+    assert decisions[None].reason_code == "user_owned"
     assert decisions["Provider: Bravo"].action == "keep"
     assert decisions["Provider: Charlie"].action == "add"
 
@@ -635,7 +643,8 @@ def test_decisions_explain_removal_user_keep_filter_and_incomplete(
     assert incomplete.preview.models[0].status == "failed"
     assert incomplete_decisions["Provider: Alpha"].action == "skip"
     assert incomplete_decisions["Provider: Alpha"].reason_code == "incomplete_response"
-    assert incomplete_decisions["high"].action == "keep"
+    assert incomplete_decisions[None].action == "keep"
+    assert incomplete_decisions[None].reason_code == "user_owned"
     assert any(
         issue.code == "incomplete_response" and issue.model_key == MODEL
         for issue in incomplete.preview.issues
@@ -871,3 +880,143 @@ def test_progress_phases_and_cancellation(env: IsolatedEnv) -> None:
             cancelled=lambda: flag["cancel"],
         )
     assert not env.paths.state_dir.exists()
+
+
+def _manual_variant(marker: str) -> dict[str, Any]:
+    return {
+        "id": f"Provider: {marker}",
+        "body": {"provider": {"only": ["org/F2_MANUAL_TAG"], "allow_fallbacks": False}},
+    }
+
+
+def _config_with_manual(manual: dict[str, Any]) -> str:
+    return _config().replace(
+        f'"{MODEL}": {{}},',
+        f'"{MODEL}": {{"variants": [{json.dumps(manual)}]}},',
+    )
+
+
+def test_d4_manual_variant_id_hidden_from_public_preview_and_preserved(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    marker = "F2MANUALPREVIEWMARKER"
+    manual = _manual_variant(marker)
+    _write(target, _config_with_manual(manual))
+    prepared = prepare_update(_request(env, target), client=FakeClient({MODEL: _endpoints()}))
+    delta = prepared.preview.models[0]
+    keep_decisions = [
+        decision
+        for decision in delta.decisions
+        if decision.action == "keep" and decision.reason_code == "user_owned"
+    ]
+    assert len(keep_decisions) == 1
+    assert keep_decisions[0].variant_id is None
+    managed_ids = {decision.variant_id for decision in delta.decisions if decision.action == "add"}
+    assert {"Provider: Alpha", "Provider: Bravo"} <= managed_ids
+    assert prepared._plans[0].existing_items[0].id == f"Provider: {marker}"
+    public = (
+        prepared.preview.redacted_diff
+        + repr(prepared.preview)
+        + repr(prepared.preview.models)
+        + repr(prepared.preview.issues)
+        + repr(prepared.preview.counts)
+        + repr(prepared)
+    )
+    assert marker not in public
+
+    result = apply_update(
+        prepared,
+        confirmed_id=prepared.preview.plan_id,
+        client=FakeClient({MODEL: _endpoints()}),
+    )
+    assert result.status == "applied"
+    variants = _read_variants(target)
+    assert manual in variants
+    assert [variant for variant in variants if variant == manual] == [manual]
+
+
+@pytest.mark.parametrize("outcome", ["failed", "not_found"])
+def test_d4_manual_variant_id_hidden_for_failed_and_not_found_decisions(
+    env: IsolatedEnv, outcome: str
+) -> None:
+    target = env.project / "opencode.jsonc"
+    marker = f"F2MARKER{outcome.upper()}"
+    _write(target, _config_with_manual(_manual_variant(marker)))
+    client = FakeClient({MODEL: NetworkError("offline")}) if outcome == "failed" else FakeClient({})
+    prepared = prepare_update(_request(env, target), client=client)
+    delta = prepared.preview.models[0]
+    assert delta.status == outcome
+    keep_decisions = [
+        decision
+        for decision in delta.decisions
+        if decision.action == "keep" and decision.reason_code == "user_owned"
+    ]
+    assert len(keep_decisions) == 1
+    assert keep_decisions[0].variant_id is None
+    public = (
+        repr(prepared.preview)
+        + repr(prepared.preview.models)
+        + repr(prepared.preview.issues)
+        + repr(prepared)
+    )
+    assert marker not in public
+
+
+def test_d4_modified_manual_marker_hidden_from_conflict_issues(env: IsolatedEnv) -> None:
+    target = env.project / "opencode.jsonc"
+    marker = "F2CONFLICTPREVIEWMARKER"
+    manual = {
+        "id": f"Provider: {marker}",
+        "body": {"provider": {"only": ["org/F2_CONFLICT_TAG"], "allow_fallbacks": False}},
+    }
+    modified = {
+        "id": manual["id"],
+        "body": {
+            "provider": {"only": ["org/F2_CONFLICT_TAG"], "allow_fallbacks": False},
+            "user": "edited",
+        },
+    }
+    _write(
+        target,
+        _config().replace(
+            f'"{MODEL}": {{}},',
+            f'"{MODEL}": {{"variants": [{json.dumps(modified)}]}},',
+        ),
+    )
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    state = {
+        "schema": 1,
+        "target": str(target),
+        "models": {
+            MODEL: {
+                "api_model_id": MODEL,
+                "variants": {
+                    manual["id"]: {
+                        "tag": "org/F2_CONFLICT_TAG",
+                        "provider_name": marker,
+                        "spec": manual,
+                    }
+                },
+            }
+        },
+    }
+    store.path.write_bytes((json.dumps(state) + "\n").encode("utf-8"))
+    prepared = prepare_update(_request(env, target), client=FakeClient({MODEL: _endpoints()}))
+    delta = prepared.preview.models[0]
+    assert any(issue.code == "conflict" for issue in delta.issues)
+    keep_decisions = [
+        decision
+        for decision in delta.decisions
+        if decision.action == "keep" and decision.reason_code == "user_owned"
+    ]
+    assert len(keep_decisions) == 1
+    assert keep_decisions[0].variant_id is None
+    public = (
+        repr(prepared.preview)
+        + repr(prepared.preview.models)
+        + repr(prepared.preview.issues)
+        + repr(prepared)
+    )
+    assert marker not in public

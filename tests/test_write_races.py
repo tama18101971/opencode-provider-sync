@@ -70,7 +70,12 @@ def _model_payload(api_id: str = "a/b") -> dict:
                 "provider_name": "Venice",
                 "spec": {
                     "id": "Provider: Venice",
-                    "body": {"provider": {"only": ["venice/fp8"]}},
+                    "body": {
+                        "provider": {
+                            "only": ["venice/fp8"],
+                            "allow_fallbacks": False,
+                        }
+                    },
                 },
             }
         },
@@ -132,22 +137,27 @@ def test_state_rejects_invalid_key_api_and_spec_id(isolated_env: IsolatedEnv) ->
             "valid": {
                 "api_model_id": "a/b",
                 "variants": {
-                    "Mismatched": {
+                    "Provider: Mismatched": {
                         "tag": "venice/fp8",
                         "provider_name": "Venice",
-                        "spec": {"id": "Other", "body": {}},
+                        "spec": {"id": "Provider: Other", "body": {}},
                     },
-                    "MissingSpecId": {
+                    "Provider: MissingSpecId": {
                         "tag": "venice/fp8",
                         "provider_name": "Venice",
                         "spec": {"body": {}},
                     },
-                    "Good": {
+                    "Provider: Good": {
                         "tag": "venice/fp8",
-                        "provider_name": "Venice",
+                        "provider_name": "Good",
                         "spec": {
-                            "id": "Good",
-                            "body": {"provider": {"only": ["venice/fp8"]}},
+                            "id": "Provider: Good",
+                            "body": {
+                                "provider": {
+                                    "only": ["venice/fp8"],
+                                    "allow_fallbacks": False,
+                                }
+                            },
                         },
                     },
                 },
@@ -160,7 +170,7 @@ def test_state_rejects_invalid_key_api_and_spec_id(isolated_env: IsolatedEnv) ->
     assert "" not in state.models
     assert "missing-api" not in state.models
     assert "empty-api" not in state.models
-    assert set(state.models["valid"].variants) == {"Good"}
+    assert set(state.models["valid"].variants) == {"Provider: Good"}
 
 
 def test_alias_model_id_change_does_not_claim_old_variants(isolated_env: IsolatedEnv) -> None:

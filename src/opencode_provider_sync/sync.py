@@ -772,7 +772,7 @@ def _plan_model(
             user_items.append(item)
             if item.id in owned_records:
                 conflict_lines.append(
-                    f"Model {model_key}: duplicate variant id {item.id!r} found; leaving all copies untouched"
+                    f"Model {model_key}: duplicate variant id found; leaving all copies untouched"
                 )
             continue
         record = owned_records.get(item.id)
@@ -781,7 +781,7 @@ def _plan_model(
         else:
             if record is not None:
                 conflict_lines.append(
-                    f"Model {model_key}: variant {item.id!r} was modified by the user; leaving it untouched"
+                    f"Model {model_key}: a variant was modified by the user; leaving it untouched"
                 )
             user_items.append(item)
 
@@ -1493,9 +1493,10 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                 "user_owned",
                 "config",
             )
-        old_tag = plan.old_tags.get(variant_id)
+        owned = variant_id in plan.owned_ids
+        old_tag = plan.old_tags.get(variant_id) if owned else None
         if plan.status in ("failed", "conflict", "empty"):
-            if variant_id in plan.owned_ids:
+            if owned:
                 code = plan.reason_code or plan.status
                 return VariantDecision(
                     variant_id,
@@ -1505,7 +1506,7 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                     code,
                     _decision_source(plan, "skip"),
                 )
-            return VariantDecision(variant_id, old_tag, None, "keep", "user_owned", "config")
+            return VariantDecision(None, None, None, "keep", "user_owned", "config")
         spec = accepted_by_id.get(variant_id)
         if spec is not None:
             new_tag = spec.tag
@@ -1539,7 +1540,7 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                 "keep",
                 _decision_source(plan, "keep"),
             )
-        if variant_id in plan.owned_ids:
+        if owned:
             if plan.status == "not_found":
                 code = "model_not_found"
             elif old_tag is not None and old_tag not in plan.response_tags:
@@ -1558,7 +1559,7 @@ def _build_decisions(plan: _ModelPlan) -> tuple[VariantDecision, ...]:
                 code,
                 _decision_source(plan, "remove"),
             )
-        return VariantDecision(variant_id, old_tag, None, "keep", "user_owned", "config")
+        return VariantDecision(None, None, None, "keep", "user_owned", "config")
 
     for item in plan.existing_items:
         decisions.append(existing_decision(item))

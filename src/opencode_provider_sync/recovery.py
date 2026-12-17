@@ -41,6 +41,7 @@ from .state import (
 from .transaction import FileSnapshot, sha256_bytes, take_snapshot
 
 MARKER_SCHEMA = 1
+_KNOWN_BACKUP_REASONS = frozenset({"manual", "pre-update", "pre-restore"})
 
 
 def atomic_write_bytes(*args: Any, **kwargs: Any) -> None:
@@ -505,9 +506,12 @@ def list_copies(target: Path, settings: Settings, paths: AppPaths) -> tuple[Copy
             issues.append(_issue(code, "warning", message, field="backup"))
         state_present = raw_info.state_present if isinstance(raw_info.state_present, bool) else None
         reason = raw_info.reason
-        safe_reason = (
-            reason if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", reason) else "invalid"
-        )
+        if integrity != "ok":
+            safe_reason = "unverified"
+        elif isinstance(reason, str) and reason in _KNOWN_BACKUP_REASONS:
+            safe_reason = reason
+        else:
+            safe_reason = "unknown"
         digest = raw_info.sha256
         safe_digest = digest if re.fullmatch(r"[0-9a-fA-F]{64}", digest) else "invalid"
         try:

@@ -57,7 +57,7 @@ from opencode_provider_sync.settings import (
     Settings,
     parse_settings_bytes,
 )
-from opencode_provider_sync.state import FileLock, StateStore
+from opencode_provider_sync.state import FileLock, StateStore, VariantRecord
 from opencode_provider_sync.sync import (
     UpdateOptions,
     UpdateRequest,
@@ -290,12 +290,19 @@ def test_apply_update_rejects_changed_target_settings_and_state(env: IsolatedEnv
     _prime(env, target_c, FakeClient({MODEL: _endpoints()}))
     store = StateStore(env.paths, target_c)
     state = store.load()[0]
-    state.models[MODEL].variants["Provider: Alpha"].provider_name = "Old Name"
+    state.models[MODEL].variants["Provider: Charlie"] = VariantRecord(
+        tag="charlie/fp8",
+        provider_name="Charlie",
+        spec={
+            "id": "Provider: Charlie",
+            "body": {"provider": {"only": ["charlie/fp8"], "allow_fallbacks": False}},
+        },
+    )
     store.save(state)
     prepared_c = prepare_update(_request(env, target_c), client=FakeClient({MODEL: _endpoints()}))
     assert prepared_c.preview.state_only is True
     state_file = store.path
-    external = state_file.read_text(encoding="utf-8").replace("Old Name", "External Name")
+    external = state_file.read_text(encoding="utf-8").replace("Charlie", "External")
     state_file.write_text(external, encoding="utf-8")
     config_before = target_c.read_bytes()
     stale_c = apply_update(
@@ -758,7 +765,14 @@ def test_state_only_commit_does_not_rewrite_jsonc_or_create_backup(env: Isolated
     _prime(env, target, FakeClient({MODEL: _endpoints()}))
     store = StateStore(env.paths, target)
     state = store.load()[0]
-    state.models[MODEL].variants["Provider: Alpha"].provider_name = "Old Name"
+    state.models[MODEL].variants["Provider: Charlie"] = VariantRecord(
+        tag="charlie/fp8",
+        provider_name="Charlie",
+        spec={
+            "id": "Provider: Charlie",
+            "body": {"provider": {"only": ["charlie/fp8"], "allow_fallbacks": False}},
+        },
+    )
     store.save(state)
     config_before = target.read_bytes()
     config_mtime = target.stat().st_mtime_ns
@@ -780,7 +794,9 @@ def test_state_only_commit_does_not_rewrite_jsonc_or_create_backup(env: Isolated
     assert target.read_bytes() == config_before
     assert target.stat().st_mtime_ns == config_mtime
     assert len(_backups(env, target)) == backups_before
-    assert store.load()[0].models[MODEL].variants["Provider: Alpha"].provider_name == "Alpha"
+    variants = store.load()[0].models[MODEL].variants
+    assert "Provider: Charlie" not in variants
+    assert variants["Provider: Alpha"].provider_name == "Alpha"
 
 
 # --------------------------------------------------------------------------- #

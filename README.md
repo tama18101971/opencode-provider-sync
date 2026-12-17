@@ -636,7 +636,10 @@ decisions and reasoning support before updating.
 - File names contain a timestamp; each backup has a `.meta.json` manifest with SHA-256, size,
   target, reason, schema, state-presence flag and an ownership-state snapshot. Last 10 copies are
   kept by default (`backups.keep`). Verification checks the manifest fields, target, schema, state
-  flag, sizes and hashes of both configuration and ownership state against the actual files.
+  flag, sizes and hashes of both configuration and ownership state against the actual files. Copy
+  listings show the manifest reason only for verified tool values (`manual`, `pre-update`,
+  `pre-restore`); unverified manifests and unknown reasons use neutral placeholders without
+  modifying the stored copy or manifest.
 - A new copy is not created only when the newest verified copy has identical configuration bytes
   **and** identical ownership state. The same configuration with a different state creates a
   separate copy; automatic backups never rewrite or refresh an earlier manual copy or its
@@ -784,15 +787,19 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 - API data is untrusted: strict validation, size limits, no `eval`/`exec`.
 - Only tool-owned variants are modified; unknown ownership = user-owned.
 - Ownership state is parsed strictly for live updates and backups; duplicate keys, relative/foreign
-  targets, malformed variant specs/tag pins are rejected and untrusted state is never overwritten.
-  Planning uses the measured config/state snapshot bytes, and alias key conflicts with a requested
-  API model id are refused before any network request or write.
+  targets and malformed variant specs/tag pins are rejected, and ownership requires a variant id
+  and pin/settings structure that the generator can actually produce (mandatory `Provider: `
+  label, single pin equal to the tag, boolean `allow_fallbacks`, consistent reasoning/Auto shapes).
+  A manual variant is not treated as managed just because its body looks like a pin; untrusted
+  state is never overwritten. Planning uses the measured config/state snapshot bytes, and alias key
+  conflicts with a requested API model id are refused before any network request or write.
 - Transactional writes with lock, conflict check, verified backup, atomic replace and rollback.
 - `--dry-run` writes nothing (no config, backups, state, cache or log file).
 - Secrets, `{env:...}`/`{file:...}` references and control characters are redacted from previews,
   errors, logs and diffs, including the persistent rotating `scheduled-update.log`. Diff projections
-  show variant fields only when ownership is confirmed for that side of the comparison; damaged
-  manifests and HTTP errors expose only safe fields/codes.
+  show variant fields only when ownership is confirmed for that side of the comparison, and public
+  preview decisions omit identifiers of unowned variants while managed decisions stay informative;
+  damaged manifests and HTTP errors expose only safe fields/codes.
 - No admin rights; installer does not change PowerShell execution policy; no background tasks
   without consent; scheduled-update logs are bounded by size and archive count.
 

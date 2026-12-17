@@ -1100,6 +1100,53 @@ def test_manual_variant_with_id_only_state_is_not_removed(
     assert _variants(target) == [{"id": "manual"}]
 
 
+@pytest.mark.parametrize("with_allow_fallbacks", [True, False])
+def test_d2_untrusted_manual_pin_preserves_variant_and_state(
+    env: IsolatedEnv, with_allow_fallbacks: bool
+) -> None:
+    target = env.project / "opencode.jsonc"
+    provider = {"only": ["mine/pin"]}
+    if with_allow_fallbacks:
+        provider["allow_fallbacks"] = False
+    manual = {"id": "manual", "body": {"provider": provider}}
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{json.dumps(manual)}]}}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    state_payload = {
+        "schema": 1,
+        "target": str(target),
+        "tool_version": "0.2.0",
+        "models": {
+            MODEL: {
+                "api_model_id": MODEL,
+                "variants": {
+                    "manual": {
+                        "tag": "mine/pin",
+                        "provider_name": "Mine",
+                        "spec": manual,
+                    }
+                },
+            }
+        },
+    }
+    state_bytes = (json.dumps(state_payload, indent=2) + "\n").encode("utf-8")
+    store.path.write_bytes(state_bytes)
+    config_before = target.read_bytes()
+    with pytest.raises(StateError, match="cannot be safely overwritten"):
+        _run(env, target, FakeClient({MODEL: _two_providers()}))
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == state_bytes
+    assert _variants(target) == [manual]
+    assert not env.paths.backup_dir.exists()
+
+
 def test_backup_failure_aborts_before_any_config_change(
     env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

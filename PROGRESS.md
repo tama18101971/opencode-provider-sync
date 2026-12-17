@@ -271,6 +271,44 @@
   accumulate until removed manually; `restore --latest` still selects only the newest copy rather
   than automatically choosing an older restorable one.
 
+### GUI 0.3.0 - Control point A · F2 false ownership, preview ids and manifest reasons
+- [x] Both A32 D2 scenarios reproduced before changes in an isolated profile: a manual variant with
+  an impossible `manual` id and a pin-shaped body (with or without `allow_fallbacks`) was accepted
+  as owned and would be removed/replaced on update. D4 and D5 scenarios reproduced too: an
+  arbitrary manual id appeared in public preview decisions/repr, and a tampered manifest reason
+  appeared in `CopyRow` and `backup`/`restore --list` stdout.
+- [x] `state.py`: one shared strict validator for live and backup state (`validate_state_bytes` /
+  `validate_backup_state_bytes` / `StateStore.load_bytes`) now requires the mandatory `Provider: `
+  prefix and a label derivable from the stored provider name/tag by the generator (base label,
+  duplicate-name tag suffix, numeric conflict suffix, long-name normalization compatible with
+  v0.2.0), a non-empty provider name, one pin equal to the tag, mandatory boolean
+  `allow_fallbacks`, reasoning effort/settings/`require_parameters` consistency, and exact Auto
+  shapes. Impossible ids/structure (for example `manual` with a pin body) grant no ownership and
+  do not rewrite untrusted state.
+- [x] `sync.py`: public `VariantDecision` entries for unowned variants use `variant_id=None`;
+  modified/duplicate conflict messages no longer quote unverified variant ids. Internal plans and
+  configuration keep the original user variant unchanged; managed decisions stay informative.
+- [x] `recovery.py`: `list_copies`/`CopyRow` exposes manifest reasons only for verified tool values
+  (`manual`, `pre-update`, `pre-restore`), using neutral `unknown`/`unverified` placeholders for
+  unknown reasons or unverified manifests without modifying stored copies or manifests. CLI
+  `backup --list`/`restore --list` inherit the safe values; F1 diagnostics for unsuitable copies
+  remain.
+- [x] Positive compatibility tests generated real specs with the current generator (ordinary pins,
+  `allow_fallbacks` true/false, Auto, reasoning fixed/matrix, duplicate display names, long names
+  with normalization, numeric conflict suffix); the actual v0.2.0 `variants.py` from `git show`
+  produced states also passed both validators (checked separately in an isolated temp directory).
+- [x] Tests: added F2 regressions in `test_state.py`, `test_sync.py`, `test_update_plan.py`,
+  `test_recovery.py`, `test_cli.py` and `test_safe_output.py`; updated existing ownership fixtures
+  to generator-realistic shapes. Targeted/adjacent runs: 371 passed (state/sync/services/write
+  races/update plan/commit/recovery/backup/safe output/CLI/reasoning/metadata/contracts/scheduled
+  log/redaction/security) and 255 passed (api/cache/config/examples/jsonc/limits/overrides/
+  providers/settings/isolation); ruff format/check and mypy clean; no full K run (deferred to the
+  next A32 re-check), S09 not started.
+- [x] Residual risk: a state record forged to exactly match a generator-plausible id, provider
+  name, tag and body is structurally indistinguishable and still grants ownership; manifest reason
+  display is limited to the three known tool values, while unknown future values show a neutral
+  placeholder without changing the manifest.
+
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
       `CHANGELOG.md`, `AGENTS.md`, `examples/config.toml`, `examples/opencode.before.jsonc`,

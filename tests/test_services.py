@@ -227,7 +227,12 @@ def test_inspect_target_reads_overview_without_writing(env: IsolatedEnv) -> None
                             provider_name="Venice",
                             spec={
                                 "id": "Provider: Venice",
-                                "body": {"provider": {"only": ["venice/fp8"]}},
+                                "body": {
+                                    "provider": {
+                                        "only": ["venice/fp8"],
+                                        "allow_fallbacks": False,
+                                    }
+                                },
                             },
                         )
                     },

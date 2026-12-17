@@ -39,7 +39,7 @@ def _config(provider: str = "Venice", note: str | None = None) -> str:
         "            {\n"
         f'              "id": "Provider: {provider}",\n'
         '              "body": {\n'
-        f'                "provider": {{"only": ["{provider.lower()}/fp8"]}}\n'
+        f'                "provider": {{"only": ["{provider.lower()}/fp8"], "allow_fallbacks": false}}\n'
         "              }\n"
         "            }\n"
         "          ]\n"
@@ -69,7 +69,12 @@ def _state_payload(target: Path, provider: str, *, schema: object = 1) -> dict[s
                         "provider_name": provider,
                         "spec": {
                             "id": variant_id,
-                            "body": {"provider": {"only": [tag]}},
+                            "body": {
+                                "provider": {
+                                    "only": [tag],
+                                    "allow_fallbacks": False,
+                                }
+                            },
                         },
                     }
                 },
@@ -422,7 +427,8 @@ def test_restore_diff_uses_ownership_evidence_for_each_side(
             f'    "{MODEL}": {{"variants": [\n'
             "      {\n"
             f'        "id": "{managed_id}",\n'
-            f'        "body": {{"provider": {{"only": ["{managed_tag}"]}}}}\n'
+            f'        "body": {{"provider": {{"only": ["{managed_tag}"], '
+            f'"allow_fallbacks": false}}}}\n'
             "      },\n"
             "      {\n"
             f'        "id": "Provider: {{env:{secret_name}}}",\n'
@@ -483,6 +489,65 @@ def test_list_copies_sanitizes_manifest_reason_references_and_controls(
     assert "SYNTHETIC_MANIFEST_REASON" not in row.info.reason
     assert "\x1b" not in row.info.reason
     assert "\n" not in row.info.reason
+
+
+def test_d5_list_copies_limits_reason_to_known_tool_values(
+    isolated_env: IsolatedEnv,
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    manager = _manager(env, target)
+    known = {}
+    for index, reason in enumerate(("manual", "pre-update", "pre-restore")):
+        info, _ = manager.create(
+            _config(f"Known{index}").encode("utf-8"),
+            target_path=str(target),
+            reason=reason,
+        )
+        known[reason] = info
+
+    unknown_marker = "F2D5UNKNOWNMARKER"
+    unknown, _ = manager.create(
+        _config("Unknown").encode("utf-8"),
+        target_path=str(target),
+        reason=unknown_marker,
+    )
+    tampered_marker = "F2D5TAMPERMARKER"
+    tampered, _ = manager.create(
+        _config("Tampered").encode("utf-8"),
+        target_path=str(target),
+        reason="manual",
+    )
+    _edit_meta(
+        tampered,
+        lambda meta: (
+            meta.__setitem__("sha256", "bad"),
+            meta.__setitem__("reason", tampered_marker),
+        ),
+    )
+    tampered_meta = tampered.meta_path.read_bytes()
+    unknown_meta = unknown.meta_path.read_bytes()
+
+    rows = list_copies(target, _settings(), env.paths)
+    by_name = {row.info.name: row for row in rows if row.info is not None}
+    for reason, info in known.items():
+        assert by_name[info.name].integrity == "ok"
+        assert by_name[info.name].info is not None
+        assert by_name[info.name].info.reason == reason
+    unknown_row = by_name[unknown.name]
+    assert unknown_row.integrity == "ok"
+    assert unknown_row.info is not None
+    assert unknown_row.info.reason != unknown_marker
+    assert unknown_row.info.reason in {"unknown", "invalid"}
+    tampered_row = by_name[tampered.name]
+    assert tampered_row.integrity == "invalid"
+    assert tampered_row.info is not None
+    assert tampered_row.info.reason != tampered_marker
+    assert tampered_marker not in repr(tampered_row)
+    assert any(issue.code == "backup_corrupt" for issue in tampered_row.issues)
+    assert tampered.meta_path.read_bytes() == tampered_meta
+    assert unknown.meta_path.read_bytes() == unknown_meta
 
 
 def test_prepare_restore_rejects_corrupt_invalid_and_bad_state(

@@ -677,6 +677,99 @@ def test_backup_list_sanitizes_manifest_reason_and_control_chars(
     assert "manual" not in captured.out
 
 
+def test_d2_cli_rejects_untrusted_manual_pin_and_preserves_pair(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    manual = {
+        "id": "manual",
+        "body": {"provider": {"only": ["mine/pin"], "allow_fallbacks": False}},
+    }
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{json.dumps(manual)}]}}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": 1,
+        "target": str(target),
+        "tool_version": "0.2.0",
+        "models": {
+            MODEL: {
+                "api_model_id": MODEL,
+                "variants": {
+                    "manual": {
+                        "tag": "mine/pin",
+                        "provider_name": "Mine",
+                        "spec": manual,
+                    }
+                },
+            }
+        },
+    }
+    state_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    store.path.write_bytes(state_bytes)
+    config_before = target.read_bytes()
+    _patch_fake(monkeypatch, FakeClient({MODEL: _endpoints()}))
+
+    rc = cli.main(["update", "--config", str(target), "--yes", "--no-cache"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "cannot be safely overwritten" in captured.err
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == state_bytes
+    assert _variants(target) == [manual]
+
+
+def test_d5_cli_lists_only_safe_known_manifest_reasons(
+    env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    manual, _ = manager.create(
+        _config(extra='  "note": "manual",\n').encode("utf-8"),
+        target_path=str(target),
+        reason="manual",
+    )
+    pre_update, _ = manager.create(
+        _config(extra='  "note": "pre-update",\n').encode("utf-8"),
+        target_path=str(target),
+        reason="pre-update",
+    )
+    marker = "F2D5CLITAMPERMARKER"
+    tampered, _ = manager.create(
+        _config(extra='  "note": "tampered",\n').encode("utf-8"),
+        target_path=str(target),
+        reason="manual",
+    )
+    meta = json.loads(tampered.meta_path.read_text(encoding="utf-8"))
+    meta["sha256"] = "bad"
+    meta["reason"] = marker
+    tampered.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    tampered_meta = tampered.meta_path.read_bytes()
+
+    for command in ("backup", "restore"):
+        assert cli.main([command, "--config", str(target), "--list"]) == 0
+        captured = capsys.readouterr()
+        assert marker not in captured.out
+        assert marker not in captured.err
+        assert "manual" in captured.out
+        assert "pre-update" in captured.out
+        assert manual.name in captured.out
+        assert pre_update.name in captured.out
+        assert tampered.name in captured.out
+        assert "failed integrity verification" in captured.err
+        assert tampered.meta_path.read_bytes() == tampered_meta
+
+
 def test_restore_diff_hides_unowned_provider_variant_secret(
     env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:

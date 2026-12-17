@@ -97,6 +97,22 @@ adheres to [Semantic Versioning](https://semver.org/).
   with the same `--config`/`--settings` arguments and to explicit restoration by verified backup
   name, or explain that recovery remains blocked and requires manual inspection when no
   restorable verified copy exists. Unverified marker names are not included in messages.
+- Ownership validation (F2/D2): live and backup ownership state now share one generator-consistent
+  validator. A record is trusted only when its id has the `Provider: ` prefix and a label that the
+  generator can derive from the stored provider name/tag (including duplicate-name suffixes and
+  long-name normalization), has a non-empty provider name and single pin equal to the tag, a
+  mandatory boolean `allow_fallbacks`, a consistent reasoning effort/settings/`require_parameters`
+  shape, or the exact Auto shape. Manual variants whose id/pin body is impossible for the generator
+  no longer receive ownership; untrusted live/backup state is preserved and never overwritten.
+  Output from the real v0.2.0 generator remains accepted.
+- Public preview decisions (F2/D4): unowned variants now use `variant_id=None` in
+  `VariantDecision`/`ModelDelta`, and unverified ids are omitted from modified/duplicate conflict
+  messages while managed decisions keep informative ids. The internal plan and the actual user
+  variant in the configuration are unchanged.
+- Manifest reason display (F2/D5): `list_copies`/`CopyRow`, `backup --list` and `restore --list`
+  show manifest `reason` only for verified tool values (`manual`, `pre-update`, `pre-restore`) and
+  use neutral `unknown`/`unverified` placeholders otherwise, without changing stored copies or
+  manifests; diagnostics for non-restorable copies remain intact.
 - Backup retention (`BackupManager.prune`) can protect named copies and never removes protected
   names; `BackupManager.resolve` rejects ambiguous stems; `BackupManager.create` accepts
   `refresh_duplicate_state=False`/`prune=False` for manual creation and deferred retention while

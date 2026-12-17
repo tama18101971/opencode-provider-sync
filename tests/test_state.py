@@ -4,12 +4,15 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from conftest import make_endpoint, make_endpoints
 from opencode_provider_sync.errors import LockError
 from opencode_provider_sync.paths import AppPaths, normalize_target_path, target_id
+from opencode_provider_sync.settings import ReasoningSettings, RoutingSettings, Settings
 from opencode_provider_sync.state import (
     FileLock,
     LastTargetStore,
@@ -20,6 +23,7 @@ from opencode_provider_sync.state import (
     validate_backup_state_bytes,
     validate_state_bytes,
 )
+from opencode_provider_sync.variants import build_variant_specs, sanitize_label
 
 
 def _state(target: str) -> TargetState:
@@ -34,7 +38,12 @@ def _state(target: str) -> TargetState:
                         provider_name="Venice",
                         spec={
                             "id": "Provider: Venice",
-                            "body": {"provider": {"only": ["venice/fp8"]}},
+                            "body": {
+                                "provider": {
+                                    "only": ["venice/fp8"],
+                                    "allow_fallbacks": False,
+                                }
+                            },
                         },
                     )
                 },
@@ -107,7 +116,12 @@ def _valid_payload(target: str) -> dict:
                         "provider_name": "Venice",
                         "spec": {
                             "id": "Provider: Venice",
-                            "body": {"provider": {"only": ["venice/fp8"]}},
+                            "body": {
+                                "provider": {
+                                    "only": ["venice/fp8"],
+                                    "allow_fallbacks": False,
+                                }
+                            },
                         },
                     },
                     "Provider: Venice | High": {
@@ -292,3 +306,303 @@ def test_file_lock_blocks_another_process(tmp_path: Path) -> None:
     after = FileLock(lock_path, timeout=1.0)
     after.acquire()
     after.release()
+
+
+def _state_payload_from_specs(target: Path, specs: list) -> dict:
+    return {
+        "schema": 1,
+        "target": str(target),
+        "tool_version": "0.2.0",
+        "models": {
+            "a/b": {
+                "api_model_id": "a/b",
+                "created_model_entry": False,
+                "variants": {
+                    spec.id: {
+                        "tag": spec.tag,
+                        "provider_name": spec.provider_name,
+                        "spec": spec.to_config(),
+                    }
+                    for spec in specs
+                },
+            }
+        },
+    }
+
+
+def _single_variant_payload(
+    target: Path,
+    *,
+    variant_id: str,
+    tag: str | None,
+    provider_name: str | None,
+    spec: dict,
+) -> dict:
+    return {
+        "schema": 1,
+        "target": str(target),
+        "models": {
+            "a/b": {
+                "api_model_id": "a/b",
+                "variants": {
+                    variant_id: {
+                        "tag": tag,
+                        "provider_name": provider_name,
+                        "spec": spec,
+                    }
+                },
+            }
+        },
+    }
+
+
+def test_d2_generated_variants_are_accepted_by_common_validator(tmp_path: Path) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    basic = make_endpoints(
+        "a/b",
+        make_endpoint("venice/fp8", "Venice"),
+        make_endpoint("together/fp8", "Together"),
+    )
+    same_names = make_endpoints(
+        "a/b",
+        make_endpoint("fireworks/fp8", "Fireworks"),
+        make_endpoint("fireworks/turbo", "Fireworks"),
+    )
+    long_names = make_endpoints(
+        "a/b",
+        make_endpoint("long/a", "  Long#Provider \n" + "x" * 90),
+        make_endpoint("long/b", "  Long#Provider \n" + "x" * 90),
+    )
+    long_tags = make_endpoints(
+        "a/b",
+        make_endpoint("t" * 90, "Collision"),
+        make_endpoint("t" * 89 + "u", "Collision"),
+    )
+    cases = [
+        (basic, Settings()),
+        (basic, replace(Settings(), routing=RoutingSettings(allow_fallbacks=True))),
+        (
+            basic,
+            replace(Settings(), reasoning=ReasoningSettings(mode="fixed", default_effort="high")),
+        ),
+        (
+            basic,
+            replace(
+                Settings(),
+                routing=RoutingSettings(allow_fallbacks=True),
+                reasoning=ReasoningSettings(
+                    mode="matrix", default_effort="high", efforts=["low", "max"]
+                ),
+            ),
+        ),
+        (same_names, Settings()),
+        (long_names, Settings()),
+        (long_tags, Settings()),
+    ]
+    for endpoints, settings in cases:
+        specs = build_variant_specs(endpoints, settings)
+        assert specs
+        payload = _state_payload_from_specs(target, specs)
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        assert validate_state_bytes(data, target=target) is None
+        assert validate_backup_state_bytes(data, target=target) is None
+        store = StateStore(paths, target)
+        loaded, warnings = store.load_bytes(data, exists=True)
+        assert warnings == []
+        assert set(loaded.models["a/b"].variants) == {spec.id for spec in specs}
+
+
+def test_d2_v020_generated_labels_are_accepted(tmp_path: Path) -> None:
+    target = tmp_path / "opencode.jsonc"
+    provider_name = "Legacy Provider " + "z" * 70
+    tag = "legacy/fp8"
+    base = sanitize_label(provider_name, fallback=tag, max_length=60)
+    legacy_label = sanitize_label(f"{base} ({tag})", fallback=tag, max_length=80)
+    variant_id = f"Provider: {legacy_label} | High"
+    payload = _single_variant_payload(
+        target,
+        variant_id=variant_id,
+        tag=tag,
+        provider_name=provider_name,
+        spec={
+            "id": variant_id,
+            "settings": {"reasoning": {"effort": "high"}},
+            "body": {
+                "provider": {
+                    "only": [tag],
+                    "allow_fallbacks": True,
+                    "require_parameters": True,
+                }
+            },
+        },
+    )
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    assert validate_state_bytes(data, target=target) is None
+    assert validate_backup_state_bytes(data, target=target) is None
+
+
+def test_d2_impossible_manual_pin_and_structure_are_rejected(tmp_path: Path) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    pin_body = {
+        "provider": {"only": ["mine/pin"], "allow_fallbacks": False},
+    }
+    payloads = [
+        _single_variant_payload(
+            target,
+            variant_id="manual",
+            tag="mine/pin",
+            provider_name="Mine",
+            spec={"id": "manual", "body": pin_body},
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={"id": "Provider: Venice", "body": {"provider": {"only": ["venice/fp8"]}}},
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Venice",
+                "body": {"provider": {"only": ["venice/fp8"], "allow_fallbacks": "false"}},
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Venice",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Venice",
+                "body": {"provider": {"only": ["venice/fp8"], "allow_fallbacks": False}},
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Other",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Other",
+                "body": {"provider": {"only": ["venice/fp8"], "allow_fallbacks": False}},
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Venice",
+                "body": {
+                    "provider": {
+                        "only": ["other/fp8"],
+                        "allow_fallbacks": False,
+                    }
+                },
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Venice",
+                "body": {
+                    "provider": {
+                        "only": ["venice/fp8"],
+                        "allow_fallbacks": False,
+                        "require_parameters": True,
+                    }
+                },
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice | High",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Venice | High",
+                "settings": {"reasoning": {"effort": "high"}},
+                "body": {
+                    "provider": {
+                        "only": ["venice/fp8"],
+                        "allow_fallbacks": True,
+                    }
+                },
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice | High",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Venice | High",
+                "settings": {"reasoning": {"effort": "low"}},
+                "body": {
+                    "provider": {
+                        "only": ["venice/fp8"],
+                        "allow_fallbacks": False,
+                    }
+                },
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Venice | Turbo",
+            tag="venice/fp8",
+            provider_name="Venice",
+            spec={
+                "id": "Provider: Venice | Turbo",
+                "settings": {"reasoning": {"effort": "turbo"}},
+                "body": {
+                    "provider": {
+                        "only": ["venice/fp8"],
+                        "allow_fallbacks": False,
+                    }
+                },
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Auto (OpenRouter)",
+            tag="venice/fp8",
+            provider_name=None,
+            spec={
+                "id": "Provider: Auto (OpenRouter)",
+                "body": {"provider": {"sort": "price"}},
+            },
+        ),
+        _single_variant_payload(
+            target,
+            variant_id="Provider: Auto (OpenRouter) | High",
+            tag=None,
+            provider_name=None,
+            spec={
+                "id": "Provider: Auto (OpenRouter) | High",
+                "settings": {"reasoning": {"effort": "high"}},
+                "body": {"provider": {"sort": "price"}},
+            },
+        ),
+    ]
+    for payload in payloads:
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        assert validate_state_bytes(data, target=target) is not None
+        assert validate_backup_state_bytes(data, target=target) is not None
+        store = StateStore(paths, target)
+        loaded, warnings = store.load_bytes(data, exists=True)
+        assert warnings
+        assert loaded.models == {}

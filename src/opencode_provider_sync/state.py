@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -22,7 +23,13 @@ from . import __version__, transaction
 from .errors import LockError, StateError, TransactionError
 from .paths import AppPaths, normalize_target_path, target_id
 from .transaction import FileSnapshot
-from .variants import AUTO_VARIANT_ID
+from .variants import (
+    AUTO_VARIANT_ID,
+    EFFORT_LABELS,
+    VARIANT_PREFIX,
+    effort_label,
+    sanitize_label,
+)
 
 STATE_SCHEMA = 1
 _STATE_MAX_BYTES = 10 * 1024 * 1024
@@ -62,6 +69,9 @@ def _parse_state_json(data: bytes) -> Any:
     )
 
 
+_AUTO_LABEL = AUTO_VARIANT_ID[len(VARIANT_PREFIX) :]
+
+
 def _valid_reasoning_settings(settings: Any) -> bool:
     if not isinstance(settings, dict) or set(settings) != {"reasoning"}:
         return False
@@ -69,7 +79,60 @@ def _valid_reasoning_settings(settings: Any) -> bool:
     if not isinstance(reasoning, dict) or set(reasoning) != {"effort"}:
         return False
     effort = reasoning["effort"]
-    return isinstance(effort, str) and bool(effort.strip()) and effort == effort.strip()
+    return isinstance(effort, str) and effort in EFFORT_LABELS
+
+
+def _pinned_label_is_valid(label: str, *, provider_name: str, tag: str) -> bool:
+    if not label or len(label) > 80:
+        return False
+    base_name = sanitize_label(provider_name, fallback=tag, max_length=60)
+    if label == base_name:
+        # The Auto id is always reserved; a pinned provider with this base label
+        # would have received a tag suffix from the generator.
+        return base_name != _AUTO_LABEL
+
+    def old_candidate(suffix: int | None) -> str:
+        suffix_text = "" if suffix is None else f" {suffix}"
+        return sanitize_label(f"{base_name} ({tag}){suffix_text}", fallback=tag, max_length=80)
+
+    def new_candidate(suffix: int | None) -> str:
+        suffix_text = "" if suffix is None else f" {suffix}"
+        available = max(1, 80 - len(suffix_text))
+        prefix = sanitize_label(f"{base_name} ({tag})", fallback=tag, max_length=available)
+        return f"{prefix}{suffix_text}"
+
+    if label == old_candidate(None) or label == new_candidate(None):
+        return True
+    suffix_match = re.search(r" ([1-9][0-9]*)$", label)
+    if suffix_match is None:
+        return False
+    suffix = int(suffix_match.group(1))
+    if suffix < 2:
+        return False
+    return label == old_candidate(suffix) or label == new_candidate(suffix)
+
+
+def _valid_provider_pin_body(provider: Any, *, tag: str, effort: str | None) -> bool:
+    if not isinstance(provider, dict) or "sort" in provider:
+        return False
+    if not set(provider) <= {"only", "allow_fallbacks", "require_parameters"}:
+        return False
+    only = provider.get("only")
+    if (
+        not isinstance(only, list)
+        or len(only) != 1
+        or not isinstance(only[0], str)
+        or only[0] != tag
+    ):
+        return False
+    allow_fallbacks = provider.get("allow_fallbacks")
+    if type(allow_fallbacks) is not bool:
+        return False
+    if effort is None:
+        return "require_parameters" not in provider
+    if allow_fallbacks:
+        return provider.get("require_parameters") is True
+    return "require_parameters" not in provider
 
 
 def _valid_variant_spec(
@@ -83,6 +146,8 @@ def _valid_variant_spec(
         return False
     if spec.get("id") != variant_id or "body" not in spec:
         return False
+    if not variant_id.startswith(VARIANT_PREFIX):
+        return False
     if "settings" in spec and not _valid_reasoning_settings(spec["settings"]):
         return False
     body = spec.get("body")
@@ -94,36 +159,32 @@ def _valid_variant_spec(
     if tag is None:
         if provider_name is not None:
             return False
-        if not (variant_id == AUTO_VARIANT_ID or variant_id.startswith(AUTO_VARIANT_ID + " | ")):
+        if "only" in provider or provider.get("sort") != "price":
             return False
-        if provider.get("sort") != "price" or "only" in provider:
-            return False
-        if not set(provider) <= {"sort", "require_parameters"}:
-            return False
-        return not (
-            "require_parameters" in provider
-            and not isinstance(provider["require_parameters"], bool)
-        )
+        if "settings" in spec:
+            effort = spec["settings"]["reasoning"]["effort"]
+            if variant_id != f"{AUTO_VARIANT_ID} | {effort_label(effort)}":
+                return False
+            return (
+                set(provider) == {"sort", "require_parameters"}
+                and provider.get("require_parameters") is True
+            )
+        return variant_id == AUTO_VARIANT_ID and set(provider) == {"sort"}
     if not isinstance(provider_name, str) or not provider_name.strip():
         return False
-    only = provider.get("only")
-    if (
-        not isinstance(only, list)
-        or len(only) != 1
-        or not isinstance(only[0], str)
-        or only[0] != tag
-    ):
+    label = variant_id[len(VARIANT_PREFIX) :]
+    if "settings" in spec:
+        effort = spec["settings"]["reasoning"]["effort"]
+        suffix = f" | {effort_label(effort)}"
+        if not label.endswith(suffix):
+            return False
+        label = label[: -len(suffix)]
+        if not _pinned_label_is_valid(label, provider_name=provider_name, tag=tag):
+            return False
+        return _valid_provider_pin_body(provider, tag=tag, effort=effort)
+    if not _pinned_label_is_valid(label, provider_name=provider_name, tag=tag):
         return False
-    if "sort" in provider or not set(provider) <= {
-        "only",
-        "allow_fallbacks",
-        "require_parameters",
-    }:
-        return False
-    return all(
-        not (key in provider and not isinstance(provider[key], bool))
-        for key in ("allow_fallbacks", "require_parameters")
-    )
+    return _valid_provider_pin_body(provider, tag=tag, effort=None)
 
 
 @dataclass
