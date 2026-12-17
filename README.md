@@ -746,6 +746,10 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
   OpenCode, not by this tool.
 - API data is untrusted: strict validation, size limits, no `eval`/`exec`.
 - Only tool-owned variants are modified; unknown ownership = user-owned.
+- Ownership state is parsed strictly for live updates and backups; duplicate keys, relative/foreign
+  targets, malformed variant specs/tag pins are rejected and untrusted state is never overwritten.
+  Planning uses the measured config/state snapshot bytes, and alias key conflicts with a requested
+  API model id are refused before any network request or write.
 - Transactional writes with lock, conflict check, verified backup, atomic replace and rollback.
 - `--dry-run` writes nothing (no config, backups, state, cache or log file).
 - Secrets are redacted from logs and diffs, including the persistent rotating

@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -379,7 +380,16 @@ def _model_matches(pattern: str, model_key: str, api_model_id: str) -> bool:
 
 def _load_doc_from_snapshot(path: Path, snapshot: FileSnapshot) -> ConfigDocument:
     if not snapshot.exists:
-        return ConfigDocument.load(path)
+        return ConfigDocument(
+            path,
+            exists=False,
+            encoding="utf-8",
+            text="",
+            data={},
+            ast=None,
+            newline="\r\n" if os.name == "nt" else "\n",
+            indent_unit="  ",
+        )
     from .config import detect_codec
 
     encoding = detect_codec(snapshot.data)
@@ -496,6 +506,13 @@ def _select_models(
                 "its variants are left untouched"
             )
     all_map = {ref.key: ref.api_id for ref in refs}
+    for api_id in doc.openrouter_model_references():
+        existing_api = all_map.get(api_id)
+        if existing_api is not None and existing_api != api_id:
+            raise ToolError(
+                f"Model reference {api_id!r} conflicts with configured model key "
+                f"{api_id!r} for {existing_api!r}; refusing to overwrite existing model mapping"
+            )
 
     def find_key(api_id: str) -> str | None:
         if api_id in all_map and all_map[api_id] == api_id:
@@ -505,10 +522,19 @@ def _select_models(
                 return key
         return None
 
+    def ensure_key_available(api_id: str) -> None:
+        occupied = all_map.get(api_id)
+        if occupied is not None and occupied != api_id:
+            raise ToolError(
+                f"Model alias conflict: requested id {api_id!r} matches configured model key "
+                f"for {occupied!r}; refusing to overwrite existing model mapping"
+            )
+
     selected: dict[str, str] = {}
     if options.cli_models:
         for raw in options.cli_models:
             api_id = validate_model_id(raw.strip())
+            ensure_key_available(api_id)
             key = find_key(api_id)
             if key is None:
                 if options.add_missing or settings.allow_new_models:
@@ -524,6 +550,7 @@ def _select_models(
     elif settings.models:
         for raw in settings.models:
             api_id = validate_model_id(raw.strip())
+            ensure_key_available(api_id)
             key = find_key(api_id)
             if key is None:
                 if settings.allow_new_models:
@@ -1727,7 +1754,10 @@ def _prepare_update_impl(
     except Exception as exc:
         raise StateError(f"Cannot read ownership state {store.path}: {exc}") from None
     state_version = FileVersion.from_snapshot(store.path, state_snapshot)
-    state, state_warnings = store.load()
+    state, state_warnings = store.load_bytes(
+        state_snapshot.data if state_snapshot.exists else None,
+        exists=state_snapshot.exists,
+    )
     _emit_progress(progress, "read", 1, 1)
 
     if client is None:

@@ -22,8 +22,10 @@ from . import __version__, transaction
 from .errors import LockError, StateError, TransactionError
 from .paths import AppPaths, normalize_target_path, target_id
 from .transaction import FileSnapshot
+from .variants import AUTO_VARIANT_ID
 
 STATE_SCHEMA = 1
+_STATE_MAX_BYTES = 10 * 1024 * 1024
 
 
 def atomic_write_bytes(*args: Any, **kwargs: Any) -> None:
@@ -34,6 +36,93 @@ def atomic_write_bytes(*args: Any, **kwargs: Any) -> None:
 def _encode_state_json(payload: Any) -> bytes:
     return (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
         "utf-8"
+    )
+
+
+def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _parse_state_json(data: bytes) -> Any:
+    if len(data) > _STATE_MAX_BYTES:
+        raise ValueError("state file is too large")
+    return json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=_reject_duplicate_pairs,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _valid_reasoning_settings(settings: Any) -> bool:
+    if not isinstance(settings, dict) or set(settings) != {"reasoning"}:
+        return False
+    reasoning = settings["reasoning"]
+    if not isinstance(reasoning, dict) or set(reasoning) != {"effort"}:
+        return False
+    effort = reasoning["effort"]
+    return isinstance(effort, str) and bool(effort.strip()) and effort == effort.strip()
+
+
+def _valid_variant_spec(
+    spec: Any,
+    *,
+    variant_id: str,
+    tag: str | None,
+    provider_name: str | None,
+) -> bool:
+    if not isinstance(spec, dict) or not set(spec) <= {"id", "body", "settings"}:
+        return False
+    if spec.get("id") != variant_id or "body" not in spec:
+        return False
+    if "settings" in spec and not _valid_reasoning_settings(spec["settings"]):
+        return False
+    body = spec.get("body")
+    if not isinstance(body, dict) or set(body) != {"provider"}:
+        return False
+    provider = body.get("provider")
+    if not isinstance(provider, dict):
+        return False
+    if tag is None:
+        if provider_name is not None:
+            return False
+        if not (variant_id == AUTO_VARIANT_ID or variant_id.startswith(AUTO_VARIANT_ID + " | ")):
+            return False
+        if provider.get("sort") != "price" or "only" in provider:
+            return False
+        if not set(provider) <= {"sort", "require_parameters"}:
+            return False
+        return not (
+            "require_parameters" in provider
+            and not isinstance(provider["require_parameters"], bool)
+        )
+    if not isinstance(provider_name, str) or not provider_name.strip():
+        return False
+    only = provider.get("only")
+    if (
+        not isinstance(only, list)
+        or len(only) != 1
+        or not isinstance(only[0], str)
+        or only[0] != tag
+    ):
+        return False
+    if "sort" in provider or not set(provider) <= {
+        "only",
+        "allow_fallbacks",
+        "require_parameters",
+    }:
+        return False
+    return all(
+        not (key in provider and not isinstance(provider[key], bool))
+        for key in ("allow_fallbacks", "require_parameters")
     )
 
 
@@ -48,18 +137,35 @@ class VariantRecord:
 
     @classmethod
     def from_json(cls, data: Any, *, variant_id: str | None = None) -> VariantRecord | None:
-        if not isinstance(data, dict) or not isinstance(data.get("spec"), dict):
+        if not isinstance(data, dict) or set(data) != {"tag", "provider_name", "spec"}:
             return None
-        spec = data["spec"]
+        tag = data.get("tag")
+        provider_name = data.get("provider_name")
+        spec = data.get("spec")
+        if tag is not None and (not isinstance(tag, str) or not tag.strip() or tag != tag.strip()):
+            return None
+        if provider_name is not None and (
+            not isinstance(provider_name, str)
+            or not provider_name.strip()
+            or provider_name != provider_name.strip()
+        ):
+            return None
+        if not isinstance(spec, dict):
+            return None
         spec_id = spec.get("id")
-        if not isinstance(spec_id, str) or not spec_id.strip():
+        if not isinstance(spec_id, str) or not spec_id.strip() or spec_id != spec_id.strip():
             return None
-        if variant_id is not None and spec_id != variant_id:
+        if variant_id is not None and (
+            not variant_id.strip() or variant_id != variant_id.strip() or spec_id != variant_id
+        ):
             return None
-        tag = data.get("tag") if isinstance(data.get("tag"), str) else None
-        provider_name = (
-            data.get("provider_name") if isinstance(data.get("provider_name"), str) else None
-        )
+        if not _valid_variant_spec(
+            spec,
+            variant_id=spec_id,
+            tag=tag,
+            provider_name=provider_name,
+        ):
+            return None
         return cls(tag=tag, provider_name=provider_name, spec=spec)
 
 
@@ -81,20 +187,30 @@ class ModelRecord:
         if not isinstance(data, dict) or not isinstance(data.get("variants"), dict):
             return None
         raw_api_model_id = data.get("api_model_id")
-        if not isinstance(raw_api_model_id, str) or not raw_api_model_id.strip():
+        if (
+            not isinstance(raw_api_model_id, str)
+            or not raw_api_model_id.strip()
+            or raw_api_model_id != raw_api_model_id.strip()
+        ):
             return None
-        api_model_id = raw_api_model_id
+        created = data.get("created_model_entry", False)
+        if not isinstance(created, bool):
+            return None
         variants: dict[str, VariantRecord] = {}
         for variant_id, raw in data["variants"].items():
-            if not isinstance(variant_id, str) or not variant_id.strip():
+            if (
+                not isinstance(variant_id, str)
+                or not variant_id.strip()
+                or variant_id != variant_id.strip()
+            ):
                 continue
             rec = VariantRecord.from_json(raw, variant_id=variant_id)
             if rec is not None:
                 variants[variant_id] = rec
         return cls(
-            api_model_id=api_model_id,
+            api_model_id=raw_api_model_id,
             variants=variants,
-            created_model_entry=bool(data.get("created_model_entry", False)),
+            created_model_entry=created,
         )
 
 
@@ -122,12 +238,7 @@ class TargetState:
         return TargetState(target=self.target, models=copied_models, updated_at=self.updated_at)
 
 
-def validate_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str | None:
-    """Return a reason when existing state bytes cannot be safely overwritten."""
-    try:
-        payload = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return "unreadable JSON"
+def _state_structure_problem(payload: Any, *, target: str | os.PathLike[str]) -> str | None:
     if not isinstance(payload, dict):
         return "not a JSON object"
     if type(payload.get("schema")) is not int or payload.get("schema") != STATE_SCHEMA:
@@ -135,6 +246,10 @@ def validate_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str 
     stored_target = payload.get("target")
     if not isinstance(stored_target, str) or not stored_target.strip():
         return "missing target"
+    if stored_target != stored_target.strip():
+        return "invalid target"
+    if not os.path.isabs(stored_target):
+        return "relative target"
     if normalize_target_path(stored_target) != normalize_target_path(target):
         return "different target"
     if not isinstance(payload.get("models"), dict):
@@ -142,37 +257,55 @@ def validate_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str 
     return None
 
 
-def validate_backup_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str | None:
-    """Strictly validate ownership state restored from a backup manifest.
-
-    In addition to the schema/target checks used for overwriting live state, every
-    model record and variant entry must be valid so a backup cannot silently drop
-    ownership information.
-    """
-    base_problem = validate_state_bytes(data, target=target)
-    if base_problem is not None:
-        return base_problem
-    try:
-        payload = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return "unreadable JSON"
-    models_raw = payload.get("models")
-    if not isinstance(models_raw, dict):
-        return "invalid models field"
+def _validate_models_strict(models_raw: dict[str, Any]) -> str | None:
     for model_key, raw in models_raw.items():
-        if not isinstance(model_key, str) or not model_key.strip():
+        if (
+            not isinstance(model_key, str)
+            or not model_key.strip()
+            or model_key != model_key.strip()
+        ):
             return "invalid model key"
         if not isinstance(raw, dict):
             return f"invalid record for {model_key!r}"
-        record = ModelRecord.from_json(raw)
-        if record is None:
-            return f"invalid record for {model_key!r}"
+        api_model_id = raw.get("api_model_id")
+        if (
+            not isinstance(api_model_id, str)
+            or not api_model_id.strip()
+            or api_model_id != api_model_id.strip()
+        ):
+            return f"invalid api_model_id for {model_key!r}"
+        if "created_model_entry" in raw and not isinstance(raw["created_model_entry"], bool):
+            return f"invalid created_model_entry for {model_key!r}"
         raw_variants = raw.get("variants")
         if not isinstance(raw_variants, dict):
             return f"invalid variants for {model_key!r}"
-        if len(record.variants) != len(raw_variants):
-            return f"invalid variant entries for {model_key!r}"
+        for variant_id, raw_variant in raw_variants.items():
+            if (
+                not isinstance(variant_id, str)
+                or not variant_id.strip()
+                or variant_id != variant_id.strip()
+            ):
+                return f"invalid variant key for {model_key!r}"
+            if VariantRecord.from_json(raw_variant, variant_id=variant_id) is None:
+                return f"invalid variant {variant_id!r} for {model_key!r}"
     return None
+
+
+def validate_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str | None:
+    """Return a reason when existing state bytes cannot be safely overwritten."""
+    try:
+        payload = _parse_state_json(data)
+    except (UnicodeDecodeError, ValueError) as exc:
+        return f"unreadable JSON ({exc})"
+    problem = _state_structure_problem(payload, target=target)
+    if problem is not None:
+        return problem
+    return _validate_models_strict(payload["models"])
+
+
+def validate_backup_state_bytes(data: bytes, *, target: str | os.PathLike[str]) -> str | None:
+    """Strictly validate ownership state restored from a backup manifest."""
+    return validate_state_bytes(data, target=target)
 
 
 def _now_iso() -> str:
@@ -225,41 +358,63 @@ class StateStore:
         if not self.path.exists():
             return TargetState(target=self.target), warnings
         try:
-            if self.path.stat().st_size > 10 * 1024 * 1024:
+            if self.path.stat().st_size > _STATE_MAX_BYTES:
                 raise ValueError("state file is too large")
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            data = self.path.read_bytes()
+        except (OSError, ValueError) as exc:
             warnings.append(
                 f"Ownership state {self.path.name} is unreadable ({exc}); "
                 "existing variants are treated as user-owned"
             )
             return TargetState(target=self.target), warnings
-        if (
-            not isinstance(data, dict)
-            or type(data.get("schema")) is not int
-            or data.get("schema") != STATE_SCHEMA
-        ):
+        return self.load_bytes(data, exists=True)
+
+    def load_bytes(
+        self, data: bytes | None, *, exists: bool = True
+    ) -> tuple[TargetState, list[str]]:
+        warnings: list[str] = []
+        if not exists or data is None:
+            return TargetState(target=self.target), warnings
+        try:
+            payload = _parse_state_json(data)
+        except (UnicodeDecodeError, ValueError) as exc:
+            warnings.append(
+                f"Ownership state {self.path.name} is unreadable ({exc}); "
+                "existing variants are treated as user-owned"
+            )
+            return TargetState(target=self.target), warnings
+        problem = _state_structure_problem(payload, target=self.target)
+        if problem == "unsupported schema":
             warnings.append(
                 f"Ownership state {self.path.name} has an unsupported format; "
                 "existing variants are treated as user-owned"
             )
             return TargetState(target=self.target), warnings
-        stored_target = data.get("target")
-        if not isinstance(stored_target, str) or not stored_target.strip():
+        if problem == "not a JSON object":
+            warnings.append(
+                f"Ownership state {self.path.name} is unreadable (not a JSON object); "
+                "existing variants are treated as user-owned"
+            )
+            return TargetState(target=self.target), warnings
+        if problem in ("missing target", "invalid target", "relative target"):
             warnings.append(
                 "Ownership state has no valid target path; existing variants are treated as user-owned"
             )
             return TargetState(target=self.target), warnings
-        if normalize_target_path(stored_target) != normalize_target_path(self.target):
+        if problem == "different target":
             warnings.append("Ownership state belongs to a different target path; ignoring it")
             return TargetState(target=self.target), warnings
-        models_raw = data.get("models")
-        if not isinstance(models_raw, dict):
+        if problem is not None:
             warnings.append("Ownership state has invalid models field; ignoring it")
             return TargetState(target=self.target), warnings
+        models_raw = payload["models"]
         models: dict[str, ModelRecord] = {}
         for model_key, raw in models_raw.items():
-            if not isinstance(model_key, str) or not model_key.strip():
+            if (
+                not isinstance(model_key, str)
+                or not model_key.strip()
+                or model_key != model_key.strip()
+            ):
                 warnings.append("Ownership state has an invalid model key; ignoring it")
                 continue
             rec = ModelRecord.from_json(raw)
@@ -272,13 +427,19 @@ class StateStore:
                     f"Ownership state record for {model_key!r} has invalid variant entries; "
                     "ignoring them"
                 )
+                if raw_variants and not rec.variants:
+                    warnings.append(
+                        f"Ownership state record for {model_key!r} has no valid variants; "
+                        "ignoring it"
+                    )
+                    continue
             models[model_key] = rec
         return (
             TargetState(
                 target=self.target,
                 models=models,
-                updated_at=data.get("updated_at")
-                if isinstance(data.get("updated_at"), str)
+                updated_at=payload.get("updated_at")
+                if isinstance(payload.get("updated_at"), str)
                 else None,
             ),
             warnings,

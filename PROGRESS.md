@@ -5,7 +5,8 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 completed per `docs/GUI_PROGRESS.md`
+- GUI 0.3.0 implementation in progress: S01–S08 and control-point A task R1 completed per
+  `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, metadata
   reliability/generation completion, safe AST-projected diff/output with log path collision
   protection, shared read services/client configuration with metadata refresh and cache
@@ -150,6 +151,19 @@
   K07, state-only, ENOSPC/post-replace failure, crash markers, backup verification, unknown state,
   cancellation, cross-process lock and direct commit); targeted suite 68 passed; full K suite
   523 passed / 3 deselected (see `docs/GUI_PROGRESS.md`).
+
+### GUI 0.3.0 - Control point A · R1 ownership and alias protection
+- [x] Update planning now builds config and ownership-state state from the measured snapshot bytes
+  (missing targets use an in-memory empty document) instead of re-reading files.
+- [x] One strict state parser is shared by live loading, overwrite checks and backup validation:
+  rejects duplicate JSON keys, non-finite constants, relative/foreign targets, invalid model/API
+  fields and malformed pinned/Auto/reasoning specs; pinned tags must match the single provider pin.
+  Untrusted state is never overwritten and invalid records never confer ownership.
+- [x] Alias key conflicts from CLI/TOML `--add-missing` or model selector references are refused
+  before any GET or write; selector references no longer replace configured v2 mappings.
+- [x] Tests: added regression coverage in `test_state.py`, `test_sync.py`, `test_services.py`,
+  `test_write_races.py`; targeted suite 72 passed and related state/recovery/metadata/reasoning
+  suites 101 passed (no full K run in R1; it is deferred to A32).
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

@@ -161,6 +161,24 @@ def test_configured_models_preserves_order_and_deduplicates(env: IsolatedEnv) ->
     ]
 
 
+def test_configured_models_does_not_replace_alias_key_with_reference(env: IsolatedEnv) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(
+        target,
+        "{\n"
+        '  "model": "openrouter/org/claimed",\n'
+        '  "providers": {"openrouter": {"models": {\n'
+        '    "org/claimed": {"modelID": "org/real"}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    doc = ConfigDocument.load(target, strict=True)
+    refs = services.configured_models(doc)
+    assert [(ref.key, ref.api_id, ref.origin) for ref in refs] == [
+        ("org/claimed", "org/real", "v2")
+    ]
+
+
 def test_inspect_target_reads_overview_without_writing(env: IsolatedEnv) -> None:
     target = env.project / "opencode.jsonc"
     _write(
@@ -207,7 +225,10 @@ def test_inspect_target_reads_overview_without_writing(env: IsolatedEnv) -> None
                         "Provider: Venice": VariantRecord(
                             tag="venice/fp8",
                             provider_name="Venice",
-                            spec={"id": "Provider: Venice"},
+                            spec={
+                                "id": "Provider: Venice",
+                                "body": {"provider": {"only": ["venice/fp8"]}},
+                            },
                         )
                     },
                 )

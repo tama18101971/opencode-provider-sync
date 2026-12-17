@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 import opencode_provider_sync.transaction as transaction
 from conftest import FakeClient, IsolatedEnv, make_endpoint, make_endpoints
 from opencode_provider_sync.config import ConfigDocument
-from opencode_provider_sync.errors import StateError, TransactionConflictError
+from opencode_provider_sync.errors import StateError, ToolError, TransactionConflictError
 from opencode_provider_sync.settings import Settings
 from opencode_provider_sync.state import StateStore
 from opencode_provider_sync.sync import UpdateOptions, run_update
@@ -35,11 +36,12 @@ def _run(
     target: Path,
     client: FakeClient,
     options: UpdateOptions | None = None,
+    settings: Settings | None = None,
 ):
     return run_update(
         target,
         "test",
-        Settings(),
+        settings or Settings(),
         options or UpdateOptions(),
         env.paths,
         interactive=False,
@@ -143,7 +145,10 @@ def test_state_rejects_invalid_key_api_and_spec_id(isolated_env: IsolatedEnv) ->
                     "Good": {
                         "tag": "venice/fp8",
                         "provider_name": "Venice",
-                        "spec": {"id": "Good", "body": {}},
+                        "spec": {
+                            "id": "Good",
+                            "body": {"provider": {"only": ["venice/fp8"]}},
+                        },
                     },
                 },
             },
@@ -212,6 +217,61 @@ def test_alias_model_id_change_does_not_claim_old_variants(isolated_env: Isolate
     assert warnings == []
     assert state.models["my-alias"].api_model_id == "deepseek/other-model"
     assert not old_ids & set(state.models["my-alias"].variants)
+
+
+@pytest.mark.parametrize("mode", ["cli", "toml"])
+def test_alias_key_conflict_refuses_add_missing_before_get_and_write(
+    isolated_env: IsolatedEnv, mode: str
+) -> None:
+    target = isolated_env.project / f"alias-{mode}.jsonc"
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        '    "org/claimed": {"modelID": "deepseek/real-model"}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    before = target.read_bytes()
+    client = FakeClient({"org/claimed": _two_providers("org/claimed")})
+    if mode == "cli":
+        options = UpdateOptions(cli_models=["org/claimed"], add_missing=True)
+        settings = Settings()
+    else:
+        options = UpdateOptions()
+        settings = replace(Settings(), models=["org/claimed"], allow_new_models=True)
+    with pytest.raises(ToolError, match="conflict"):
+        _run(isolated_env, target, client, options=options, settings=settings)
+    assert client.endpoint_calls == []
+    assert target.read_bytes() == before
+    assert not StateStore(isolated_env.paths, target).path.exists()
+
+
+def test_reference_alias_conflict_refuses_before_get_and_write(
+    isolated_env: IsolatedEnv,
+) -> None:
+    target = isolated_env.project / "alias-reference.jsonc"
+    _write(
+        target,
+        "{\n"
+        '  "model": "openrouter/org/claimed",\n'
+        '  "providers": {"openrouter": {"models": {\n'
+        '    "org/claimed": {"modelID": "deepseek/real-model"}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    before = target.read_bytes()
+    client = FakeClient(
+        {
+            "org/claimed": _two_providers("org/claimed"),
+            "deepseek/real-model": _two_providers("deepseek/real-model"),
+        }
+    )
+    with pytest.raises(ToolError, match="conflict"):
+        _run(isolated_env, target, client)
+    assert client.endpoint_calls == []
+    assert target.read_bytes() == before
+    assert not StateStore(isolated_env.paths, target).path.exists()
 
 
 def test_atomic_write_rechecks_expected_between_replace_retries(

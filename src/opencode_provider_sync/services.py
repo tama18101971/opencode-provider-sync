@@ -138,9 +138,12 @@ def configured_models(doc: ConfigDocument) -> tuple[ModelRef, ...]:
             seen_keys.add(key)
     known_api_ids = {ref.api_id for ref in refs}
     for api_id in doc.openrouter_model_references():
-        if api_id not in known_api_ids:
-            refs.append(ModelRef(key=api_id, api_id=api_id, origin="reference"))
-            known_api_ids.add(api_id)
+        if api_id in known_api_ids or api_id in seen_keys:
+            # A configured key must never be replaced by a selector reference.
+            continue
+        refs.append(ModelRef(key=api_id, api_id=api_id, origin="reference"))
+        seen_keys.add(api_id)
+        known_api_ids.add(api_id)
     return tuple(refs)
 
 

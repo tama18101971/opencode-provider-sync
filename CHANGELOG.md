@@ -105,9 +105,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   write tariffs still read with `None` and no schema change.
 - Long provider labels that collide at the 80-character limit now reserve room for the numeric
   suffix, making variant id generation finite.
-- Ownership state loading now rejects boolean/non-integer schemas, missing or invalid target paths,
-  empty model keys or API model IDs, and variant records whose `spec.id` does not match the variant
-  key; invalid records are ignored with a warning and existing variants remain user-owned.
+- Ownership state loading and validation (live and backup) now share one strict parser that rejects
+  duplicate JSON keys, non-finite constants, boolean/non-integer schemas, relative or foreign
+  target paths, invalid model keys/API IDs, and variant records whose `spec.id` does not match the
+  variant key or whose spec does not match the generated pinned, Auto or reasoning shape (a pinned
+  provider tag must equal the single `body.provider.only` pin). Invalid records are not treated as
+  ownership and untrusted state is never overwritten.
+- Update planning now uses the exact configuration and ownership-state snapshot bytes measured for
+  plan versions (no second read of a missing target or state), and alias keys whose key matches a
+  requested API model id from CLI, TOML or a model selector are refused before any network request
+  or write.
 - Alias `modelID` changes no longer transfer ownership to variants created for another API model.
 - Atomic replacement re-checks the expected snapshot before every retry attempt, and rollback after
   a state write failure only reverts bytes that match what was just written, leaving external edits

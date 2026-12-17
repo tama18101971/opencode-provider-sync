@@ -17,6 +17,8 @@ from opencode_provider_sync.state import (
     StateStore,
     TargetState,
     VariantRecord,
+    validate_backup_state_bytes,
+    validate_state_bytes,
 )
 
 
@@ -87,6 +89,128 @@ def test_corrupt_state_is_ignored_safely(tmp_path: Path) -> None:
     )
     state, warnings = store.load()
     assert state.models == {} and warnings
+
+
+def _valid_payload(target: str) -> dict:
+    return {
+        "schema": 1,
+        "target": target,
+        "tool_version": "0.2.0",
+        "updated_at": "2026-12-17T00:00:00+00:00",
+        "models": {
+            "a/b": {
+                "api_model_id": "a/b",
+                "created_model_entry": False,
+                "variants": {
+                    "Provider: Venice": {
+                        "tag": "venice/fp8",
+                        "provider_name": "Venice",
+                        "spec": {
+                            "id": "Provider: Venice",
+                            "body": {"provider": {"only": ["venice/fp8"]}},
+                        },
+                    },
+                    "Provider: Venice | High": {
+                        "tag": "venice/fp8",
+                        "provider_name": "Venice",
+                        "spec": {
+                            "id": "Provider: Venice | High",
+                            "settings": {"reasoning": {"effort": "high"}},
+                            "body": {
+                                "provider": {
+                                    "only": ["venice/fp8"],
+                                    "allow_fallbacks": True,
+                                    "require_parameters": True,
+                                }
+                            },
+                        },
+                    },
+                    "Provider: Auto (OpenRouter)": {
+                        "tag": None,
+                        "provider_name": None,
+                        "spec": {
+                            "id": "Provider: Auto (OpenRouter)",
+                            "body": {"provider": {"sort": "price"}},
+                        },
+                    },
+                    "Provider: Auto (OpenRouter) | High": {
+                        "tag": None,
+                        "provider_name": None,
+                        "spec": {
+                            "id": "Provider: Auto (OpenRouter) | High",
+                            "settings": {"reasoning": {"effort": "high"}},
+                            "body": {"provider": {"sort": "price", "require_parameters": True}},
+                        },
+                    },
+                },
+            }
+        },
+    }
+
+
+def test_strict_state_validation_accepts_auto_and_reasoning(tmp_path: Path) -> None:
+    target = tmp_path / "opencode.jsonc"
+    payload = _valid_payload(str(target))
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    assert validate_state_bytes(data, target=target) is None
+    assert validate_backup_state_bytes(data, target=target) is None
+
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    store = StateStore(paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_bytes(data)
+    state, warnings = store.load()
+    assert warnings == []
+    assert set(state.models["a/b"].variants) == set(payload["models"]["a/b"]["variants"])
+
+
+def test_strict_state_validation_rejects_duplicate_relative_and_bad_variants(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    good = _valid_payload(str(target))
+
+    duplicate_model = json.dumps(good["models"]["a/b"])
+    duplicate = (
+        '{"schema": 1, "target": '
+        + json.dumps(str(target))
+        + ', "models": {"a/b": {"api_model_id": "a/b", "variants": {}, '
+        + '"variants": '
+        + duplicate_model
+        + "}}}"
+    ).encode("utf-8")
+
+    relative_payload = _valid_payload("opencode.jsonc")
+    relative_target = str(Path.cwd() / "opencode.jsonc")
+    relative = (json.dumps(relative_payload) + "\n").encode("utf-8")
+
+    empty_tag = _valid_payload(str(target))
+    empty_tag["models"]["a/b"]["variants"]["Provider: Venice"]["tag"] = ""
+
+    foreign_tag = _valid_payload(str(target))
+    foreign_tag["models"]["a/b"]["variants"]["Provider: Venice"]["tag"] = "other/fp8"
+
+    manual = _valid_payload(str(target))
+    manual["models"]["a/b"]["variants"] = {
+        "manual": {
+            "tag": "manual/fp8",
+            "provider_name": None,
+            "spec": {"id": "manual"},
+        }
+    }
+
+    cases = [
+        (duplicate, target),
+        (relative, relative_target),
+        ((json.dumps(empty_tag) + "\n").encode("utf-8"), target),
+        ((json.dumps(foreign_tag) + "\n").encode("utf-8"), target),
+        ((json.dumps(manual) + "\n").encode("utf-8"), target),
+    ]
+    for data, expected_target in cases:
+        assert validate_state_bytes(data, target=expected_target) is not None
+        assert validate_backup_state_bytes(data, target=expected_target) is not None
 
 
 def test_target_id_and_normalization() -> None:

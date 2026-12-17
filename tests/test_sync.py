@@ -935,6 +935,168 @@ def test_corrupt_state_file_never_causes_overwrite(env: IsolatedEnv) -> None:
     assert state_file.read_text(encoding="utf-8") == "{corrupted state"
 
 
+def test_missing_target_is_built_from_snapshot_without_rereading(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "missing.jsonc"
+    real_load = ConfigDocument.load
+    calls: list[Path] = []
+
+    def racing_load(path, *, strict: bool = True):
+        resolved = Path(path)
+        if not calls and resolved == target and not target.exists():
+            target.write_text(
+                '{"theme": "TEMP_USER_VALUE"}\n',
+                encoding="utf-8",
+            )
+            calls.append(resolved)
+            doc = real_load(path, strict=strict)
+            target.unlink()
+            return doc
+        calls.append(resolved)
+        return real_load(path, strict=strict)
+
+    monkeypatch.setattr(ConfigDocument, "load", staticmethod(racing_load))
+    result = _run(
+        env,
+        target,
+        FakeClient({MODEL: _two_providers()}),
+        options=UpdateOptions(cli_models=[MODEL], add_missing=True),
+    )
+    assert result.applied is True
+    assert calls == []
+    assert "TEMP_USER_VALUE" not in target.read_text(encoding="utf-8")
+
+
+def test_state_snapshot_is_used_for_ownership(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config_text())
+    client = FakeClient({MODEL: _two_providers()})
+    first = _run(env, target, client)
+    assert first.applied is True
+    variants_before = _variants(target)
+    config_before = target.read_bytes()
+    store = StateStore(env.paths, target)
+    saved_state, _ = store.load()
+    empty_state = json.dumps({"schema": 1, "target": str(target), "models": {}}).encode("utf-8")
+    store.path.write_bytes(empty_state)
+
+    def stale_load(self: StateStore):
+        return saved_state.copy(), []
+
+    monkeypatch.setattr(StateStore, "load", stale_load)
+    result = _run(env, target, FakeClient({}))
+    assert result.applied is False
+    assert _variants(target) == variants_before
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == empty_state
+
+
+def test_invalid_tag_state_never_owns_or_overwrites_variant(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    text = """{
+  "providers": {
+    "openrouter": {
+      "models": {
+        "deepseek/test-model": {
+          "variants": [
+            {
+              "id": "Provider: Venice",
+              "body": {"provider": {"only": ["venice/fp8"]}}
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+"""
+    _write(target, text)
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    for tag in ("", "other/fp8"):
+        payload = {
+            "schema": 1,
+            "target": str(target),
+            "models": {
+                MODEL: {
+                    "api_model_id": MODEL,
+                    "variants": {
+                        "Provider: Venice": {
+                            "tag": tag,
+                            "provider_name": "Venice",
+                            "spec": {
+                                "id": "Provider: Venice",
+                                "body": {"provider": {"only": ["venice/fp8"]}},
+                            },
+                        }
+                    },
+                }
+            },
+        }
+        state_bytes = (json.dumps(payload) + "\n").encode("utf-8")
+        store.path.write_bytes(state_bytes)
+        config_before = target.read_bytes()
+        result = _run(env, target, FakeClient({}))
+        assert result.applied is False
+        assert target.read_bytes() == config_before
+        assert store.path.read_bytes() == state_bytes
+        assert [v["id"] for v in _variants(target)] == ["Provider: Venice"]
+
+
+def test_manual_variant_with_id_only_state_is_not_removed(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    text = """{
+  "providers": {
+    "openrouter": {
+      "models": {
+        "deepseek/test-model": {
+          "variants": [{"id": "manual"}]
+        }
+      }
+    }
+  }
+}
+"""
+    _write(target, text)
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    state_bytes = (
+        json.dumps(
+            {
+                "schema": 1,
+                "target": str(target),
+                "models": {
+                    MODEL: {
+                        "api_model_id": MODEL,
+                        "variants": {
+                            "manual": {
+                                "spec": {"id": "manual"},
+                                "tag": "manual/fp8",
+                                "provider_name": None,
+                            }
+                        },
+                    }
+                },
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    store.path.write_bytes(state_bytes)
+    config_before = target.read_bytes()
+    with pytest.raises(StateError, match="cannot be safely overwritten"):
+        _run(env, target, FakeClient({MODEL: _two_providers()}))
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == state_bytes
+    assert _variants(target) == [{"id": "manual"}]
+
+
 def test_backup_failure_aborts_before_any_config_change(
     env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
