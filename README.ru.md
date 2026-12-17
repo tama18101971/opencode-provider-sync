@@ -262,6 +262,11 @@ OpenCode v2:
   OpenCode модели пропускаются с предупреждением, если `allow_new_models = false`.
 - `--exclude-provider NAME_OR_TAG` / `exclude_providers` / `filters.include_providers` —
   фильтрация провайдеров по имени, базовому slug (`venice`) или точному тегу (`venice/fp8`).
+- `--include-endpoint-tag TAG` / `--exclude-endpoint-tag TAG` / `filters.include_endpoint_tags` /
+  `filters.exclude_endpoint_tags` — точные списки полных тегов endpoint'ов с учётом регистра
+  (повторяемые CLI-флаги). Они не сопоставляют имя провайдера или базовый slug (`a` не совпадает
+  с `a/q`); переданный CLI-список заменяет унаследованный, а явный пустой список в override
+  модели очищает глобальный список.
 
 Если у модели стало меньше провайдеров, варианты инструмента для исчезнувших провайдеров
 удаляются. Если точный запрошенный endpoint модели вернул HTTP 404 (модель больше не существует),
@@ -280,6 +285,11 @@ OpenCode v2:
 - Linux/macOS: `$XDG_CONFIG_HOME/opencode-provider-sync/config.toml` (или `~/.config/...`)
 - Или укажите `--settings PATH`. Переменная `OPENCODE_PROVIDER_SYNC_HOME` переопределяет весь
   каталог инструмента (удобно для тестов/portable-режима).
+
+**Совместимость:** `filters.include_endpoint_tags` и `filters.exclude_endpoint_tags` — новые
+TOML-ключи. Версия 0.2.0 отклоняет их как неизвестные настройки и не сможет загрузить такой файл;
+обновите все запуски, включая команду/пакет задачи планировщика, до добавления этих ключей.
+Старый TOML без новых ключей продолжает работать без изменений.
 
 Полный пример с комментариями: [examples/config.toml](examples/config.toml). Основные параметры:
 
@@ -309,6 +319,8 @@ min_quantization_bits = 0        # 0 = отключено; только точн
 allow_unknown_quantization = false
 include_unavailable = false
 include_providers = []
+include_endpoint_tags = []       # точные полные теги, с учётом регистра; пусто = все
+exclude_endpoint_tags = []       # точные полные теги; приоритет над include_endpoint_tags
 
 [cost]
 input_tokens = 10000
@@ -334,6 +346,8 @@ unsupported_policy = "skip"       # skip | include_unknown | error
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".filters]
 # min_context = 1000000
 # require_reasoning = true
+# include_endpoint_tags = ["fireworks/spot"]
+# exclude_endpoint_tags = []
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".reasoning]
 # mode = "matrix"
 # efforts = ["high", "max"]
@@ -369,7 +383,16 @@ task_name = "OpenCodeProviderSync"
 
 Фильтры используют только данные публичного API OpenRouter, ничего не выдумывается:
 
-- имя провайдера / тег endpoint'а (`include_providers`, `exclude_providers`);
+- шаблоны имени провайдера / тега endpoint'а (`include_providers`, `exclude_providers`);
+- точные списки тегов endpoint'ов (`filters.include_endpoint_tags`, `filters.exclude_endpoint_tags`):
+  значения обрезаются по пробелам и сравниваются с нормализованным `endpoint.tag` строго как
+  строки, включая регистр; имя провайдера и базовый slug не учитываются (`a` не совпадает с
+  `a/q`). Все прежние фильтры продолжают действовать, непустой include является разрешённым
+  списком, exclude имеет приоритет при конфликте, а настроенные теги, отсутствующие в ответе API
+  (включая пустой ответ), показываются отдельной диагностикой и остаются в настройках до явного
+  удаления. Прежнее поведение `provider_matches` не изменено и работает независимо. CLI-списки
+  заменяют соответствующий эффективный список настроек; флаги `--include-endpoint-tag` и
+  `--exclude-endpoint-tag` можно повторять;
 - эффективная цена входа/выхода за токен (с учётом `discount`, отображается за миллион токенов);
 - поддержка tool calling (`"tools"` в `supported_parameters`), reasoning (`reasoning` /
   `include_reasoning` / `reasoning_effort`);
@@ -457,8 +480,8 @@ unsupported_policy = "skip" # skip | include_unknown | error
 используется. Если каталог моделей недоступен при включённом reasoning, затронутые модели
 завершаются безопасно, сохраняя прежние варианты. Auto-варианты с reasoning добавляют
 `provider.require_parameters = true`; ограничение Auto: локальные фильтры инструмента
-(`include_providers`, `exclude_providers`, `min_context`, `max_providers`) не передаются в
-OpenRouter и не действуют на Auto-маршрутизацию.
+(`include_providers`, `exclude_providers`, `include_endpoint_tags`, `exclude_endpoint_tags`,
+`min_context`, `max_providers`) не передаются в OpenRouter и не действуют на Auto-маршрутизацию.
 
 ## Ограничения, избранные провайдеры и настройки моделей
 
@@ -480,23 +503,30 @@ OpenRouter и не действуют на Auto-маршрутизацию.
   проверку reasoning; дубликаты не создаются; при недоступности/исключении выводится причина, при
   превышении `max_providers` — конфликт без изменений.
 
-Различия списков: `filters.include_providers` — разрешённый список; `exclude_providers` —
-запрещённый (имеет приоритет); `preferred_providers` — приоритет для `sort = "priority"`;
-`always_include_providers` — резервирование мест для избранных endpoint'ов.
+Различия списков: `filters.include_providers` — разрешённый список по шаблонам; `exclude_providers` —
+запрещённый по шаблонам (имеет приоритет); `filters.include_endpoint_tags` — точный разрешённый
+список полных тегов (пусто = все); `filters.exclude_endpoint_tags` — точный запрещённый список
+полных тегов (имеет приоритет над include и избранными); `preferred_providers` — приоритет для
+`sort = "priority"`; `always_include_providers` — резервирование мест для избранных endpoint'ов.
 
 ### Индивидуальные настройки моделей
 
 `[model_overrides."<ключ-модели-или-api-id>"]` переопределяет `max_providers`, `max_variants`,
-`sort`, `include_providers` (на верхнем уровне или в `.filters`), `exclude_providers`,
-`preferred_providers`, `always_include_providers`, `.filters` (включая
-`min_quantization_bits = 0` и `allow_unknown_quantization = false`, явно отменяющие
-унаследованные ограничения), `.cost`, `.routing`, `.reasoning`. Неуказанные поля наследуются.
-Списки при явном указании **заменяют** глобальные; пустой список `[]` очищает глобальный список.
-`reasoning.efforts = []` запрещён. Неизвестные ключи и неверные типы отклоняются валидатором;
-конфликт двух записей, совпавших с ключом конфигурации и API id, даёт ошибку.
+`sort`, `include_providers` (верхнеуровневый алиас или внутри `.filters`, но не оба места сразу),
+`exclude_providers`, `preferred_providers`, `always_include_providers`, `.filters` (включая
+`include_endpoint_tags`, `exclude_endpoint_tags`, `min_quantization_bits = 0` и
+`allow_unknown_quantization = false`, явно отменяющие унаследованные списки/ограничения),
+`.cost`, `.routing`, `.reasoning`. Неуказанные поля наследуются.
+Списки при явном указании **заменяют** глобальные; пустой список `[]` очищает глобальный список
+(например, `exclude_providers = []`, `include_endpoint_tags = []` или
+`always_include_providers = []`). CLI-флаги точных тегов заменяют соответствующий эффективный
+список после override модели; пустое значение флага (`--include-endpoint-tag ""`) явно очищает
+список. `reasoning.efforts = []` запрещён. Неизвестные ключи и неверные типы отклоняются
+валидатором; конфликт двух записей, совпавших с ключом конфигурации и API id, даёт ошибку.
 
 Порядок конвейера: глобальные настройки → override модели → получение endpoint'ов и метаданных
-модели → нормализация → include/exclude и обязательные фильтры → проверка reasoning → сортировка →
+модели → нормализация → include/exclude провайдеров и точных тегов, обязательные фильтры →
+проверка reasoning → сортировка →
 резервирование избранных → `max_providers` → генерация вариантов провайдеров → Auto-варианты →
 `max_variants` → проверка конфликтов с пользовательскими вариантами и ограничениями → план →
 блокировка/бэкап/атомарная запись/state.

@@ -19,13 +19,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from .logging_utils import safe_display_text
 from .providers import (
     SUPPORT_SUPPORTED,
     SUPPORT_UNKNOWN,
     ModelReasoning,
     ProviderEndpoint,
+    clean_endpoint_tags,
     endpoint_effort_support,
     endpoint_exclusion_diagnostics,
+    missing_endpoint_tag_warnings,
+    missing_endpoint_tags,
     model_effort_support,
     provider_matches,
     sort_endpoints,
@@ -72,6 +76,7 @@ class SelectionPlan:
     selected_endpoint_count: int
     reasoning_variants: int
     auto_variants: int
+    missing_endpoint_tags: tuple[str, ...] = ()
 
 
 def plan_selection(
@@ -92,6 +97,17 @@ def plan_selection(
     diagnostics: list[EndpointDiagnostic] = []
     conflicts: list[str] = []
     favorite_warnings: list[str] = []
+    endpoint_tags = [endpoint.tag for endpoint in endpoints]
+    missing_tags = tuple(missing_endpoint_tags(settings.filters, endpoint_tags))
+    endpoint_tag_warnings = missing_endpoint_tag_warnings(
+        settings.filters, endpoint_tags, model_key=model_key
+    )
+    included_tags = clean_endpoint_tags(settings.filters.include_endpoint_tags)
+    excluded_tag_set = set(clean_endpoint_tags(settings.filters.exclude_endpoint_tags))
+    tag_conflicts: list[str] = []
+    for tag in included_tags:
+        if tag in excluded_tag_set and tag not in tag_conflicts:
+            tag_conflicts.append(tag)
 
     for endpoint in endpoints:
         filter_details = endpoint_exclusion_diagnostics(
@@ -308,6 +324,14 @@ def plan_selection(
             )
     for reason in auto_reasons:
         warnings.append(f"Model {model_key}: Auto variant {reason}")
+    for tag in tag_conflicts:
+        safe_tag = repr(safe_display_text(tag, max_length=120))
+        warnings.append(
+            f"Model {model_key}: endpoint tag {safe_tag} is listed in both "
+            "filters.include_endpoint_tags and filters.exclude_endpoint_tags "
+            "(exclusion wins)"
+        )
+    warnings.extend(endpoint_tag_warnings)
     if not conflicts:
         specs = build_variant_specs(
             selected,
@@ -386,4 +410,5 @@ def plan_selection(
         selected_endpoint_count=selected_endpoint_count,
         reasoning_variants=reasoning_variants,
         auto_variants=auto_variants,
+        missing_endpoint_tags=missing_tags,
     )

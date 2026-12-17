@@ -22,7 +22,12 @@ from .errors import ConfigError, ToolError
 from .jsonc import semantic_equal
 from .logging_utils import safe_display_text
 from .paths import AppPaths, normalize_target_path
-from .providers import ModelInfo, ProviderEndpoint, sort_value_unavailable_for_all
+from .providers import (
+    ModelInfo,
+    ProviderEndpoint,
+    clean_endpoint_tags,
+    sort_value_unavailable_for_all,
+)
 from .selection import SelectionPlan, plan_selection
 from .settings import Settings
 from .state import ModelRecord, StateStore, TargetState, VariantRecord
@@ -224,6 +229,18 @@ def effective_settings(
         filters = replace(
             filters,
             allow_unknown_quantization=overrides.allow_unknown_quantization,
+        )
+        filters_changed = True
+    if overrides.include_endpoint_tags is not None:
+        filters = replace(
+            filters,
+            include_endpoint_tags=clean_endpoint_tags(overrides.include_endpoint_tags),
+        )
+        filters_changed = True
+    if overrides.exclude_endpoint_tags is not None:
+        filters = replace(
+            filters,
+            exclude_endpoint_tags=clean_endpoint_tags(overrides.exclude_endpoint_tags),
         )
         filters_changed = True
     if filters_changed:

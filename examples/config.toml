@@ -77,6 +77,12 @@ allow_unknown_quantization = false
 include_unavailable = false
 # Optional provider allow-list (names or endpoint tag/base slugs). Empty = all.
 include_providers = []
+# Exact endpoint tag allow/deny lists. Values are trimmed and compared to the full
+# endpoint.tag strictly by string, including case ("a" never matches "a/q" and
+# provider display names are ignored). Empty include allows all; exclude wins on
+# conflicts. Missing tags stay in settings and are reported in diagnostics.
+include_endpoint_tags = []
+exclude_endpoint_tags = []
 
 [cost]
 # Typical request used for estimated cost sorting and list-providers output.
@@ -165,7 +171,7 @@ task_name = "OpenCodeProviderSync"
 # max_providers = 5
 # max_variants = 12
 # sort = "request_cost"
-# include_providers = []
+# include_providers = []          # alias of .filters.include_providers; never set both
 # exclude_providers = []
 # preferred_providers = []
 # always_include_providers = ["fireworks/spot"]
@@ -174,7 +180,10 @@ task_name = "OpenCodeProviderSync"
 # min_context = 1000000
 # require_tools = true
 # require_reasoning = true
-# include_providers = []
+# include_providers is also accepted here instead of the top-level alias above;
+# use only one of the two forms.
+# include_endpoint_tags = []
+# exclude_endpoint_tags = []
 # min_quantization_bits = 8
 # allow_unknown_quantization = false
 #

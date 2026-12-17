@@ -262,6 +262,11 @@ OpenRouter catalog is never added automatically.
   OpenCode are skipped with a warning unless `allow_new_models = true`.
 - `--exclude-provider NAME_OR_TAG` / `exclude_providers` / `filters.include_providers` — filter
   providers by display name, base slug (`venice`) or exact endpoint tag (`venice/fp8`).
+- `--include-endpoint-tag TAG` / `--exclude-endpoint-tag TAG` / `filters.include_endpoint_tags` /
+  `filters.exclude_endpoint_tags` — exact, case-sensitive full endpoint tag lists (repeatable CLI
+  flags). They never match provider display names or base slugs (`a` does not match `a/q`); a
+  passed CLI list replaces the inherited list, and an explicit empty list in a model override
+  clears the global list.
 
 When a model's API response has fewer providers, tool-owned variants for disappeared providers
 are removed. When the exact requested model endpoint returns HTTP 404 (model no longer exists),
@@ -280,6 +285,11 @@ Tool settings live in a separate TOML file (never inside OpenCode configuration)
 - Linux/macOS: `$XDG_CONFIG_HOME/opencode-provider-sync/config.toml` (or `~/.config/...`)
 - Or pass `--settings PATH`. `OPENCODE_PROVIDER_SYNC_HOME` overrides the whole tool home
   (useful for tests/portable setups).
+
+**Compatibility note:** `filters.include_endpoint_tags` and `filters.exclude_endpoint_tags` are
+new TOML keys. Version 0.2.0 rejects them as unknown settings, so a settings file using these keys
+cannot be loaded by 0.2.0; update all invocations, including the command/package used by a
+scheduled task, before adding the keys. Old TOML without these keys keeps working unchanged.
 
 See the fully commented example: [examples/config.toml](examples/config.toml). Main settings:
 
@@ -309,6 +319,8 @@ min_quantization_bits = 0        # 0 = disabled; exact whitelisted labels only
 allow_unknown_quantization = false
 include_unavailable = false
 include_providers = []
+include_endpoint_tags = []       # exact full tags, case-sensitive; empty = all
+exclude_endpoint_tags = []       # exact full tags; wins over include_endpoint_tags
 
 [cost]
 input_tokens = 10000
@@ -335,6 +347,8 @@ unsupported_policy = "skip"       # skip | include_unknown | error
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".filters]
 # min_context = 1000000
 # require_reasoning = true
+# include_endpoint_tags = ["fireworks/spot"]
+# exclude_endpoint_tags = []
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".reasoning]
 # mode = "matrix"
 # efforts = ["high", "max"]
@@ -370,7 +384,15 @@ task_name = "OpenCodeProviderSync"
 
 All filtering uses only fields returned by the public OpenRouter API; nothing is invented:
 
-- provider name / endpoint tag (`include_providers`, `exclude_providers`);
+- provider name / endpoint tag patterns (`include_providers`, `exclude_providers`);
+- exact endpoint tag lists (`filters.include_endpoint_tags`, `filters.exclude_endpoint_tags`):
+  values are trimmed and compared to the normalized `endpoint.tag` strictly as strings, including
+  case; provider names and base slugs are not considered (`a` never matches `a/q`). All existing
+  filters still apply, include is an allow-list when non-empty, exclude wins on conflicts, and
+  configured tags absent from the API response are reported separately (even for an empty
+  endpoints response) while staying in settings until explicitly removed. The old
+  `provider_matches` behavior is unchanged and independent. CLI lists replace the corresponding
+  effective settings list; `--include-endpoint-tag` and `--exclude-endpoint-tag` are repeatable;
 - effective input/output price per token (including API `discount`, displayed per million tokens);
 - tool calling (`"tools"` in `supported_parameters`), reasoning (`reasoning` /
   `include_reasoning` / `reasoning_effort`);
@@ -487,10 +509,10 @@ parameters (including `reasoning`). Pinned variants with `routing.allow_fallback
 `require_parameters: true` so a fallback cannot silently drop reasoning support.
 
 **Auto limitations:** Auto is OpenRouter-side routing over all providers eligible for the model.
-Local tool filters (`include_providers`, `exclude_providers`, `min_context`, quantization,
-`max_providers`) are not sent to OpenRouter and are not enforced by an Auto variant; only
-`require_parameters` is enforced server-side. Use pinned variants when local constraints are
-mandatory.
+Local tool filters (`include_providers`, `exclude_providers`, `include_endpoint_tags`,
+`exclude_endpoint_tags`, `min_context`, quantization, `max_providers`) are not sent to OpenRouter
+and are not enforced by an Auto variant; only `require_parameters` is enforced server-side. Use
+pinned variants when local constraints are mandatory.
 
 ## Limits, favorites and per-model overrides
 
@@ -523,6 +545,8 @@ mandatory.
 | --- | --- |
 | `filters.include_providers` (or override `include_providers`) | Allow-list: only matching endpoints pass filters |
 | `exclude_providers` | Deny-list; wins over allow-list and favorites |
+| `filters.include_endpoint_tags` | Exact case-sensitive full tag allow-list; empty means all |
+| `filters.exclude_endpoint_tags` | Exact case-sensitive full tag deny-list; wins over include and favorites |
 | `preferred_providers` | Priority order used by `sort = "priority"` |
 | `always_include_providers` | Favorite endpoints that reserve a slot within `max_providers` |
 
@@ -536,12 +560,15 @@ favorites exceed `max_providers`, the model update fails without changing config
 ### Per-model overrides
 
 `[model_overrides."<config-key-or-api-model-id>"]` supports overriding `max_providers`,
-`max_variants`, `sort`, `include_providers` (top-level or under `.filters`),
+`max_variants`, `sort`, `include_providers` (top-level alias or under `.filters`, never both),
 `exclude_providers`, `preferred_providers`, `always_include_providers`, `.filters` (including
-`min_quantization_bits = 0` and `allow_unknown_quantization = false`, which explicitly cancel
-inherited limits), `.cost`, `.routing` and `.reasoning`. Unspecified fields inherit global
-settings. Explicit lists **replace** the global list; an explicit empty list `[]` clears it (for
-example `exclude_providers = []` or `always_include_providers = []`). `reasoning.efforts = []` is
+`include_endpoint_tags`, `exclude_endpoint_tags`, `min_quantization_bits = 0` and
+`allow_unknown_quantization = false`, which explicitly cancel inherited lists/limits), `.cost`,
+`.routing` and `.reasoning`. Unspecified fields inherit global settings. Explicit lists
+**replace** the global list; an explicit empty list `[]` clears it (for example
+`exclude_providers = []`, `include_endpoint_tags = []` or `always_include_providers = []`).
+CLI endpoint-tag flags replace the corresponding effective list after the model override; passing
+an empty flag value (`--include-endpoint-tag ""`) explicitly clears it. `reasoning.efforts = []` is
 rejected because matrix mode needs at least one effort. Unknown keys and wrong types are rejected
 when settings are loaded. If both the config key and API model id map to conflicting override
 entries, an error is reported.
@@ -550,7 +577,7 @@ entries, an error is reported.
 
 1. Load global settings; 2. resolve effective settings for the model (`model_overrides`);
 3. fetch endpoint metadata (and model reasoning metadata when reasoning is enabled);
-4. normalize/validate API data; 5. apply include/exclude and compatibility filters;
+4. normalize/validate API data; 5. apply provider, exact endpoint-tag and compatibility filters;
 6. check reasoning capabilities (supported/unsupported/unknown); 7. sort with deterministic
 tie-breaks; 8. reserve favorite endpoint slots; 9. apply `max_providers`; 10. generate provider
 reasoning variants; 11. generate Auto variants; 12. apply `max_variants` (mandatory favorites

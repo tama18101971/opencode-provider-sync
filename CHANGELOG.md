@@ -8,6 +8,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Exact endpoint tag lists in the shared core and CLI (S10): `filters.include_endpoint_tags` and
+  `filters.exclude_endpoint_tags` work globally and in per-model overrides. Values are trimmed and
+  compared to the normalized `endpoint.tag` strictly as strings, including case; provider display
+  names and base slugs are never matched (`a` does not match `a/q`), and existing
+  `provider_matches` behavior is unchanged. Endpoints pass only when all existing filters pass,
+  include is empty or contains the exact tag, and exclude does not contain it; exclusion wins on
+  include/exclude conflicts with a visible reason. Favorite, sorting, `min_providers`,
+  `max_providers` and `max_variants` rules are unchanged. Repeatable CLI flags
+  `--include-endpoint-tag TAG` and `--exclude-endpoint-tag TAG` are accepted by `update` and
+  `list-providers` (root or subcommand positions, rejected for other commands) and replace the
+  corresponding effective settings list; explicit empty overrides cancel inherited lists. Missing
+  configured tags stay in settings until explicitly removed and are reported as separate
+  diagnostics, including for empty API responses. Local filters do not constrain Auto routing.
+  `examples/config.toml` and both READMEs document the new keys/flags, both supported override
+  `include_providers` forms without duplicate declaration, and the 0.2.0 incompatibility warning
+  for new TOML keys (including scheduled runs).
 - Quantization bit-width filters in the shared core and CLI (S09): `quantization_bits(raw)`
   recognizes only exact whitelisted labels after trim/casefold (`fp32`; `fp16`/`bf16`;
   `fp8`/`mxfp8`/`int8`/`q8`; `fp6`/`int6`/`q6`; `fp4`/`mxfp4`/`nvfp4`/`int4`/`q4`;

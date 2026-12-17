@@ -272,6 +272,64 @@ def provider_matches(endpoint: ProviderEndpoint, pattern: str) -> bool:
     return needle == base_slug
 
 
+def clean_endpoint_tags(values: Sequence[str]) -> list[str]:
+    """Trim configured exact endpoint tags and drop empty entries, preserving case."""
+    cleaned: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        tag = value.strip()
+        if tag:
+            cleaned.append(tag)
+    return cleaned
+
+
+def missing_endpoint_tags(
+    filters: Filters,
+    endpoint_tags: Iterable[str],
+) -> list[str]:
+    """Return configured exact tags absent from the current API response tags."""
+    present = set(endpoint_tags)
+    missing: list[str] = []
+    for tag in clean_endpoint_tags(
+        [*filters.include_endpoint_tags, *filters.exclude_endpoint_tags]
+    ):
+        if tag not in present and tag not in missing:
+            missing.append(tag)
+    return missing
+
+
+def missing_endpoint_tag_warnings(
+    filters: Filters,
+    endpoint_tags: Iterable[str],
+    *,
+    model_key: str,
+) -> list[str]:
+    """Return one safe diagnostic line per configured endpoint tag missing from API data."""
+    present = set(endpoint_tags)
+    fields_by_tag: dict[str, list[str]] = {}
+    for field_name, raw_values in (
+        ("include_endpoint_tags", filters.include_endpoint_tags),
+        ("exclude_endpoint_tags", filters.exclude_endpoint_tags),
+    ):
+        for tag in clean_endpoint_tags(raw_values):
+            if tag in present:
+                continue
+            names = fields_by_tag.setdefault(tag, [])
+            if field_name not in names:
+                names.append(field_name)
+    warnings: list[str] = []
+    for tag, names in fields_by_tag.items():
+        fields_text = " and ".join(f"filters.{name}" for name in names)
+        safe_tag = repr(safe_display_text(tag, max_length=120))
+        warnings.append(
+            f"Model {model_key}: configured endpoint tag {safe_tag} from {fields_text} "
+            "is absent from OpenRouter response; missing endpoint tag kept in settings "
+            "until explicitly removed"
+        )
+    return warnings
+
+
 def endpoint_exclusion_diagnostics(
     endpoint: ProviderEndpoint,
     filters: Filters,
@@ -307,6 +365,35 @@ def endpoint_exclusion_diagnostics(
         reasons.append(
             FilterReason("not_included_provider", "not in filters.include_providers allow-list")
         )
+    included_tags = clean_endpoint_tags(filters.include_endpoint_tags)
+    excluded_tags = clean_endpoint_tags(filters.exclude_endpoint_tags)
+    if included_tags and endpoint.tag not in included_tags:
+        reasons.append(
+            FilterReason(
+                "not_included_endpoint_tag",
+                f"endpoint tag {endpoint.tag!r} is not in filters.include_endpoint_tags",
+                (("tag", endpoint.tag),),
+            )
+        )
+    if endpoint.tag in excluded_tags:
+        if endpoint.tag in included_tags:
+            reasons.append(
+                FilterReason(
+                    "endpoint_tag_conflict",
+                    f"endpoint tag {endpoint.tag!r} conflicts: present in both "
+                    "filters.include_endpoint_tags and filters.exclude_endpoint_tags "
+                    "(exclusion wins)",
+                    (("tag", endpoint.tag),),
+                )
+            )
+        else:
+            reasons.append(
+                FilterReason(
+                    "excluded_endpoint_tag",
+                    f"excluded by filters.exclude_endpoint_tags: endpoint tag {endpoint.tag!r}",
+                    (("tag", endpoint.tag),),
+                )
+            )
     if filters.min_context is not None:
         if endpoint.context_length is None:
             reasons.append(

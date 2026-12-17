@@ -43,7 +43,12 @@ from .logging_utils import make_redacted_diff as _safe_redacted_diff
 from .logging_utils import make_redacted_diff_with_ownership as _safe_redacted_diff_with_ownership
 from .logging_utils import safe_display_text, validate_target_path
 from .paths import AppPaths, normalize_target_path
-from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_for_all
+from .providers import (
+    ModelReasoning,
+    ProviderEndpoint,
+    missing_endpoint_tag_warnings,
+    sort_value_unavailable_for_all,
+)
 from .recovery import (
     CommitResult,
     RecoveryRequiredError,
@@ -82,6 +87,8 @@ class UpdateOptions:
     sort: str | None = None
     min_quantization_bits: int | None = None
     allow_unknown_quantization: bool | None = None
+    include_endpoint_tags: list[str] | None = None
+    exclude_endpoint_tags: list[str] | None = None
     explain: bool = False
     refresh: bool = False
 
@@ -736,6 +743,7 @@ def _plan_model(
             api_model_id=api_id,
             status="empty",
             error=str(outcome_payload),
+            warnings=missing_endpoint_tag_warnings(settings.filters, (), model_key=model_key),
             reason_code=reason_code or "empty",
         )
     st_model = state.models.get(model_key)
@@ -831,6 +839,7 @@ def _plan_model(
                 existing_items=existing_items,
                 user_items=user_items,
                 conflict_lines=conflict_lines,
+                warnings=missing_endpoint_tag_warnings(settings.filters, (), model_key=model_key),
                 reason_code="empty",
                 decision_reasons=_preserved_decision_reasons(existing_items, "empty"),
                 old_tags=old_tags,
@@ -1292,6 +1301,12 @@ def _options_payload(options: UpdateOptions) -> dict[str, Any]:
         "sort": options.sort,
         "min_quantization_bits": options.min_quantization_bits,
         "allow_unknown_quantization": options.allow_unknown_quantization,
+        "include_endpoint_tags": None
+        if options.include_endpoint_tags is None
+        else list(options.include_endpoint_tags),
+        "exclude_endpoint_tags": None
+        if options.exclude_endpoint_tags is None
+        else list(options.exclude_endpoint_tags),
         "refresh": bool(options.refresh),
     }
 
@@ -1984,6 +1999,12 @@ def _prepare_update_impl(
         exclude_providers=tuple(options.exclude_providers),
         min_quantization_bits=options.min_quantization_bits,
         allow_unknown_quantization=options.allow_unknown_quantization,
+        include_endpoint_tags=(
+            None if options.include_endpoint_tags is None else tuple(options.include_endpoint_tags)
+        ),
+        exclude_endpoint_tags=(
+            None if options.exclude_endpoint_tags is None else tuple(options.exclude_endpoint_tags)
+        ),
     )
     for model_key, api_id in selected.items():
         effective = services.effective_settings(settings, model_key, api_id, run_overrides)

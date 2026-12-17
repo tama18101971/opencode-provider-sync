@@ -38,6 +38,8 @@ class Filters:
     allow_unknown_quantization: bool = False
     include_unavailable: bool = False
     include_providers: list[str] = field(default_factory=list)
+    include_endpoint_tags: list[str] = field(default_factory=list)
+    exclude_endpoint_tags: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,8 @@ class FiltersOverride:
     allow_unknown_quantization: bool | None = None
     include_unavailable: bool | None = None
     include_providers: list[str] | None = None
+    include_endpoint_tags: list[str] | None = None
+    exclude_endpoint_tags: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +229,12 @@ class Settings:
                 include_providers=list(self.filters.include_providers)
                 if f.include_providers is None
                 else list(f.include_providers),
+                include_endpoint_tags=list(self.filters.include_endpoint_tags)
+                if f.include_endpoint_tags is None
+                else list(f.include_endpoint_tags),
+                exclude_endpoint_tags=list(self.filters.exclude_endpoint_tags)
+                if f.exclude_endpoint_tags is None
+                else list(f.exclude_endpoint_tags),
             )
         cost = CostSettings(
             input_tokens=self.cost.input_tokens
@@ -536,6 +546,8 @@ def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOver
             "allow_unknown_quantization",
             "include_unavailable",
             "include_providers",
+            "include_endpoint_tags",
+            "exclude_endpoint_tags",
         },
         prefix,
     )
@@ -608,6 +620,16 @@ def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOver
         include_providers=(
             _expect_str_list(data["include_providers"], f"{prefix}.include_providers")
             if "include_providers" in data
+            else None
+        ),
+        include_endpoint_tags=(
+            _expect_str_list(data["include_endpoint_tags"], f"{prefix}.include_endpoint_tags")
+            if "include_endpoint_tags" in data
+            else None
+        ),
+        exclude_endpoint_tags=(
+            _expect_str_list(data["exclude_endpoint_tags"], f"{prefix}.exclude_endpoint_tags")
+            if "exclude_endpoint_tags" in data
             else None
         ),
     )
@@ -844,6 +866,8 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
             "allow_unknown_quantization",
             "include_unavailable",
             "include_providers",
+            "include_endpoint_tags",
+            "exclude_endpoint_tags",
         },
         "filters",
     )
@@ -889,6 +913,12 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
         ),
         include_providers=_expect_str_list(
             f.get("include_providers", []), "filters.include_providers"
+        ),
+        include_endpoint_tags=_expect_str_list(
+            f.get("include_endpoint_tags", []), "filters.include_endpoint_tags"
+        ),
+        exclude_endpoint_tags=_expect_str_list(
+            f.get("exclude_endpoint_tags", []), "filters.exclude_endpoint_tags"
         ),
     )
 

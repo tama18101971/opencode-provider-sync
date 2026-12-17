@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import TOOL_NAME, __version__, services
-from .api import OpenRouterClient, validate_model_id
+from .api import FetchResult, OpenRouterClient, validate_model_id
 from .backup import BackupInfo, BackupManager
 from .cache import ApiCache
 from .config import (
@@ -25,6 +25,7 @@ from .discovery import DiscoveryResult, choose_write_target, discover_configs
 from .errors import (
     BackupError,
     ConfigError,
+    EmptyEndpointsError,
     SettingsError,
     ToolError,
 )
@@ -93,6 +94,30 @@ def _add_quantization_flags(parser: argparse.ArgumentParser, *, suppress: bool) 
         default=default,
         help="Allow unknown/mixed quantization formats when a minimum bit width is set",
     )
+
+
+def _add_endpoint_tag_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--include-endpoint-tag",
+        action="append",
+        default=argparse.SUPPRESS,
+        metavar="TAG",
+        help="Allow only this exact endpoint tag (case-sensitive, repeatable; replaces settings list)",
+    )
+    parser.add_argument(
+        "--exclude-endpoint-tag",
+        action="append",
+        default=argparse.SUPPRESS,
+        metavar="TAG",
+        help="Exclude this exact endpoint tag (case-sensitive, repeatable; replaces settings list)",
+    )
+
+
+def _endpoint_tag_override(args: argparse.Namespace, attribute: str) -> tuple[str, ...] | None:
+    value = getattr(args, attribute, None)
+    if value is None:
+        return None
+    return tuple(value)
 
 
 def _add_common(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
@@ -175,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     _add_common(parser, suppress=False)
     _add_quantization_flags(parser, suppress=False)
+    _add_endpoint_tag_flags(parser)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p_discover = sub.add_parser("discover", help="Discover OpenCode configuration files and target")
@@ -200,6 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list_providers = sub.add_parser("list-providers", help="List providers/endpoints for a model")
     _add_common(p_list_providers, suppress=True)
     _add_quantization_flags(p_list_providers, suppress=True)
+    _add_endpoint_tag_flags(p_list_providers)
     p_list_providers.add_argument(
         "--model",
         action="append",
@@ -224,6 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_update = sub.add_parser("update", help="Update managed provider variants in OpenCode config")
     _add_common(p_update, suppress=True)
     _add_quantization_flags(p_update, suppress=True)
+    _add_endpoint_tag_flags(p_update)
     p_update.add_argument(
         "--model",
         action="append",
@@ -744,6 +772,10 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
         model_id = validate_model_id(raw_model.strip())
         try:
             result = client.get_endpoints(model_id, allow_stale=True)
+        except EmptyEndpointsError as exc:
+            print(f"error: {safe_display_text(str(exc))}", file=sys.stderr)
+            exit_code = 1
+            result = FetchResult([], "empty", fetched_at=None)
         except ToolError as exc:
             print(f"error: {safe_display_text(str(exc))}", file=sys.stderr)
             exit_code = 1
@@ -760,6 +792,8 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                     exclude_providers=tuple(getattr(args, "exclude_provider", []) or []),
                     min_quantization_bits=getattr(args, "min_quantization_bits", None),
                     allow_unknown_quantization=getattr(args, "allow_unknown_quantization", None),
+                    include_endpoint_tags=_endpoint_tag_override(args, "include_endpoint_tag"),
+                    exclude_endpoint_tags=_endpoint_tag_override(args, "exclude_endpoint_tag"),
                 ),
             )
         except ToolError as exc:
@@ -1073,6 +1107,16 @@ def cmd_update(args: argparse.Namespace) -> int:
             sort=args.sort,
             min_quantization_bits=getattr(args, "min_quantization_bits", None),
             allow_unknown_quantization=getattr(args, "allow_unknown_quantization", None),
+            include_endpoint_tags=(
+                None
+                if getattr(args, "include_endpoint_tag", None) is None
+                else list(args.include_endpoint_tag)
+            ),
+            exclude_endpoint_tags=(
+                None
+                if getattr(args, "exclude_endpoint_tag", None) is None
+                else list(args.exclude_endpoint_tag)
+            ),
             explain=bool(getattr(args, "explain", False)),
             refresh=refresh,
         )
@@ -1558,9 +1602,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command not in ("update", "list-providers") and (
         getattr(args, "min_quantization_bits", None) is not None
         or getattr(args, "allow_unknown_quantization", None) is not None
+        or getattr(args, "include_endpoint_tag", None) is not None
+        or getattr(args, "exclude_endpoint_tag", None) is not None
     ):
         parser.error(
-            "--min-quantization-bits and --allow-unknown-quantization are only "
+            "--min-quantization-bits, --allow-unknown-quantization, "
+            "--include-endpoint-tag and --exclude-endpoint-tag are only "
             "supported by update and list-providers"
         )
     try:

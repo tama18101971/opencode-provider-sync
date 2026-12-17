@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S09 and control-point A tasks R1–R6 completed per
+- GUI 0.3.0 implementation in progress: S01–S10 and control-point A tasks R1–R6 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -18,7 +18,10 @@
   snapshot-bound backups with safe pair restore, separate state deduplication, guarded cleanup
   and explicit legacy ownership reset, and quantization bit-width filters with TOML global/model
   overrides and CLI flags in core plus `update`/`list-providers`, safe exclusion diagnostics,
-  old-cache/TOML compatibility and V2 protection when quantization metadata is missing; F1
+  old-cache/TOML compatibility and V2 protection when quantization metadata is missing, and exact
+  endpoint tag allow/deny lists with global/model/CLI precedence, repeatable CLI flags, visible
+  conflict/missing-tag diagnostics including empty responses, unchanged provider patterns and
+  V2/user-variant guarantees; F1
   (A32 D1/D6) keeps the last restorable copy under
   `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable;
   F2 (A32 D2/D4/D5) rejects impossible manual ownership, hides unverified preview ids and manifest
