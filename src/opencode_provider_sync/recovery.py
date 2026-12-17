@@ -1076,6 +1076,8 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                 allow_existing_recovery=True,
                 defer_prune=True,
                 lock_timeout=settings.lock_timeout_seconds,
+                settings_path=Path(prepared.settings_version.normalized_path),
+                settings_version=prepared.settings_version,
             )
             if result.status == "applied" and result.backup_name is not None:
                 with _backup_dir_lock(paths, manager.directory, settings.lock_timeout_seconds):
@@ -1090,6 +1092,18 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
             exit_code=1,
             issues=(_issue("lock_error", "error", str(exc)),),
             _error=exc,
+        )
+
+
+def _ensure_version(path: Path, expected: FileVersion, what: str) -> None:
+    try:
+        current = FileVersion.from_path(path)
+    except Exception as exc:
+        raise PlanChanged(f"{what} {path} changed or became unreadable: {exc}") from None
+    if current != expected:
+        raise PlanChanged(
+            f"{what} {path} was modified by another process during the update; "
+            "aborting without writing"
         )
 
 
@@ -1218,6 +1232,8 @@ def commit_pair(
     allow_existing_recovery: bool = False,
     defer_prune: bool = False,
     lock_timeout: float = 10.0,
+    settings_path: Path | None = None,
+    settings_version: FileVersion | None = None,
 ) -> CommitResult:
     """Commit config and ownership state as one protected pair under an existing lock.
 
@@ -1271,6 +1287,16 @@ def commit_pair(
             issues=(_issue("plan_changed", "error", str(stale_error)),),
             _error=stale_error,
         )
+    if settings_path is not None and settings_version is not None:
+        try:
+            _ensure_version(Path(settings_path), settings_version, "Settings file")
+        except PlanChanged as exc:
+            return CommitResult(
+                status="stale",
+                exit_code=1,
+                issues=(_issue("plan_changed", "error", str(exc)),),
+                _error=exc,
+            )
 
     config_changed = (not before.exists and bool(after)) or (before.exists and before.data != after)
     if state_after is None:
@@ -1315,6 +1341,41 @@ def commit_pair(
                 _error=exc,
             )
 
+    # Re-check all inputs after the backup and immediately before the first write.
+    try:
+        latest_target = take_snapshot(target_path)
+        latest_state = take_snapshot(state_path)
+    except Exception as exc:
+        input_error = TransactionError(f"Cannot verify update inputs after backup: {exc}")
+        return CommitResult(
+            status="failed",
+            exit_code=1,
+            backup_name=backup_name,
+            issues=(_issue("input_error", "error", str(input_error)),),
+            _error=input_error,
+        )
+    post_backup_error: PlanChanged | None = None
+    if not _snapshot_matches(latest_target, before) or not _snapshot_matches(
+        latest_state, state_before
+    ):
+        post_backup_error = PlanChanged(
+            f"Configuration or ownership state for {target_path} was modified by another "
+            "process during backup; aborting without writing"
+        )
+    elif settings_path is not None and settings_version is not None:
+        try:
+            _ensure_version(Path(settings_path), settings_version, "Settings file")
+        except PlanChanged as exc:
+            post_backup_error = exc
+    if post_backup_error is not None:
+        return CommitResult(
+            status="stale",
+            exit_code=1,
+            backup_name=backup_name,
+            issues=(_issue("plan_changed", "error", str(post_backup_error)),),
+            _error=post_backup_error,
+        )
+
     marker_needed = config_changed and state_changed and not preserve_marker
     marker = _Marker(
         target_id=target_id(target_path),
@@ -1337,9 +1398,13 @@ def commit_pair(
                 _error=exc,
             )
 
+    def ensure_settings_unchanged() -> None:
+        if settings_path is not None and settings_version is not None:
+            _ensure_version(Path(settings_path), settings_version, "Settings file")
+
     def guard_state_before_config_replace() -> None:
-        if state_changed:
-            _ensure_snapshot(state_path, state_before, "Ownership state")
+        _ensure_snapshot(state_path, state_before, "Ownership state")
+        ensure_settings_unchanged()
 
     config_error: Exception | None = None
     if config_changed:
@@ -1348,7 +1413,7 @@ def commit_pair(
                 target_path,
                 after,
                 expected=before,
-                before_replace=(guard_state_before_config_replace if state_changed else None),
+                before_replace=guard_state_before_config_replace,
             )
         except Exception as exc:
             config_error = exc
@@ -1375,6 +1440,7 @@ def commit_pair(
 
                     def guard_config_unchanged() -> None:
                         _ensure_target_matches(target_path, before, None, "Configuration")
+                        ensure_settings_unchanged()
 
                     guard = guard_config_unchanged
                 state_store.write_prepared_bytes(

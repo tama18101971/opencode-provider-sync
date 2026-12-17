@@ -373,10 +373,15 @@ def _load_update_settings(
     return settings, logger, settings_path, explicit, version
 
 
-def _apply_common_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
+def _common_overrides(args: argparse.Namespace) -> dict[str, Any]:
     updates: dict[str, Any] = {}
     if getattr(args, "lock_timeout", None) is not None:
         updates["lock_timeout_seconds"] = float(args.lock_timeout)
+    return updates
+
+
+def _apply_common_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
+    updates = _common_overrides(args)
     return replace(settings, **updates) if updates else settings
 
 
@@ -985,6 +990,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             _load_update_settings(args, paths)
         )
         settings = _apply_common_overrides(settings, args)
+        settings_overrides = _common_overrides(args)
         if not dry_run:
             write_scheduled_log_start(
                 paths,
@@ -1023,6 +1029,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             settings_path=settings_path,
             explicit_settings=explicit_settings,
             settings_version=settings_version,
+            settings_overrides=settings_overrides,
         )
         if not dry_run:
             finished_at = datetime.now().astimezone()

@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R3 completed per
+- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R4 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -180,6 +180,21 @@
   `conftest.py` 404 URL fixture); targeted `test_api.py`/`test_metadata_safety.py` 126 passed;
   combined related API/plan/sync/services/commit/reasoning/CLI/recovery suites 422 passed (no full
   K run in R3; it is deferred to A32).
+
+### GUI 0.3.0 - Control point A · R4 confirmed settings and post-backup recheck
+- [x] Update planning resolves settings from the verified TOML snapshot and rejects a contradictory
+  `Settings` object before lock/plan/write; the confirmed snapshot is carried in `PreparedUpdate`
+  and used for planning, locking, backups/retention and commit. CLI `--lock-timeout` is an explicit
+  allowed override; no-TOML and `update --yes` single-GET behavior are preserved.
+- [x] Read-only preview redirects client/cache/fallback/retry logging into local `Issue`s without
+  touching cache files or connected log handlers, and validates injected client
+  offline/refresh/no-cache policy without allowing it to weaken the requested request policy.
+- [x] `commit_pair` re-verifies TOML/configuration/ownership-state versions after backup creation
+  and immediately before the first write (including order-only reorders), and restore uses the
+  same settings-version check.
+- [x] Tests: new regression coverage in `test_update_plan.py`, `test_update_commit.py` and
+  `test_cli.py`; targeted suite 78 passed; combined related suites 493 passed (no full K run in R4;
+  it is deferred to A32).
 
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,

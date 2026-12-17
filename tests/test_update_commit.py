@@ -32,6 +32,7 @@ from opencode_provider_sync.config import ConfigDocument
 from opencode_provider_sync.errors import (
     BackupError,
     NetworkError,
+    SettingsError,
     StateError,
     ToolError,
     TransactionError,
@@ -301,6 +302,183 @@ def test_apply_update_rejects_changed_target_settings_and_state(env: IsolatedEnv
     assert target_c.read_bytes() == config_before
     assert state_file.read_text(encoding="utf-8") == external
     assert len(_backups(env, target_c)) == 1
+
+
+def test_apply_uses_toml_snapshot_settings_for_backup_directory(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    settings_path = env.root / "settings.toml"
+    settings_path.write_text(
+        'min_providers = 1\n[backups]\ndir = "custom-backups"\nkeep = 1\n',
+        encoding="utf-8",
+    )
+    raw = settings_path.read_bytes()
+    version = FileVersion.from_bytes(settings_path, raw, exists=True)
+    options = UpdateOptions(cli_models=[MODEL])
+    request = UpdateRequest(
+        target=target,
+        target_source="test",
+        paths=env.paths,
+        settings=None,
+        options=options,
+        settings_path=settings_path,
+        explicit_settings=True,
+        settings_version=version,
+    )
+    client = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(request, client=client)
+    assert prepared.preview.can_apply is True
+    result = apply_update(prepared, confirmed_id=prepared.preview.plan_id, client=client)
+    assert result.status == "applied"
+    custom_dir = env.root / "custom-backups"
+    custom_backups = BackupManager(custom_dir, target_path=str(target)).list_backups()
+    assert len(custom_backups) == 1
+    assert not env.paths.backups_dir_for_target(target).exists()
+
+
+def test_run_update_rejects_conflicting_settings_before_lock_or_write(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    settings_path = env.root / "settings.toml"
+    settings_path.write_text("min_providers = 2\n", encoding="utf-8")
+    raw = settings_path.read_bytes()
+    version = FileVersion.from_bytes(settings_path, raw, exists=True)
+    with pytest.raises(SettingsError):
+        run_update(
+            target,
+            "test",
+            Settings(min_providers=3),
+            UpdateOptions(cli_models=[MODEL]),
+            env.paths,
+            assume_yes=True,
+            print_fn=lambda _message: None,
+            client=FakeClient({MODEL: _endpoints()}),
+            settings_path=settings_path,
+            explicit_settings=True,
+            settings_version=version,
+        )
+    assert target.read_text(encoding="utf-8") == original
+    assert not env.paths.state_dir.exists()
+    assert not env.paths.backup_dir.exists()
+
+
+def test_commit_stops_when_settings_changes_during_backup(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    settings_path = env.root / "settings.toml"
+    settings_path.write_text("min_providers = 1\n", encoding="utf-8")
+    raw = settings_path.read_bytes()
+    settings = parse_settings_bytes(raw, base_dir=settings_path.parent, source=settings_path)
+    version = FileVersion.from_bytes(settings_path, raw, exists=True)
+    client = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(
+        _request(
+            env,
+            target,
+            settings=settings,
+            options=UpdateOptions(cli_models=[MODEL]),
+            settings_path=settings_path,
+            explicit_settings=True,
+            settings_version=version,
+        ),
+        client=client,
+    )
+    config_before = target.read_bytes()
+    real_verify = BackupManager.verify
+    mutated = {"done": False}
+
+    def racing_verify(self: BackupManager, info: Any) -> bytes:
+        verified = real_verify(self, info)
+        if not mutated["done"]:
+            mutated["done"] = True
+            settings_path.write_text("min_providers = 1\nmax_providers = 1\n", encoding="utf-8")
+        return verified
+
+    monkeypatch.setattr(BackupManager, "verify", racing_verify)
+    result = apply_update(prepared, confirmed_id=prepared.preview.plan_id, client=client)
+    assert result.status == "stale"
+    assert result.applied is False
+    assert target.read_bytes() == config_before
+    assert not StateStore(env.paths, target).path.exists()
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_commit_stops_when_state_changes_during_backup_for_reorder_only(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    order_settings = Settings(min_providers=1, max_providers=2, sort="input")
+    _prime(env, target, FakeClient({MODEL: _endpoints()}), settings=order_settings)
+    swapped = make_endpoints(
+        MODEL,
+        make_endpoint("alpha/fp8", "Alpha", prompt="0.000005", completion="0.000005"),
+        make_endpoint("bravo/fp8", "Bravo", prompt="0.0000001", completion="0.0000001"),
+    )
+    client = FakeClient({MODEL: swapped})
+    prepared = prepare_update(
+        _request(env, target, settings=order_settings),
+        client=client,
+    )
+    assert prepared.preview.config_changed is True
+    assert prepared.preview.state_changed is False
+    assert prepared.preview.models[0].reordered is True
+    config_before = target.read_bytes()
+    state_path = StateStore(env.paths, target).path
+    state_before = state_path.read_bytes()
+    mutated_state = state_before + b"\n"
+    real_verify = BackupManager.verify
+    mutated = {"done": False}
+
+    def racing_verify(self: BackupManager, info: Any) -> bytes:
+        verified = real_verify(self, info)
+        if not mutated["done"]:
+            mutated["done"] = True
+            state_path.write_bytes(mutated_state)
+        return verified
+
+    monkeypatch.setattr(BackupManager, "verify", racing_verify)
+    result = apply_update(prepared, confirmed_id=prepared.preview.plan_id, client=client)
+    assert result.status == "stale"
+    assert result.applied is False
+    assert target.read_bytes() == config_before
+    assert state_path.read_bytes() == mutated_state
+    assert not recovery_marker_path(env.paths, target).exists()
+
+
+def test_commit_stops_when_target_changes_during_backup(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    client = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(_request(env, target), client=client)
+    original = target.read_bytes()
+    mutated_bytes = original + b"\n"
+    real_verify = BackupManager.verify
+    mutated = {"done": False}
+
+    def racing_verify(self: BackupManager, info: Any) -> bytes:
+        verified = real_verify(self, info)
+        if not mutated["done"]:
+            mutated["done"] = True
+            target.write_bytes(mutated_bytes)
+        return verified
+
+    monkeypatch.setattr(BackupManager, "verify", racing_verify)
+    result = apply_update(prepared, confirmed_id=prepared.preview.plan_id, client=client)
+    assert result.status == "stale"
+    assert result.applied is False
+    assert target.read_bytes() == mutated_bytes
+    assert not StateStore(env.paths, target).path.exists()
+    assert not recovery_marker_path(env.paths, target).exists()
 
 
 def test_apply_update_stale_when_recheck_changes_one_model_to_timeout_e7(

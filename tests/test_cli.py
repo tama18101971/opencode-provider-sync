@@ -523,6 +523,41 @@ def test_update_schedule_mocked_and_confirmation(
     assert un[0] == "uninstall" and un[1]["dry_run"] is True
 
 
+def test_update_settings_snapshot_with_lock_override_and_single_get(
+    env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    settings_file = env.root / "my-settings.toml"
+    custom_dir = env.root / "custom-backups"
+    settings_file.write_text(
+        'min_providers = 1\n[backups]\ndir = "' + custom_dir.as_posix() + '"\nkeep = 1\n',
+        encoding="utf-8",
+    )
+    fake = FakeClient({MODEL: _endpoints()})
+    _patch_fake(monkeypatch, fake)
+    assert (
+        cli.main(
+            [
+                "update",
+                "--config",
+                str(target),
+                "--settings",
+                str(settings_file),
+                "--lock-timeout",
+                "2.5",
+                "--yes",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert fake.endpoint_calls == [MODEL]
+    backups = BackupManager(custom_dir, target_path=str(target)).list_backups()
+    assert len(backups) == 1
+    assert not env.paths.backups_dir_for_target(target).exists()
+
+
 def test_settings_file_config_path_and_exit_codes(
     env: IsolatedEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

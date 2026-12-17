@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -285,6 +286,7 @@ class UpdateRequest:
     settings: Settings | None = None
     options: UpdateOptions = field(default_factory=UpdateOptions)
     settings_version: FileVersion | None = None
+    settings_overrides: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, repr=False)
@@ -295,6 +297,7 @@ class PreparedUpdate:
     _request: UpdateRequest = field(repr=False, compare=False)
     _target_snapshot: FileSnapshot = field(repr=False, compare=False)
     _state_snapshot: FileSnapshot = field(repr=False, compare=False)
+    _settings: Settings = field(repr=False, compare=False)
     _settings_version: FileVersion = field(repr=False, compare=False)
     _state_version: FileVersion = field(repr=False, compare=False)
     _new_bytes: bytes | None = field(repr=False, compare=False)
@@ -1649,6 +1652,180 @@ def _emit_progress(
         progress(Progress(phase=phase, completed=completed, total=total, model_key=model_key))
 
 
+class _PreviewLogCollector(logging.Handler):
+    """Capture read-only preview messages locally instead of external handlers."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._lock = threading.Lock()
+        self._records: list[tuple[int, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = safe_display_text(record.getMessage())
+        except Exception:  # pragma: no cover - defensive for malformed log records
+            return
+        with self._lock:
+            self._records.append((int(record.levelno), message))
+
+    def records(self) -> tuple[tuple[int, str], ...]:
+        with self._lock:
+            return tuple(self._records)
+
+
+def _preview_logger(collector: _PreviewLogCollector) -> logging.Logger:
+    logger = logging.Logger("opencode_provider_sync.preview", level=logging.DEBUG)
+    logger.propagate = False
+    logger.addHandler(collector)
+    return logger
+
+
+def _preview_log_issues(collector: _PreviewLogCollector) -> list[Issue]:
+    issues: list[Issue] = []
+    for level, message in collector.records():
+        if level >= logging.ERROR:
+            severity = "error"
+        elif level >= logging.WARNING:
+            severity = "warning"
+        elif level >= logging.INFO:
+            severity = "info"
+        else:
+            severity = "debug"
+        issues.append(_issue("preview_log", severity, message, field="logging"))
+    return issues
+
+
+def _settings_consistency_payload(settings: Settings) -> dict[str, Any]:
+    data = _canonical_value(settings)
+    if not isinstance(data, dict):
+        return {}
+    payload = cast(dict[str, Any], data)
+    payload.pop("base_dir", None)
+    if settings.config_path:
+        resolved_config = settings.resolved_config_path()
+        if resolved_config is not None:
+            payload["config_path"] = normalize_target_path(resolved_config)
+    if settings.backups.dir:
+        payload["backups"]["dir"] = normalize_target_path(settings.resolved_backup_dir(Path(".")))
+    resolved_log = settings.resolved_log_file()
+    if resolved_log is not None:
+        payload["logging"]["file"] = normalize_target_path(resolved_log)
+    return payload
+
+
+def _validate_settings_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
+    allowed = {item.name for item in fields(Settings)}
+    validated: dict[str, Any] = {}
+    for key, value in overrides.items():
+        if not isinstance(key, str) or key not in allowed:
+            raise SettingsError(f"Unknown settings override: {key!r}")
+        validated[key] = value
+    return validated
+
+
+def _resolve_update_settings(request: UpdateRequest) -> tuple[Settings, FileVersion]:
+    supplied = request.settings
+    overrides = _validate_settings_overrides(request.settings_overrides)
+
+    def apply_overrides(base: Settings) -> Settings:
+        return replace(base, **overrides) if overrides else base
+
+    if request.settings_path is not None:
+        settings_path = Path(request.settings_path)
+        if settings_path.exists():
+            if not settings_path.is_file():
+                raise SettingsError(f"Settings path is not a file: {settings_path}")
+            try:
+                settings_snapshot = take_snapshot(settings_path)
+            except Exception as exc:
+                raise SettingsError(f"Cannot read settings file {settings_path}: {exc}") from None
+            # Re-validate the exact bytes to reject invalid TOML before planning.
+            parsed_settings = parse_settings_bytes(
+                settings_snapshot.data,
+                base_dir=settings_path.parent,
+                source=settings_path,
+            )
+            current_version = FileVersion.from_snapshot(settings_path, settings_snapshot)
+            if request.settings_version is not None and current_version != request.settings_version:
+                raise PlanChanged(
+                    f"Settings file {settings_path} changed before update preparation"
+                )
+            expected = apply_overrides(parsed_settings)
+            if supplied is not None and _canonical_json_bytes(
+                _settings_consistency_payload(supplied)
+            ) != _canonical_json_bytes(_settings_consistency_payload(expected)):
+                raise SettingsError(f"Settings object conflicts with settings file {settings_path}")
+            return copy.deepcopy(expected), current_version
+        if request.explicit_settings:
+            raise SettingsError(f"Settings file not found: {settings_path}")
+        current_version = FileVersion.from_bytes(settings_path, b"", exists=False)
+        if request.settings_version is not None and current_version != request.settings_version:
+            raise PlanChanged(f"Settings file {settings_path} changed before update preparation")
+        base = supplied if supplied is not None else Settings()
+        return copy.deepcopy(apply_overrides(base)), current_version
+    base = supplied if supplied is not None else Settings()
+    settings = copy.deepcopy(apply_overrides(base))
+    if request.settings_version is not None:
+        return settings, request.settings_version
+    synthetic_payload = {
+        "settings": _effective_settings_payload(settings),
+        "options": _options_payload(request.options),
+    }
+    settings_version = FileVersion(
+        normalized_path="<arguments>",
+        exists=False,
+        sha256=_canonical_sha256(synthetic_payload),
+    )
+    return settings, settings_version
+
+
+def _validate_client_policy(client: Any, settings: Settings, options: UpdateOptions) -> None:
+    # An injected client may be stricter (for example offline=True), but it must
+    # never bypass offline/refresh/no-cache policy promised by the request.
+    if hasattr(client, "offline"):
+        if bool(options.offline) and not bool(client.offline):
+            raise ToolError(
+                "Injected OpenRouter client policy mismatch for offline: expected True, got False"
+            )
+    if hasattr(client, "refresh"):
+        actual_refresh = bool(client.refresh)
+        if actual_refresh != bool(options.refresh):
+            raise ToolError(
+                "Injected OpenRouter client policy mismatch for refresh: "
+                f"expected {bool(options.refresh)}, got {actual_refresh}"
+            )
+    if hasattr(client, "no_cache"):
+        expected_no_cache = bool(options.no_cache or not settings.cache.enabled)
+        actual_no_cache = bool(client.no_cache)
+        if expected_no_cache and not actual_no_cache:
+            raise ToolError(
+                "Injected OpenRouter client policy mismatch for no_cache: expected True, got False"
+            )
+
+
+def _prepare_read_only_client(client: Any, logger: logging.Logger) -> Any:
+    api_client = copy.copy(client)
+    if hasattr(api_client, "dry_run"):
+        api_client.dry_run = True
+    for log_attribute in ("_log", "logger"):
+        if hasattr(api_client, log_attribute):
+            try:
+                api_client.__setattr__(log_attribute, logger)
+            except Exception:  # pragma: no cover - defensive for custom clients
+                pass
+    for cache_attribute in ("_cache", "cache"):
+        cache = getattr(api_client, cache_attribute, None)
+        if cache is None or not hasattr(cache, "_log"):
+            continue
+        cache_copy = copy.copy(cache)
+        cache_copy._log = logger
+        try:
+            api_client.__setattr__(cache_attribute, cache_copy)
+        except Exception:  # pragma: no cover - defensive for custom clients
+            pass
+    return api_client
+
+
 def _version_for_path(path: Path) -> FileVersion:
     try:
         return FileVersion.from_path(path)
@@ -1705,7 +1882,6 @@ def _prepare_update_impl(
     allow_cache_write: bool,
 ) -> PreparedUpdate:
     options = copy.deepcopy(request.options)
-    settings = copy.deepcopy(request.settings if request.settings is not None else Settings())
     target = Path(request.target).expanduser().absolute()
     paths = request.paths
 
@@ -1714,51 +1890,9 @@ def _prepare_update_impl(
     _check_cancelled(cancelled)
     _emit_progress(progress, "read", 0, 1)
 
+    settings, settings_version = _resolve_update_settings(request)
     target_snapshot = take_snapshot(target)
     target_version = FileVersion.from_snapshot(target, target_snapshot)
-    settings_version = request.settings_version
-    if request.settings_path is not None:
-        settings_path = Path(request.settings_path)
-        if settings_path.exists():
-            if not settings_path.is_file():
-                raise SettingsError(f"Settings path is not a file: {settings_path}")
-            try:
-                settings_snapshot = take_snapshot(settings_path)
-            except Exception as exc:
-                raise SettingsError(f"Cannot read settings file {settings_path}: {exc}") from None
-            # Re-validate the exact bytes to reject invalid TOML before planning.
-            parsed_settings = parse_settings_bytes(
-                settings_snapshot.data,
-                base_dir=settings_path.parent,
-                source=settings_path,
-            )
-            if request.settings is None:
-                settings = copy.deepcopy(parsed_settings)
-            current_settings_version = FileVersion.from_snapshot(settings_path, settings_snapshot)
-            if settings_version is not None and current_settings_version != settings_version:
-                raise PlanChanged(
-                    f"Settings file {settings_path} changed before update preparation"
-                )
-            settings_version = current_settings_version
-        else:
-            if request.explicit_settings:
-                raise SettingsError(f"Settings file not found: {settings_path}")
-            current_settings_version = FileVersion.from_bytes(settings_path, b"", exists=False)
-            if settings_version is not None and current_settings_version != settings_version:
-                raise PlanChanged(
-                    f"Settings file {settings_path} changed before update preparation"
-                )
-            settings_version = current_settings_version
-    elif settings_version is None:
-        synthetic_payload = {
-            "settings": _effective_settings_payload(settings),
-            "options": _options_payload(options),
-        }
-        settings_version = FileVersion(
-            normalized_path="<arguments>",
-            exists=False,
-            sha256=_canonical_sha256(synthetic_payload),
-        )
 
     doc = _load_doc_from_snapshot(target, target_snapshot)
     original_text = doc.text
@@ -1774,6 +1908,8 @@ def _prepare_update_impl(
     )
     _emit_progress(progress, "read", 1, 1)
 
+    preview_log = _PreviewLogCollector()
+    preview_logger = _preview_logger(preview_log)
     if client is None:
         api_client: Any = services.make_client(
             settings,
@@ -1782,16 +1918,17 @@ def _prepare_update_impl(
             no_cache=options.no_cache,
             dry_run=not allow_cache_write,
             refresh=options.refresh,
-            logger=None,
+            logger=preview_logger if not allow_cache_write else None,
             client_factory=OpenRouterClient,
         )
-    elif not allow_cache_write and hasattr(client, "dry_run"):
-        # Never write cache entries while preparing a read-only plan, even if the
-        # caller passed a client configured for an applying run.
-        api_client = copy.copy(client)
-        api_client.dry_run = True
     else:
-        api_client = client
+        _validate_client_policy(client, settings, options)
+        if allow_cache_write:
+            api_client = client
+        else:
+            # Never write cache entries or external logs while preparing a read-only
+            # plan, even if the caller passed an applying client with a connected logger.
+            api_client = _prepare_read_only_client(client, preview_logger)
 
     allow_stale = options.allow_stale_cache or settings.cache.allow_stale_updates
     selection_warnings: list[str] = []
@@ -1890,6 +2027,7 @@ def _prepare_update_impl(
             empty_issues.append(_issue(code, "warning", warning))
         for warning in initial_warnings:
             empty_issues.append(_issue("stale_cache", "warning", warning))
+        empty_issues.extend(_preview_log_issues(preview_log))
         versions = PlanVersions(
             target=target_version,
             settings=settings_version,
@@ -1944,6 +2082,7 @@ def _prepare_update_impl(
             _request=request,
             _target_snapshot=target_snapshot,
             _state_snapshot=state_snapshot,
+            _settings=settings,
             _settings_version=settings_version,
             _state_version=state_version,
             _new_bytes=None,
@@ -2138,6 +2277,7 @@ def _prepare_update_impl(
         preview_issues.append(_issue(code, "warning", warning))
     for warning in initial_warnings:
         preview_issues.append(_issue("stale_cache", "warning", warning))
+    preview_issues.extend(_preview_log_issues(preview_log))
     for delta in deltas:
         preview_issues.extend(delta.issues)
 
@@ -2290,6 +2430,7 @@ def _prepare_update_impl(
         _request=request,
         _target_snapshot=target_snapshot,
         _state_snapshot=state_snapshot,
+        _settings=settings,
         _settings_version=settings_version,
         _state_version=state_version,
         _new_bytes=new_bytes if config_changed else None,
@@ -2354,6 +2495,7 @@ def run_update(
     settings_path: Path | None = None,
     explicit_settings: bool = False,
     settings_version: FileVersion | None = None,
+    settings_overrides: Mapping[str, Any] | None = None,
 ) -> UpdateResult:
     log = logger or _LOGGER
     result = UpdateResult(target=str(target), target_source=target_source)
@@ -2363,11 +2505,25 @@ def run_update(
     if not options.dry_run and not (assume_yes or options.assume_yes) and not interactive:
         raise ToolError("Refusing to modify configuration without --yes in non-interactive mode")
 
+    override_map = dict(settings_overrides or {})
+    initial_request = UpdateRequest(
+        target=target,
+        target_source=target_source,
+        paths=paths,
+        settings=settings,
+        options=options,
+        settings_path=settings_path,
+        explicit_settings=explicit_settings,
+        settings_version=settings_version,
+        settings_overrides=override_map,
+    )
+    resolved_settings, resolved_version = _resolve_update_settings(initial_request)
+
     def acquire_and_run() -> UpdateResult:
         return _run_update_locked(
             target,
             target_source,
-            settings,
+            resolved_settings,
             options,
             paths,
             result=result,
@@ -2379,12 +2535,16 @@ def run_update(
             client=client,
             settings_path=settings_path,
             explicit_settings=explicit_settings,
-            settings_version=settings_version,
+            settings_version=resolved_version,
+            settings_overrides=override_map,
         )
 
     if options.dry_run:
         return acquire_and_run()
-    lock = FileLock(paths.lock_file_for_target(target), timeout=settings.lock_timeout_seconds)
+    lock = FileLock(
+        paths.lock_file_for_target(target),
+        timeout=resolved_settings.lock_timeout_seconds,
+    )
     with lock:
         return acquire_and_run()
 
@@ -2406,6 +2566,7 @@ def _run_update_locked(
     settings_path: Path | None = None,
     explicit_settings: bool = False,
     settings_version: FileVersion | None = None,
+    settings_overrides: Mapping[str, Any] | None = None,
 ) -> UpdateResult:
     if not options.dry_run:
         recovery_check = check_recovery(paths, target, cleanup=True)
@@ -2424,6 +2585,7 @@ def _run_update_locked(
         settings_path=settings_path,
         explicit_settings=explicit_settings,
         settings_version=settings_version,
+        settings_overrides=dict(settings_overrides or {}),
     )
     prepared = _prepare_update_impl(
         request,
@@ -2559,7 +2721,7 @@ def _run_update_locked(
             return result
 
     _verify_prepared_unchanged(prepared)
-    commit = _commit_prepared_update(prepared, paths=paths, settings=settings)
+    commit = _commit_prepared_update(prepared, paths=paths)
     if commit.status == "no_changes":
         result.status = "no_changes"
         result.config_changed = False
@@ -2597,9 +2759,9 @@ def _commit_prepared_update(
     prepared: PreparedUpdate,
     *,
     paths: AppPaths,
-    settings: Settings,
     reason: str = "pre-update",
 ) -> CommitResult:
+    settings = prepared._settings
     target = Path(prepared.preview.target)
     store = StateStore(paths, target)
     state_before = prepared._state_snapshot
@@ -2622,6 +2784,9 @@ def _commit_prepared_update(
         paths=paths,
         manager=manager,
         reason=reason,
+        lock_timeout=settings.lock_timeout_seconds,
+        settings_path=prepared._request.settings_path,
+        settings_version=prepared._settings_version,
     )
     combined_issues = tuple(prepared.preview.issues) + tuple(result.issues)
     return replace(
@@ -2711,7 +2876,7 @@ def apply_update(
             issues=candidate.preview.issues,
             counts=candidate.preview.counts,
         )
-    settings = request.settings if request.settings is not None else Settings()
+    settings = candidate._settings
     target = Path(candidate.preview.target)
     try:
         lock = FileLock(
@@ -2750,7 +2915,6 @@ def apply_update(
             commit = _commit_prepared_update(
                 candidate,
                 paths=request.paths,
-                settings=settings,
             )
             _emit_progress(progress, "commit", 1, 1)
     except OperationCancelled:

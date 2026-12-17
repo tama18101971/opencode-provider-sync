@@ -130,6 +130,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Atomic replacement re-checks the expected snapshot before every retry attempt, and rollback after
   a state write failure only reverts bytes that match what was just written, leaving external edits
   and foreign new files untouched.
+- Update planning and commit now use one verified settings snapshot: when a TOML path exists,
+  settings come from the checked file bytes and a conflicting `Settings` object is rejected before
+  planning, locking or writing; allowed CLI overrides are linked explicitly and the confirmed
+  snapshot drives plan identity, lock timeout, backup directory/retention and commit. Read-only
+  preview captures client/cache/fallback/retry logs as local `Issue` entries without writing cache
+  files or already-connected log handlers, and injected clients cannot weaken requested
+  offline/refresh/no-cache policy. The protected pair commit re-verifies TOML, configuration and
+  ownership-state versions after backup creation and before the first write (including
+  order-only changes); CLI `--yes` keeps its single-GET path and no-TOML usage is unchanged.
 - Update and restore diffs now project variant fields only when R1 ownership is confirmed separately
   for each side of the comparison; otherwise only the hidden-change summary is shown. The public
   `make_redacted_diff(old_text, new_text, path)` signature remains compatible.

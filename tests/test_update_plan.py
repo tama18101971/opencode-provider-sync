@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from decimal import Decimal
@@ -28,7 +29,9 @@ from opencode_provider_sync.errors import (
     OperationCancelled,
     PlanChanged,
     SettingsError,
+    ToolError,
 )
+from opencode_provider_sync.logging_utils import setup_logging
 from opencode_provider_sync.settings import (
     CostSettings,
     Filters,
@@ -663,6 +666,182 @@ def test_preview_issues_include_logger_only_warnings(env: IsolatedEnv) -> None:
     codes = {issue.code for issue in prepared.preview.issues}
     assert "legacy_model" in codes
     assert "state_warning" in codes
+
+
+def test_prepare_rejects_contradictory_settings_object_for_toml_snapshot(
+    env: IsolatedEnv,
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    settings_path = env.root / "settings.toml"
+    settings_path.write_text("min_providers = 2\n", encoding="utf-8")
+    raw = settings_path.read_bytes()
+    version = FileVersion.from_bytes(settings_path, raw, exists=True)
+    conflicting = Settings(min_providers=3)
+    with pytest.raises(SettingsError):
+        prepare_update(
+            _request(
+                env,
+                target,
+                client_settings=conflicting,
+                settings_path=settings_path,
+                explicit_settings=True,
+                settings_version=version,
+            ),
+            client=FakeClient({MODEL: _endpoints()}),
+        )
+    assert target.read_text(encoding="utf-8") == original
+    assert not env.paths.state_dir.exists()
+    assert not env.paths.backup_dir.exists()
+
+
+def test_preview_does_not_write_connected_logger_and_collects_log_issues(
+    env: IsolatedEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    log_file = env.root / "logs" / "connected.log"
+    logger = setup_logging(Settings(), verbose=True, log_file=log_file, paths=env.paths)
+    try:
+        cache = ApiCache(env.paths.cache_dir, ttl_seconds=3600, logger=logger)
+        env.paths.cache_dir.mkdir(parents=True, exist_ok=True)
+        key = f"endpoints:{MODEL}"
+        invalid_cache = env.paths.cache_dir / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
+        invalid_cache.write_text("!bad", encoding="utf-8")
+        invalid_before = invalid_cache.read_bytes()
+        log_before = log_file.read_bytes()
+        log_mtime = log_file.stat().st_mtime_ns
+        # The real client sees the malformed cache entry and logs a warning.
+        wrapped = {
+            "data": {
+                "id": MODEL,
+                "endpoints": [
+                    make_endpoint("alpha/fp8", "Alpha", prompt="0.000001", completion="0.000002"),
+                    make_endpoint("bravo/fp8", "Bravo", prompt="0.000002", completion="0.000001"),
+                ],
+            }
+        }
+        client = OpenRouterClient(
+            Settings(),
+            cache,
+            dry_run=False,
+            logger=logger,
+            opener=FakeOpener([FakeResponse(wrapped)]),
+        )
+        prepared = prepare_update(
+            _request(env, target, client_settings=Settings()),
+            client=client,
+        )
+        assert prepared.preview.config_changed is True
+        assert log_file.read_bytes() == log_before
+        assert log_file.stat().st_mtime_ns == log_mtime
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert invalid_cache.read_bytes() == invalid_before
+        assert sorted(p.name for p in env.paths.cache_dir.iterdir()) == [invalid_cache.name]
+        assert any(
+            issue.severity == "warning" and "cache" in issue.message.lower()
+            for issue in prepared.preview.issues
+        )
+    finally:
+        logger.handlers.clear()
+
+
+def test_preview_captures_retry_logs_without_touching_connected_logger(
+    env: IsolatedEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    _write(target, _config())
+    log_file = env.root / "logs" / "retry.log"
+    settings = replace(Settings(), network=replace(Settings().network, retries=1))
+    logger = setup_logging(settings, verbose=True, log_file=log_file, paths=env.paths)
+    try:
+        payload = {
+            "data": {
+                "id": MODEL,
+                "endpoints": [
+                    make_endpoint("alpha/fp8", "Alpha", prompt="0.000001", completion="0.000002"),
+                    make_endpoint("bravo/fp8", "Bravo", prompt="0.000002", completion="0.000001"),
+                ],
+            }
+        }
+        opener = FakeOpener(
+            [
+                NetworkError("temporary failure"),
+                FakeResponse(payload),
+            ]
+        )
+        client = OpenRouterClient(
+            settings,
+            None,
+            dry_run=False,
+            sleep=lambda _seconds: None,
+            logger=logger,
+            opener=opener,
+        )
+        log_before = log_file.read_bytes()
+        log_mtime = log_file.stat().st_mtime_ns
+        prepared = prepare_update(
+            _request(env, target, client_settings=settings),
+            client=client,
+        )
+        assert prepared.preview.config_changed is True
+        assert log_file.read_bytes() == log_before
+        assert log_file.stat().st_mtime_ns == log_mtime
+        assert capsys.readouterr().err == ""
+        assert any("retrying" in issue.message.lower() for issue in prepared.preview.issues)
+    finally:
+        logger.handlers.clear()
+
+
+@pytest.mark.parametrize(
+    ("options", "client_kwargs"),
+    [
+        (UpdateOptions(offline=True, cli_models=[MODEL]), {"offline": False}),
+        (UpdateOptions(refresh=True, cli_models=[MODEL]), {"refresh": False}),
+        (UpdateOptions(no_cache=True, cli_models=[MODEL]), {"no_cache": False}),
+    ],
+)
+def test_prepare_rejects_injected_client_policy_mismatch_before_network(
+    env: IsolatedEnv,
+    options: UpdateOptions,
+    client_kwargs: dict[str, bool],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    opener = FakeOpener(
+        [
+            FakeResponse(
+                {
+                    "data": {
+                        "id": MODEL,
+                        "endpoints": [
+                            make_endpoint(
+                                "alpha/fp8", "Alpha", prompt="0.000001", completion="0.000002"
+                            ),
+                            make_endpoint(
+                                "bravo/fp8", "Bravo", prompt="0.000002", completion="0.000001"
+                            ),
+                        ],
+                    }
+                }
+            )
+        ]
+    )
+    client = OpenRouterClient(Settings(), None, dry_run=False, opener=opener, **client_kwargs)
+    with pytest.raises(ToolError):
+        prepare_update(
+            _request(env, target, client_settings=Settings(), options=options),
+            client=client,
+        )
+    assert opener.requests == []
+    assert target.read_text(encoding="utf-8") == original
+    assert not env.paths.state_dir.exists()
 
 
 def test_progress_phases_and_cancellation(env: IsolatedEnv) -> None:
