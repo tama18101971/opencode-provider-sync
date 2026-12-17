@@ -440,6 +440,143 @@ def test_restore_rejects_settings_path_collisions_before_lock(env: IsolatedEnv, 
         assert conflict.read_bytes() == conflict_bytes
 
 
+@pytest.mark.parametrize("kind", ["last_target", "lock"])
+@pytest.mark.parametrize("entry", ["prepare", "run"])
+def test_b2_version_only_settings_path_collisions_rejected_before_lock_and_get(
+    env: IsolatedEnv, kind: str, entry: str
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    conflict, text = _collision_case(env, target, kind)
+    _write(conflict, text)
+    conflict_bytes = conflict.read_bytes()
+    settings, version = _read_settings(conflict)
+    fake = FakeClient({MODEL: _endpoints()})
+    options = UpdateOptions(no_cache=True)
+
+    with pytest.raises(SettingsError):
+        if entry == "prepare":
+            prepare_update(
+                UpdateRequest(
+                    target=target,
+                    target_source="test",
+                    paths=env.paths,
+                    settings=settings,
+                    options=options,
+                    settings_version=version,
+                ),
+                client=fake,
+            )
+        else:
+            run_update(
+                target,
+                "test",
+                settings,
+                options,
+                env.paths,
+                assume_yes=True,
+                print_fn=lambda _message: None,
+                client=fake,
+                settings_version=version,
+            )
+    assert fake.endpoint_calls == []
+    assert conflict.read_bytes() == conflict_bytes
+    assert target.read_bytes() == original.encode("utf-8")
+    assert not StateStore(env.paths, target).path.exists()
+    assert not env.paths.backup_dir.exists()
+
+
+@pytest.mark.parametrize("kind", ["last_target", "lock"])
+def test_b2_apply_update_rechecks_version_only_settings_path(env: IsolatedEnv, kind: str) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    normal_path = env.root / "normal-b2-settings.toml"
+    _write(normal_path, "min_providers = 1\n")
+    normal_settings, normal_version = _read_settings(normal_path)
+    options = UpdateOptions(no_cache=True)
+    fake = FakeClient({MODEL: _endpoints()})
+    prepared = prepare_update(
+        UpdateRequest(
+            target=target,
+            target_source="test",
+            paths=env.paths,
+            settings=normal_settings,
+            options=options,
+            settings_version=normal_version,
+        ),
+        client=fake,
+    )
+    calls_before = list(fake.endpoint_calls)
+
+    conflict, text = _collision_case(env, target, kind)
+    _write(conflict, text)
+    conflict_bytes = conflict.read_bytes()
+    conflict_settings, conflict_version = _read_settings(conflict)
+    conflict_request = UpdateRequest(
+        target=target,
+        target_source="test",
+        paths=env.paths,
+        settings=conflict_settings,
+        options=options,
+        settings_version=conflict_version,
+    )
+    stale_prepared = replace(
+        prepared,
+        _request=conflict_request,
+        _settings_version=conflict_version,
+    )
+    result = apply_update(
+        stale_prepared,
+        confirmed_id=prepared.preview.plan_id,
+        client=fake,
+    )
+    assert result.status == "stale"
+    assert result.exit_code == 1
+    assert fake.endpoint_calls == calls_before
+    assert conflict.read_bytes() == conflict_bytes
+    assert target.read_bytes() == original.encode("utf-8")
+    assert not StateStore(env.paths, target).path.exists()
+    assert not env.paths.backup_dir.exists()
+
+
+@pytest.mark.parametrize("kind", ["last_target", "lock"])
+def test_b2_commit_pair_rejects_version_only_settings_path_collisions(
+    env: IsolatedEnv, kind: str
+) -> None:
+    target = env.project / "opencode.jsonc"
+    original = _config()
+    _write(target, original)
+    conflict, text = _collision_case(env, target, kind)
+    _write(conflict, text)
+    conflict_bytes = conflict.read_bytes()
+    settings, version = _read_settings(conflict)
+    before = take_snapshot(target)
+    state_path = StateStore(env.paths, target).path
+    state_before = take_snapshot(state_path)
+    manager = BackupManager(env.paths.backups_dir_for_target(target), target_path=str(target))
+    state_after = (json.dumps({"schema": 1, "target": str(target), "models": {}}) + "\n").encode(
+        "utf-8"
+    )
+    with pytest.raises(SettingsError):
+        commit_pair(
+            target,
+            before,
+            _config(note="changed").encode("utf-8"),
+            state_before,
+            state_after,
+            paths=env.paths,
+            manager=manager,
+            reason="pre-update",
+            settings_version=version,
+            settings=settings,
+        )
+    assert target.read_bytes() == before.data
+    assert conflict.read_bytes() == conflict_bytes
+    assert not env.paths.backup_dir.exists()
+
+
 def test_cli_backup_rejects_settings_at_last_target_before_lock(
     env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:

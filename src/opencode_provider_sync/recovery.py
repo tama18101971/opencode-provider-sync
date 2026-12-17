@@ -345,7 +345,15 @@ def _recovery_required_check(
     )
 
 
-def _restore_guidance(*, restorable_available: bool) -> str:
+def _restore_guidance(*, restorable_available: bool, state_blocked: bool = False) -> str:
+    if state_blocked:
+        return (
+            "Restoring a verified backup is currently blocked because the current ownership state "
+            "is not trusted and cannot be safely changed; recovery remains blocked and requires "
+            "manual inspection of the configuration, ownership state and recovery marker. Run "
+            "'opencode-provider-sync restore --list' with the same --config and --settings "
+            "arguments to check listed backups."
+        )
     if restorable_available:
         return (
             "Run 'opencode-provider-sync restore --list' with the same --config and --settings "
@@ -360,6 +368,22 @@ def _restore_guidance(*, restorable_available: bool) -> str:
         "Run 'opencode-provider-sync restore --list' with the same --config and --settings "
         "arguments to check listed backups."
     )
+
+
+def _effective_settings_path(
+    settings_path: Path | None, settings_version: FileVersion | None
+) -> Path | None:
+    if settings_path is not None:
+        return settings_path
+    if settings_version is not None and not settings_version.normalized_path.startswith("<"):
+        return Path(settings_version.normalized_path)
+    return None
+
+
+def _state_problem(state_snapshot: FileSnapshot, target_path: Path) -> str | None:
+    if not state_snapshot.exists:
+        return None
+    return validate_state_bytes(state_snapshot.data, target=target_path)
 
 
 def _restorable_backup_names(
@@ -438,12 +462,17 @@ def check_recovery(
             marker_path=marker_file,
             backup_name=marker.backup_name,
         )
-    restorable_names = _restorable_backup_names(paths, target_path, settings)
+    state_blocked = _state_problem(current_state, target_path) is not None
+    restorable_names = (
+        [] if state_blocked else _restorable_backup_names(paths, target_path, settings)
+    )
     verified_backup = marker.backup_name if marker.backup_name in restorable_names else None
     backup_note = (
         f" Verified backup: {safe_display_text(verified_backup)}." if verified_backup else ""
     )
-    guidance = _restore_guidance(restorable_available=bool(restorable_names))
+    guidance = _restore_guidance(
+        restorable_available=bool(restorable_names), state_blocked=state_blocked
+    )
     message = (
         f"Recovery required: configuration/state pair for {target_path} does not match "
         f"the old or new state recorded in {marker_file.name}; refusing to update.{backup_note} "
@@ -674,9 +703,16 @@ def _check_no_pending_recovery_for_backup(
         return False
     check = check_recovery(paths, target_path, cleanup=False, settings=settings)
     if check.status == "recovery_required":
-        guidance = _restore_guidance(
-            restorable_available=bool(_restorable_backup_names(paths, target_path, settings))
+        try:
+            state_snapshot = take_snapshot(paths.state_file_for_target(target_path))
+        except Exception:
+            state_blocked = False
+        else:
+            state_blocked = _state_problem(state_snapshot, target_path) is not None
+        restorable = (
+            False if state_blocked else bool(_restorable_backup_names(paths, target_path, settings))
         )
+        guidance = _restore_guidance(restorable_available=restorable, state_blocked=state_blocked)
         raise BackupError(
             f"Recovery is required before creating a backup for {target_path}; refusing to "
             f"create a backup. {guidance}"
@@ -796,9 +832,7 @@ def prepare_restore(
 ) -> PreparedRestore:
     """Verify a selected backup and prepare a bound restore candidate without writing."""
     target_path = Path(target).expanduser().absolute()
-    settings_path: Path | None = Path(settings_version.normalized_path)
-    if settings_version.normalized_path.startswith("<"):
-        settings_path = None
+    settings_path = _effective_settings_path(None, settings_version)
     validate_target_path(
         target_path,
         paths,
@@ -894,6 +928,15 @@ def prepare_restore(
 
     config_same = target_snapshot.exists and target_snapshot.data == backup_bytes
     current_state_bytes = state_snapshot.data if state_snapshot.exists else None
+    if (
+        recovery_check.status != "none"
+        and _state_problem(state_snapshot, target_path) is not None
+        and not (state_present is None and config_same)
+    ):
+        raise StateError(
+            "Current ownership state cannot be safely overwritten; refusing to restore. "
+            f"{_restore_guidance(restorable_available=False, state_blocked=True)}"
+        )
     if state_present is True:
         state_same = (
             state_bytes is not None and state_snapshot.exists and current_state_bytes == state_bytes
@@ -1059,9 +1102,7 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
     target_path = Path(prepared.target)
     settings = prepared._settings
     paths = prepared._paths
-    settings_path: Path | None = Path(prepared.settings_version.normalized_path)
-    if prepared.settings_version.normalized_path.startswith("<"):
-        settings_path = None
+    settings_path = _effective_settings_path(None, prepared.settings_version)
     validate_target_path(
         target_path,
         paths,
@@ -1175,7 +1216,7 @@ def apply_restore(prepared: PreparedRestore, *, confirmed_id: str) -> CommitResu
                 defer_prune=True,
                 backup_state_only=True,
                 lock_timeout=settings.lock_timeout_seconds,
-                settings_path=Path(prepared.settings_version.normalized_path),
+                settings_path=settings_path,
                 settings_version=prepared.settings_version,
             )
             if result.status == "applied" and result.backup_name is not None:
@@ -1418,6 +1459,7 @@ def commit_pair(
     verified.
     """
     target_path = Path(target)
+    settings_path = _effective_settings_path(settings_path, settings_version)
     validate_target_path(
         target_path,
         paths,

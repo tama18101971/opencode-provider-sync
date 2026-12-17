@@ -679,6 +679,73 @@ def test_f21_auto_id_case_variants_are_rejected(
     assert loaded.models == {}
 
 
+@pytest.mark.parametrize(
+    ("provider_name", "tag"),
+    [("auto", "openrouter"), ("Auto", "OpenRouter")],
+)
+@pytest.mark.parametrize("reasoning", [False, True])
+def test_b1_composite_auto_label_is_rejected_case_insensitively(
+    tmp_path: Path, provider_name: str, tag: str, reasoning: bool
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    variant_id = f"Provider: {provider_name} ({tag})" + (" | High" if reasoning else "")
+    spec: dict = {
+        "id": variant_id,
+        "body": {"provider": {"only": [tag], "allow_fallbacks": False}},
+    }
+    if reasoning:
+        spec["settings"] = {"reasoning": {"effort": "high"}}
+    payload = _single_variant_payload(
+        target,
+        variant_id=variant_id,
+        tag=tag,
+        provider_name=provider_name,
+        spec=spec,
+    )
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    assert validate_state_bytes(data, target=target) is not None
+    assert validate_backup_state_bytes(data, target=target) is not None
+    loaded, warnings = StateStore(paths, target).load_bytes(data, exists=True)
+    assert warnings
+    assert loaded.models == {}
+
+
+@pytest.mark.parametrize("reasoning", [False, True])
+def test_b1_generated_auto_composite_conflict_suffix_is_accepted(
+    tmp_path: Path, reasoning: bool
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    paths = AppPaths.resolve(
+        env={"OPENCODE_PROVIDER_SYNC_HOME": str(tmp_path / "app")}, platform="win32"
+    )
+    endpoints = make_endpoints(
+        "a/b",
+        make_endpoint("openrouter", "auto"),
+        make_endpoint("openrouter-other", "auto"),
+    )
+    settings = (
+        replace(Settings(), reasoning=ReasoningSettings(mode="fixed", default_effort="high"))
+        if reasoning
+        else Settings()
+    )
+    specs = build_variant_specs(endpoints, settings)
+    ids = {spec.id for spec in specs}
+    expected_pinned = "Provider: auto (openrouter) 2" + (" | High" if reasoning else "")
+    expected_auto = "Provider: Auto (OpenRouter)" + (" | High" if reasoning else "")
+    assert expected_pinned in ids
+    assert expected_auto in ids
+    payload = _state_payload_from_specs(target, specs)
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    assert validate_state_bytes(data, target=target) is None
+    assert validate_backup_state_bytes(data, target=target) is None
+    loaded, warnings = StateStore(paths, target).load_bytes(data, exists=True)
+    assert warnings == []
+    assert set(loaded.models["a/b"].variants) == ids
+
+
 def test_f21_generator_output_for_auto_like_names_is_accepted(tmp_path: Path) -> None:
     target = tmp_path / "opencode.jsonc"
     paths = AppPaths.resolve(

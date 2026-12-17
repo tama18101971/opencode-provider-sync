@@ -20,9 +20,12 @@ from conftest import (
 from opencode_provider_sync.api import normalize_endpoints_payload
 from opencode_provider_sync.backup import BackupManager
 from opencode_provider_sync.config import ConfigDocument
+from opencode_provider_sync.logging_utils import scheduled_log_path
 from opencode_provider_sync.paths import AppPaths
 from opencode_provider_sync.providers import ModelReasoning
+from opencode_provider_sync.recovery import recovery_marker_path
 from opencode_provider_sync.scheduler import ScheduleResult
+from opencode_provider_sync.settings import Settings
 from opencode_provider_sync.state import StateStore
 
 MODEL = "deepseek/test-model"
@@ -726,6 +729,88 @@ def test_d2_cli_rejects_untrusted_manual_pin_and_preserves_pair(
     assert target.read_bytes() == config_before
     assert store.path.read_bytes() == state_bytes
     assert _variants(target) == [manual]
+
+
+def test_b3_untrusted_state_error_does_not_reveal_manual_variant_id(
+    env: IsolatedEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = env.project / "opencode.jsonc"
+    marker_id = "Provider: Quince90fa399589"
+    manual = {
+        "id": marker_id,
+        "body": {"provider": {"only": ["mine/pin"], "allow_fallbacks": False}},
+    }
+    _write(
+        target,
+        "{\n"
+        '  "providers": {"openrouter": {"models": {\n'
+        f'    "{MODEL}": {{"variants": [{json.dumps(manual)}]}}\n'
+        "  }}}\n"
+        "}\n",
+    )
+    store = StateStore(env.paths, target)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": 1,
+        "target": str(target),
+        "tool_version": "0.2.0",
+        "models": {
+            MODEL: {
+                "api_model_id": MODEL,
+                "variants": {
+                    marker_id: {
+                        "tag": "mine/pin",
+                        "provider_name": "Mine",
+                        "spec": manual,
+                    }
+                },
+            }
+        },
+    }
+    state_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    store.path.write_bytes(state_bytes)
+    config_before = target.read_bytes()
+    fake = FakeClient({MODEL: _endpoints()})
+    _patch_fake(monkeypatch, fake)
+    options = sync.UpdateOptions(no_cache=True)
+    prepared = sync.prepare_update(
+        sync.UpdateRequest(
+            target=target,
+            target_source="test",
+            paths=env.paths,
+            settings=Settings(),
+            options=options,
+        ),
+        client=fake,
+    )
+    assert marker_id not in repr(prepared.preview)
+    assert all(marker_id not in issue.message for issue in prepared.preview.issues)
+    result = sync.apply_update(
+        prepared,
+        confirmed_id=prepared.preview.plan_id,
+        client=fake,
+    )
+    assert result.status == "failed"
+    assert result.applied is False
+    assert any(issue.code == "state_untrusted" for issue in result.issues)
+    assert all(marker_id not in issue.message for issue in result.issues)
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == state_bytes
+
+    rc = cli.main(["update", "--config", str(target), "--yes", "--no-cache", "--diff"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    combined = captured.out + captured.err
+    assert marker_id not in combined
+    assert "cannot be safely overwritten" in captured.err
+    log_text = scheduled_log_path(env.paths).read_text(encoding="utf-8")
+    assert marker_id not in log_text
+    assert target.read_bytes() == config_before
+    assert store.path.read_bytes() == state_bytes
+    assert not recovery_marker_path(env.paths, target).exists()
+    assert not env.paths.backup_dir.exists()
 
 
 def test_d5_cli_lists_only_safe_known_manifest_reasons(

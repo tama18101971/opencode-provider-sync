@@ -116,6 +116,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   show manifest `reason` only for verified tool values (`manual`, `pre-update`, `pre-restore`) and
   use neutral `unknown`/`unverified` placeholders otherwise, without changing stored copies or
   manifests; diagnostics for non-restorable copies remain intact.
+- Targeted A32.2 fixes (F4): pinned ownership labels whose full post-reasoning label equals the
+  reserved Auto label case-insensitively (including composite provider/tag forms) are rejected while
+  generator conflict suffixes remain accepted; settings paths supplied only through a real
+  `FileVersion` are validated in update planning/apply and direct `commit_pair` before GET, lock,
+  logging or writes (synthetic `<arguments>` stays pathless); untrusted ownership-state diagnostics
+  no longer quote untrusted variant ids; recovery/backup/restore guidance and preparation account
+  for an untrusted current state that restore would have to replace or remove, offering
+  `restore --list` and manual inspection instead of promising an impossible restore.
 - Backup retention (`BackupManager.prune`) can protect named copies and never removes protected
   names; `BackupManager.resolve` rejects ambiguous stems; `BackupManager.create` accepts
   `refresh_duplicate_state=False`/`prune=False` for manual creation and deferred retention while

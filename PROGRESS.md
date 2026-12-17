@@ -358,6 +358,34 @@
 - [x] Checks: targeted state/sync/update-commit/write-races plus D2 CLI regression — 111 passed;
   ruff format/check, mypy and `git diff --check` clean; no full K run, no S09, commit/push not done.
 
+### GUI 0.3.0 - Control point A · F4 targeted A32.2 blocking findings
+- [x] Reproduced all four A32.2 blocking scenarios before changes in isolated tests: composite
+  `auto (openrouter)` / `Auto (OpenRouter)` pin labels with and without reasoning passed both state
+  validators and an update replaced the manual variant; version-only settings paths at `last_target`
+  and target lock passed `prepare_update`/`run_update`/`apply_update` and direct `commit_pair`;
+  untrusted-state errors quoted the synthetic manual variant id in issues, stderr and
+  `scheduled-update.log`; recovery guidance promised restore when a verified copy existed but the
+  current ownership state was untrusted. New regressions: 18 failed, 2 positive Auto-conflict cases
+  passed before the fix.
+- [x] `state.py`: `_pinned_label_is_valid` rejects the full pinned label (after confirmed reasoning
+  suffix removal) when it case-insensitively equals the reserved Auto label, preserving canonical
+  Auto/reasoning, generator conflict suffixes (` 2`), v0.2.0 output and `build_variant_specs`
+  compatibility; untrusted-state validation no longer quotes the untrusted variant id.
+- [x] `sync.py`/`recovery.py`: one helper derives the effective settings path from a real
+  `FileVersion.normalized_path` when no explicit `settings_path` is supplied (synthetic
+  `<arguments>` remains pathless) and applies it in `prepare_update`, `run_update`, `apply_update`,
+  `commit_pair` and restore path validation before GET, lock, logging or writes.
+- [x] `recovery.py`: recovery/backup/restore guidance and preparation now account for whether the
+  current untrusted state would have to be replaced/removed; such restores are refused at
+  preparation with `restore --list` + manual inspection guidance and no restore promise, while
+  valid-state F1 restore flows remain unchanged and damaged state/marker/copies are never modified.
+- [x] Tests: new B1-B4 regressions plus targeted/adjacent suites passed; ruff format/check, mypy and
+  `git diff --check` clean; no full K run (deferred to independent re-check), S09 not started,
+  commit/push not performed.
+- [x] Residual risk: structural forged state matching generator output remains indistinguishable;
+  path-check-to-syscall races remain in R5 scope; legacy no-marker untrusted-state deletion still
+  refuses at apply with `state_untrusted` as before.
+
 ### Stage 7 - Documentation / finalization
 - [x] `README.md` (EN), `README.ru.md` (RU), `docs/UPSTREAM_AUDIT.md`, `SECURITY.md`,
       `CHANGELOG.md`, `AGENTS.md`, `examples/config.toml`, `examples/opencode.before.jsonc`,

@@ -1529,6 +1529,65 @@ def test_d1_keep_one_restore_over_broken_config_preserves_selected_copy(
     assert reprepared.no_change is True
 
 
+def test_b4_verified_backup_with_untrusted_state_does_not_promise_restore(
+    isolated_env: IsolatedEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = isolated_env
+    target = env.project / "opencode.jsonc"
+    settings = _settings()
+    settings_version = _settings_version(env)
+    _write(target, _config("Old"))
+    _write_state(env, target, "Old")
+    backup = create_copy(target, settings, env.paths)
+    assert backup.info is not None
+    backup_bytes = backup.info.path.read_bytes()
+    backup_meta = backup.info.meta_path.read_bytes()
+    _write(target, _config("Current"))
+    state_path = StateStore(env.paths, target).path
+    corrupt_state = b"{"
+    _write(state_path, corrupt_state)
+    marker_path = _write_marker(env, target)
+    marker_bytes = marker_path.read_bytes()
+    target_bytes = target.read_bytes()
+    rows = list_copies(target, settings, env.paths)
+    assert [row.integrity for row in rows if row.info is not None] == ["ok"]
+
+    check = recovery.check_recovery(env.paths, target, cleanup=False, settings=settings)
+    assert check.status == "recovery_required"
+    assert check.message is not None
+    assert "opencode-provider-sync restore --list" in check.message
+    assert "manual inspection" in check.message
+    assert "opencode-provider-sync restore <backup-name> --yes" not in check.message
+    with pytest.raises(BackupError, match="Recovery is required") as exc:
+        create_copy(target, settings, env.paths)
+    assert "opencode-provider-sync restore --list" in str(exc.value)
+    assert "manual inspection" in str(exc.value)
+    assert "opencode-provider-sync restore <backup-name> --yes" not in str(exc.value)
+    with pytest.raises(StateError) as prep_exc:
+        prepare_restore(
+            target,
+            backup.info.name,
+            settings,
+            env.paths,
+            settings_version=settings_version,
+        )
+    assert "opencode-provider-sync restore --list" in str(prep_exc.value)
+    assert "manual inspection" in str(prep_exc.value)
+    assert "opencode-provider-sync restore <backup-name> --yes" not in str(prep_exc.value)
+
+    rc = cli.main(["restore", "--config", str(target), backup.info.name, "--yes"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "manual inspection" in captured.err
+    assert "opencode-provider-sync restore --list" in captured.err
+    assert "opencode-provider-sync restore <backup-name> --yes" not in captured.err
+    assert target.read_bytes() == target_bytes
+    assert state_path.read_bytes() == corrupt_state
+    assert marker_path.read_bytes() == marker_bytes
+    assert backup.info.path.read_bytes() == backup_bytes
+    assert backup.info.meta_path.read_bytes() == backup_meta
+
+
 def test_recovery_guidance_requires_manual_inspection_without_restorable_backup(
     isolated_env: IsolatedEnv,
 ) -> None:

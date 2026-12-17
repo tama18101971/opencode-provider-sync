@@ -670,11 +670,11 @@ decisions and reasoning support before updating.
 - A pending recovery marker keeps normal updates blocked. Its message points to `restore --list`
   with the same `--config`/`--settings` arguments and to explicit restoration by verified backup
   name (`restore <backup-name> --config ... --yes` with the same target and settings). If no
-  restorable verified backup exists, it reports that recovery remains blocked and requires
-  manual inspection of the configuration, ownership state and recovery marker instead of
-  promising a restore. There is no separate "accept current file" CLI command and the message does
-  not suggest deleting the marker; a full automatic crash-recovery protocol is out of scope for
-  this release.
+  restorable verified backup exists, or the current ownership state is untrusted and restore would
+  have to replace or remove it, it reports that recovery remains blocked and requires manual
+  inspection of the configuration, ownership state and recovery marker instead of promising a
+  restore. There is no separate "accept current file" CLI command and the message does not suggest
+  deleting the marker; a full automatic crash-recovery protocol is out of scope for this release.
 - Backups are unencrypted byte-for-byte copies and can contain sensitive data, including API keys
   and other credentials present in the OpenCode configuration. Do not put them in Git, public
   folders or cloud sync; protect the per-user data directory and disk.
@@ -789,16 +789,19 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 - Ownership state is parsed strictly for live updates and backups; duplicate keys, relative/foreign
   targets and malformed variant specs/tag pins are rejected, and ownership requires a variant id
   and pin/settings structure that the generator can actually produce (mandatory `Provider: `
-  label, single pin equal to the tag, boolean `allow_fallbacks`, consistent reasoning/Auto shapes).
-  A manual variant is not treated as managed just because its body looks like a pin; untrusted
-  state is never overwritten. Planning uses the measured config/state snapshot bytes, and alias key
-  conflicts with a requested API model id are refused before any network request or write.
+  label, single pin equal to the tag, boolean `allow_fallbacks`, consistent reasoning/Auto shapes,
+  and no pinned label that case-insensitively equals the reserved Auto label). A manual variant is
+  not treated as managed just because its body looks like a pin; untrusted state is never
+  overwritten, and its diagnostics do not quote untrusted variant ids. Planning uses the measured
+  config/state snapshot bytes, and alias key conflicts with a requested API model id are refused
+  before any network request or write.
 - Transactional writes with lock, conflict check, verified backup, atomic replace and rollback.
-- Tool settings TOML (standard or `--settings`) and the target configuration are rejected before
-  opening conflicting logs, rotating logs, acquiring conflicting locks or changing service files
-  when either path collides (normalized/real paths, `samefile`) with the target, ownership state,
-  last-target file, target/backup lock, recovery marker, configured log or scheduled-update log and
-  its rotation slots. If saving the last-target selection fails after a confirmed update/restore,
+- Tool settings TOML (standard, `--settings`, or the real path recorded in a supplied
+  `FileVersion`) and the target configuration are rejected before opening conflicting logs,
+  rotating logs, acquiring conflicting locks or changing service files when either path collides
+  (normalized/real paths, `samefile`) with the target, ownership state, last-target file,
+  target/backup lock, recovery marker, configured log or scheduled-update log and its rotation
+  slots. If saving the last-target selection fails after a confirmed update/restore,
   the applied result and exit code stay successful and a safe warning is reported instead of hiding
   the failure.
 - `--dry-run` writes nothing (no config, backups, state, cache or log file).

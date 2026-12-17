@@ -47,6 +47,7 @@ from .providers import ModelReasoning, ProviderEndpoint, sort_value_unavailable_
 from .recovery import (
     CommitResult,
     RecoveryRequiredError,
+    _effective_settings_path,
     check_recovery,
     commit_pair,
 )
@@ -1849,8 +1850,9 @@ def _verify_prepared_unchanged(prepared: PreparedUpdate) -> None:
         raise PlanChanged(
             f"Configuration {request.target} was modified during the update; aborting without writing"
         )
-    if request.settings_path is not None:
-        if _version_for_path(Path(request.settings_path)) != prepared._settings_version:
+    settings_path = _effective_settings_path(request.settings_path, prepared._settings_version)
+    if settings_path is not None:
+        if _version_for_path(settings_path) != prepared._settings_version:
             raise PlanChanged("Settings file changed after the update plan was prepared")
     state_path = StateStore(request.paths, request.target).path
     if _version_for_path(state_path) != prepared._state_version:
@@ -1892,11 +1894,12 @@ def _prepare_update_impl(
     _emit_progress(progress, "read", 0, 1)
 
     settings, settings_version = _resolve_update_settings(request)
+    settings_path = _effective_settings_path(request.settings_path, settings_version)
     validate_target_path(
         target,
         paths,
         settings=settings,
-        settings_path=request.settings_path,
+        settings_path=settings_path,
     )
     target_snapshot = take_snapshot(target)
     target_version = FileVersion.from_snapshot(target, target_snapshot)
@@ -2041,7 +2044,7 @@ def _prepare_update_impl(
             state=state_version,
         )
         fingerprint_payload = {
-            "paths": _fingerprint_paths(paths, target, request.settings_path, settings),
+            "paths": _fingerprint_paths(paths, target, settings_path, settings),
             "versions": _versions_payload(versions),
             "options": _options_payload(options),
             "allow_stale": allow_stale,
@@ -2075,10 +2078,7 @@ def _prepare_update_impl(
         _emit_progress(progress, "check", 0, 1)
         if _version_for_path(target) != target_version:
             raise PlanChanged("Configuration changed while the update plan was being prepared")
-        if (
-            request.settings_path is not None
-            and _version_for_path(Path(request.settings_path)) != settings_version
-        ):
+        if settings_path is not None and _version_for_path(settings_path) != settings_version:
             raise PlanChanged("Settings file changed while the update plan was being prepared")
         if _version_for_path(store.path) != state_version:
             raise PlanChanged("Ownership state changed while the update plan was being prepared")
@@ -2375,7 +2375,7 @@ def _prepare_update_impl(
     model_entries.sort(key=lambda item: str(item["key"]))
 
     fingerprint_payload = {
-        "paths": _fingerprint_paths(paths, target, request.settings_path, settings),
+        "paths": _fingerprint_paths(paths, target, settings_path, settings),
         "versions": _versions_payload(versions),
         "options": _options_payload(options),
         "allow_stale": allow_stale,
@@ -2422,10 +2422,7 @@ def _prepare_update_impl(
     _emit_progress(progress, "check", 0, 1)
     if _version_for_path(target) != target_version:
         raise PlanChanged("Configuration changed while the update plan was being prepared")
-    if (
-        request.settings_path is not None
-        and _version_for_path(Path(request.settings_path)) != settings_version
-    ):
+    if settings_path is not None and _version_for_path(settings_path) != settings_version:
         raise PlanChanged("Settings file changed while the update plan was being prepared")
     if _version_for_path(store.path) != state_version:
         raise PlanChanged("Ownership state changed while the update plan was being prepared")
@@ -2529,7 +2526,7 @@ def run_update(
         Path(target).expanduser().absolute(),
         paths,
         settings=resolved_settings,
-        settings_path=settings_path,
+        settings_path=_effective_settings_path(settings_path, resolved_version),
     )
 
     def acquire_and_run() -> UpdateResult:
@@ -2809,7 +2806,9 @@ def _commit_prepared_update(
         manager=manager,
         reason=reason,
         lock_timeout=settings.lock_timeout_seconds,
-        settings_path=prepared._request.settings_path,
+        settings_path=_effective_settings_path(
+            prepared._request.settings_path, prepared._settings_version
+        ),
         settings_version=prepared._settings_version,
         settings=settings,
     )
@@ -2909,7 +2908,7 @@ def apply_update(
         target,
         request.paths,
         settings=settings,
-        settings_path=request.settings_path,
+        settings_path=_effective_settings_path(request.settings_path, candidate._settings_version),
     )
     commit: CommitResult | None = None
     try:
