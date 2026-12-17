@@ -6,10 +6,33 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
+from .logging_utils import safe_display_text
 from .settings import CostSettings, Filters
 
 _PRICE_SCALE = Decimal(1_000_000)
 _UNKNOWN_LAST = Decimal("Infinity")
+
+_QUANTIZATION_BITS: dict[str, int] = {
+    "fp32": 32,
+    "fp16": 16,
+    "bf16": 16,
+    "fp8": 8,
+    "mxfp8": 8,
+    "int8": 8,
+    "q8": 8,
+    "fp6": 6,
+    "int6": 6,
+    "q6": 6,
+    "fp4": 4,
+    "mxfp4": 4,
+    "nvfp4": 4,
+    "int4": 4,
+    "q4": 4,
+    "int3": 3,
+    "q3": 3,
+    "int2": 2,
+    "q2": 2,
+}
 
 SUPPORT_SUPPORTED = "supported"
 SUPPORT_UNSUPPORTED = "unsupported"
@@ -205,6 +228,35 @@ def format_usd(value: Decimal | None) -> str:
     return text
 
 
+def quantization_bits(raw: str | None) -> int | None:
+    """Return the whitelisted bit width for a quantization label, or ``None``.
+
+    Only a full match after ``strip().casefold()`` is recognized. No digits,
+    provider names, tags or model names are inspected.
+    """
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().casefold()
+    if not key:
+        return None
+    return _QUANTIZATION_BITS.get(key)
+
+
+@dataclass(frozen=True)
+class FilterReason:
+    """Structured exclusion reason: stable code, safe message and parameters."""
+
+    code: str
+    message: str
+    params: tuple[tuple[str, str], ...] = ()
+
+
+def _display_quantization_raw(raw: str | None) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return "missing"
+    return repr(safe_display_text(raw, max_length=120))
+
+
 def provider_matches(endpoint: ProviderEndpoint, pattern: str) -> bool:
     """Match a provider filter pattern against provider name or endpoint tag slug.
 
@@ -220,6 +272,144 @@ def provider_matches(endpoint: ProviderEndpoint, pattern: str) -> bool:
     return needle == base_slug
 
 
+def endpoint_exclusion_diagnostics(
+    endpoint: ProviderEndpoint,
+    filters: Filters,
+    *,
+    exclude_providers: Sequence[str] = (),
+) -> list[FilterReason]:
+    """Return structured reasons an endpoint is rejected by the filters."""
+    excluded = [p for p in exclude_providers if p.strip()]
+    required_params = {p.casefold() for p in filters.require_parameters}
+    allowed_quants = {q.casefold() for q in filters.quantizations}
+    reasons: list[FilterReason] = []
+    if not filters.include_unavailable and not endpoint.available:
+        reasons.append(
+            FilterReason(
+                "unavailable",
+                f"unavailable (status={endpoint.status})",
+                (("status", str(endpoint.status)),),
+            )
+        )
+    for pattern in excluded:
+        if provider_matches(endpoint, pattern):
+            reasons.append(
+                FilterReason(
+                    "excluded_provider",
+                    f"excluded by exclude_providers pattern {pattern!r}",
+                    (("pattern", pattern),),
+                )
+            )
+            break
+    if filters.include_providers and not any(
+        provider_matches(endpoint, pattern) for pattern in filters.include_providers
+    ):
+        reasons.append(
+            FilterReason("not_included_provider", "not in filters.include_providers allow-list")
+        )
+    if filters.min_context is not None:
+        if endpoint.context_length is None:
+            reasons.append(
+                FilterReason(
+                    "min_context_unknown",
+                    f"context_length unknown (min_context={filters.min_context})",
+                    (("minimum", str(filters.min_context)),),
+                )
+            )
+        elif endpoint.context_length < filters.min_context:
+            reasons.append(
+                FilterReason(
+                    "min_context",
+                    f"context_length {endpoint.context_length} < min_context {filters.min_context}",
+                    (
+                        ("actual", str(endpoint.context_length)),
+                        ("minimum", str(filters.min_context)),
+                    ),
+                )
+            )
+    if filters.max_input_price_per_million is not None:
+        million_price = price_per_million(endpoint.input_price)
+        if million_price is None or million_price > filters.max_input_price_per_million:
+            reasons.append(
+                FilterReason(
+                    "max_input_price",
+                    "input price "
+                    f"{format_price_per_million(endpoint.input_price)} > "
+                    f"max_input_price_per_million {filters.max_input_price_per_million}",
+                )
+            )
+    if filters.max_output_price_per_million is not None:
+        million_price = price_per_million(endpoint.output_price)
+        if million_price is None or million_price > filters.max_output_price_per_million:
+            reasons.append(
+                FilterReason(
+                    "max_output_price",
+                    "output price "
+                    f"{format_price_per_million(endpoint.output_price)} > "
+                    f"max_output_price_per_million {filters.max_output_price_per_million}",
+                )
+            )
+    if filters.require_tools and not endpoint.supports_tools:
+        reasons.append(FilterReason("require_tools", "does not support tools (require_tools=true)"))
+    if filters.require_reasoning and not endpoint.supports_reasoning:
+        reasons.append(
+            FilterReason(
+                "require_reasoning",
+                "does not support reasoning (require_reasoning=true)",
+            )
+        )
+    if required_params:
+        params = {p.casefold() for p in endpoint.supported_parameters}
+        missing = sorted(required_params - params)
+        if missing:
+            reasons.append(
+                FilterReason(
+                    "required_parameters",
+                    f"missing required parameter(s): {', '.join(missing)}",
+                )
+            )
+    minimum = filters.min_quantization_bits
+    min_active = minimum > 0
+    if allowed_quants:
+        raw_for_exact = endpoint.quantization if isinstance(endpoint.quantization, str) else None
+        quant = (raw_for_exact or "unknown").casefold()
+        if quant not in allowed_quants:
+            message = f"quantization {quant!r} not in allowed list"
+            if min_active:
+                message += " (quant_exact)"
+            reasons.append(
+                FilterReason(
+                    "quant_exact",
+                    message,
+                    (("quantization", quant),),
+                )
+            )
+    if min_active:
+        raw_display = _display_quantization_raw(endpoint.quantization)
+        bits = quantization_bits(endpoint.quantization)
+        if bits is None:
+            if not filters.allow_unknown_quantization:
+                code = f"quant_unknown(minimum={minimum})"
+                reasons.append(
+                    FilterReason(
+                        code,
+                        f"{code}: quantization {raw_display} is unknown "
+                        f"for min_quantization_bits={minimum}",
+                        (("minimum", str(minimum)),),
+                    )
+                )
+        elif bits < minimum:
+            code = f"quant_low(actual={bits},minimum={minimum})"
+            reasons.append(
+                FilterReason(
+                    code,
+                    f"{code}: quantization {raw_display} is below min_quantization_bits={minimum}",
+                    (("actual", str(bits)), ("minimum", str(minimum))),
+                )
+            )
+    return reasons
+
+
 def endpoint_exclusion_reasons(
     endpoint: ProviderEndpoint,
     filters: Filters,
@@ -227,57 +417,12 @@ def endpoint_exclusion_reasons(
     exclude_providers: Sequence[str] = (),
 ) -> list[str]:
     """Return human-readable reasons an endpoint is rejected by the filters."""
-    excluded = [p for p in exclude_providers if p.strip()]
-    required_params = {p.casefold() for p in filters.require_parameters}
-    allowed_quants = {q.casefold() for q in filters.quantizations}
-    reasons: list[str] = []
-    if not filters.include_unavailable and not endpoint.available:
-        reasons.append(f"unavailable (status={endpoint.status})")
-    for pattern in excluded:
-        if provider_matches(endpoint, pattern):
-            reasons.append(f"excluded by exclude_providers pattern {pattern!r}")
-            break
-    if filters.include_providers and not any(
-        provider_matches(endpoint, pattern) for pattern in filters.include_providers
-    ):
-        reasons.append("not in filters.include_providers allow-list")
-    if filters.min_context is not None:
-        if endpoint.context_length is None:
-            reasons.append(f"context_length unknown (min_context={filters.min_context})")
-        elif endpoint.context_length < filters.min_context:
-            reasons.append(
-                f"context_length {endpoint.context_length} < min_context {filters.min_context}"
-            )
-    if filters.max_input_price_per_million is not None:
-        million_price = price_per_million(endpoint.input_price)
-        if million_price is None or million_price > filters.max_input_price_per_million:
-            reasons.append(
-                "input price "
-                f"{format_price_per_million(endpoint.input_price)} > "
-                f"max_input_price_per_million {filters.max_input_price_per_million}"
-            )
-    if filters.max_output_price_per_million is not None:
-        million_price = price_per_million(endpoint.output_price)
-        if million_price is None or million_price > filters.max_output_price_per_million:
-            reasons.append(
-                "output price "
-                f"{format_price_per_million(endpoint.output_price)} > "
-                f"max_output_price_per_million {filters.max_output_price_per_million}"
-            )
-    if filters.require_tools and not endpoint.supports_tools:
-        reasons.append("does not support tools (require_tools=true)")
-    if filters.require_reasoning and not endpoint.supports_reasoning:
-        reasons.append("does not support reasoning (require_reasoning=true)")
-    if required_params:
-        params = {p.casefold() for p in endpoint.supported_parameters}
-        missing = sorted(required_params - params)
-        if missing:
-            reasons.append(f"missing required parameter(s): {', '.join(missing)}")
-    if allowed_quants:
-        quant = (endpoint.quantization or "unknown").casefold()
-        if quant not in allowed_quants:
-            reasons.append(f"quantization {quant!r} not in allowed list")
-    return reasons
+    return [
+        reason.message
+        for reason in endpoint_exclusion_diagnostics(
+            endpoint, filters, exclude_providers=exclude_providers
+        )
+    ]
 
 
 def filter_endpoints(

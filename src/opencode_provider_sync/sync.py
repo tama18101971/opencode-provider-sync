@@ -80,6 +80,8 @@ class UpdateOptions:
     exclude_providers: list[str] = field(default_factory=list)
     add_missing: bool = False
     sort: str | None = None
+    min_quantization_bits: int | None = None
+    allow_unknown_quantization: bool | None = None
     explain: bool = False
     refresh: bool = False
 
@@ -628,7 +630,9 @@ def _relevant_metadata_issues(
         elif field == "context_length":
             is_relevant = settings.filters.min_context is not None
         elif field == "quantization":
-            is_relevant = bool(settings.filters.quantizations)
+            is_relevant = (
+                bool(settings.filters.quantizations) or settings.filters.min_quantization_bits > 0
+            )
         elif field == "status":
             is_relevant = not settings.filters.include_unavailable
         elif field == "discount":
@@ -1286,6 +1290,8 @@ def _options_payload(options: UpdateOptions) -> dict[str, Any]:
         "exclude_providers": list(options.exclude_providers),
         "add_missing": bool(options.add_missing),
         "sort": options.sort,
+        "min_quantization_bits": options.min_quantization_bits,
+        "allow_unknown_quantization": options.allow_unknown_quantization,
         "refresh": bool(options.refresh),
     }
 
@@ -1976,6 +1982,8 @@ def _prepare_update_impl(
     run_overrides = services.RunOverrides(
         sort=options.sort,
         exclude_providers=tuple(options.exclude_providers),
+        min_quantization_bits=options.min_quantization_bits,
+        allow_unknown_quantization=options.allow_unknown_quantization,
     )
     for model_key, api_id in selected.items():
         effective = services.effective_settings(settings, model_key, api_id, run_overrides)

@@ -34,6 +34,8 @@ class Filters:
     require_reasoning: bool = False
     require_parameters: list[str] = field(default_factory=list)
     quantizations: list[str] = field(default_factory=list)
+    min_quantization_bits: int = 0
+    allow_unknown_quantization: bool = False
     include_unavailable: bool = False
     include_providers: list[str] = field(default_factory=list)
 
@@ -105,6 +107,8 @@ class FiltersOverride:
     require_reasoning: bool | None = None
     require_parameters: list[str] | None = None
     quantizations: list[str] | None = None
+    min_quantization_bits: int | None = None
+    allow_unknown_quantization: bool | None = None
     include_unavailable: bool | None = None
     include_providers: list[str] | None = None
 
@@ -209,6 +213,12 @@ class Settings:
                 quantizations=list(self.filters.quantizations)
                 if f.quantizations is None
                 else list(f.quantizations),
+                min_quantization_bits=self.filters.min_quantization_bits
+                if f.min_quantization_bits is None
+                else f.min_quantization_bits,
+                allow_unknown_quantization=self.filters.allow_unknown_quantization
+                if f.allow_unknown_quantization is None
+                else f.allow_unknown_quantization,
                 include_unavailable=self.filters.include_unavailable
                 if f.include_unavailable is None
                 else f.include_unavailable,
@@ -522,6 +532,8 @@ def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOver
             "require_reasoning",
             "require_parameters",
             "quantizations",
+            "min_quantization_bits",
+            "allow_unknown_quantization",
             "include_unavailable",
             "include_providers",
         },
@@ -569,6 +581,23 @@ def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOver
         quantizations=(
             _expect_str_list(data["quantizations"], f"{prefix}.quantizations")
             if "quantizations" in data
+            else None
+        ),
+        min_quantization_bits=(
+            _expect_int(
+                data["min_quantization_bits"],
+                f"{prefix}.min_quantization_bits",
+                minimum=0,
+            )
+            if "min_quantization_bits" in data
+            else None
+        ),
+        allow_unknown_quantization=(
+            _expect_bool(
+                data["allow_unknown_quantization"],
+                f"{prefix}.allow_unknown_quantization",
+            )
+            if "allow_unknown_quantization" in data
             else None
         ),
         include_unavailable=(
@@ -811,6 +840,8 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
             "require_reasoning",
             "require_parameters",
             "quantizations",
+            "min_quantization_bits",
+            "allow_unknown_quantization",
             "include_unavailable",
             "include_providers",
         },
@@ -844,6 +875,15 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
             f.get("require_parameters", []), "filters.require_parameters"
         ),
         quantizations=_expect_str_list(f.get("quantizations", []), "filters.quantizations"),
+        min_quantization_bits=_expect_int(
+            f.get("min_quantization_bits", 0),
+            "filters.min_quantization_bits",
+            minimum=0,
+        ),
+        allow_unknown_quantization=_expect_bool(
+            f.get("allow_unknown_quantization", False),
+            "filters.allow_unknown_quantization",
+        ),
         include_unavailable=_expect_bool(
             f.get("include_unavailable", False), "filters.include_unavailable"
         ),

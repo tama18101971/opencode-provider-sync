@@ -65,7 +65,14 @@ require_reasoning = false
 # Endpoint must support all listed parameters (e.g. ["tools", "response_format"]).
 require_parameters = []
 # Allowed quantization values, e.g. ["fp8", "fp16", "bf16"]. Empty = any.
+# Exact case-insensitive comparison of the API value (no strip, as before).
 quantizations = []
+# Minimum quantization bit width (0 = disabled). Only exact whitelisted labels
+# are recognized: fp32; fp16/bf16; fp8/mxfp8/int8/q8; fp6/int6/q6;
+# fp4/mxfp4/nvfp4/int4/q4; int3/q3; int2/q2. Any integer >= 0 is accepted.
+min_quantization_bits = 0
+# When min_quantization_bits > 0, unknown/mixed formats are excluded unless true.
+allow_unknown_quantization = false
 # By default endpoints with API status != 0 are skipped. Set true to include them.
 include_unavailable = false
 # Optional provider allow-list (names or endpoint tag/base slugs). Empty = all.
@@ -168,6 +175,8 @@ task_name = "OpenCodeProviderSync"
 # require_tools = true
 # require_reasoning = true
 # include_providers = []
+# min_quantization_bits = 8
+# allow_unknown_quantization = false
 #
 # [model_overrides."deepseek/deepseek-v4.1-flash-1214".cost]
 # input_tokens = 50000

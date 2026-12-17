@@ -61,6 +61,8 @@ COMMON_DEFAULTS: dict[str, Any] = {
     "settings": None,
     "sort": None,
     "exclude_provider": [],
+    "min_quantization_bits": None,
+    "allow_unknown_quantization": None,
     "dry_run": False,
     "diff": False,
     "allow_stale_cache": False,

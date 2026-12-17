@@ -68,6 +68,33 @@ _LOGGER = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 # Argument parser
 # --------------------------------------------------------------------------- #
+def _parse_min_quantization_bits(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from None
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return parsed
+
+
+def _add_quantization_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
+    default = argparse.SUPPRESS if suppress else None
+    parser.add_argument(
+        "--min-quantization-bits",
+        type=_parse_min_quantization_bits,
+        default=default,
+        metavar="N",
+        help="Minimum quantization bit width (0 disables; unknown formats are excluded unless allowed)",
+    )
+    parser.add_argument(
+        "--allow-unknown-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=default,
+        help="Allow unknown/mixed quantization formats when a minimum bit width is set",
+    )
+
+
 def _add_common(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
     def default(value: Any) -> Any:
         return argparse.SUPPRESS if suppress else value
@@ -147,6 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     _add_common(parser, suppress=False)
+    _add_quantization_flags(parser, suppress=False)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p_discover = sub.add_parser("discover", help="Discover OpenCode configuration files and target")
@@ -171,6 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list_providers = sub.add_parser("list-providers", help="List providers/endpoints for a model")
     _add_common(p_list_providers, suppress=True)
+    _add_quantization_flags(p_list_providers, suppress=True)
     p_list_providers.add_argument(
         "--model",
         action="append",
@@ -194,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_update = sub.add_parser("update", help="Update managed provider variants in OpenCode config")
     _add_common(p_update, suppress=True)
+    _add_quantization_flags(p_update, suppress=True)
     p_update.add_argument(
         "--model",
         action="append",
@@ -728,6 +758,8 @@ def cmd_list_providers(args: argparse.Namespace) -> int:
                 services.RunOverrides(
                     sort=args.sort,
                     exclude_providers=tuple(getattr(args, "exclude_provider", []) or []),
+                    min_quantization_bits=getattr(args, "min_quantization_bits", None),
+                    allow_unknown_quantization=getattr(args, "allow_unknown_quantization", None),
                 ),
             )
         except ToolError as exc:
@@ -1039,6 +1071,8 @@ def cmd_update(args: argparse.Namespace) -> int:
             exclude_providers=list(args.exclude_provider or []),
             add_missing=bool(args.add_missing),
             sort=args.sort,
+            min_quantization_bits=getattr(args, "min_quantization_bits", None),
+            allow_unknown_quantization=getattr(args, "allow_unknown_quantization", None),
             explain=bool(getattr(args, "explain", False)),
             refresh=refresh,
         )
@@ -1521,6 +1555,14 @@ def cmd_uninstall_schedule(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command not in ("update", "list-providers") and (
+        getattr(args, "min_quantization_bits", None) is not None
+        or getattr(args, "allow_unknown_quantization", None) is not None
+    ):
+        parser.error(
+            "--min-quantization-bits and --allow-unknown-quantization are only "
+            "supported by update and list-providers"
+        )
     try:
         return int(args.func(args))
     except ToolError as exc:

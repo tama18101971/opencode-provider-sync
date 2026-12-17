@@ -25,7 +25,7 @@ from .providers import (
     ModelReasoning,
     ProviderEndpoint,
     endpoint_effort_support,
-    endpoint_exclusion_reasons,
+    endpoint_exclusion_diagnostics,
     model_effort_support,
     provider_matches,
     sort_endpoints,
@@ -41,6 +41,7 @@ class EndpointDiagnostic:
     endpoint: ProviderEndpoint
     filter_ok: bool
     filter_reasons: tuple[str, ...] = ()
+    filter_codes: tuple[str, ...] = ()
     reasoning_support: dict[str, str] = field(default_factory=dict)
     kept_efforts: tuple[str, ...] = ()
     reasoning_reasons: tuple[str, ...] = ()
@@ -93,13 +94,15 @@ def plan_selection(
     favorite_warnings: list[str] = []
 
     for endpoint in endpoints:
-        filter_reasons = endpoint_exclusion_reasons(
+        filter_details = endpoint_exclusion_diagnostics(
             endpoint, settings.filters, exclude_providers=exclude_providers
         )
+        filter_reasons = [detail.message for detail in filter_details]
         diag = EndpointDiagnostic(
             endpoint=endpoint,
             filter_ok=not filter_reasons,
             filter_reasons=tuple(filter_reasons),
+            filter_codes=tuple(detail.code for detail in filter_details),
         )
         if requested:
             support: dict[str, str] = {}
@@ -264,6 +267,18 @@ def plan_selection(
     specs: list[VariantSpec] = []
     dropped_variants: list[str] = []
     warnings: list[str] = []
+    if settings.filters.min_quantization_bits > 0 and not filtered:
+        quant_excluded = any(
+            "quant_low" in reason or "quant_unknown" in reason
+            for diag in diagnostics
+            for reason in diag.filter_reasons
+        )
+        if quant_excluded or settings.filters.min_quantization_bits > 32:
+            warnings.append(
+                f"Model {model_key}: filters.min_quantization_bits="
+                f"{settings.filters.min_quantization_bits} leaves no eligible endpoints "
+                "(empty result)"
+            )
     if mode != "disabled" and requested:
         excluded_reasoning = [
             d.endpoint.tag for d in diagnostics if d.filter_ok and not d.kept_efforts

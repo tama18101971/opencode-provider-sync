@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S08 and control-point A tasks R1–R6 completed per
+- GUI 0.3.0 implementation in progress: S01–S09 and control-point A tasks R1–R6 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -14,9 +14,12 @@
   token pricing, read-only update plan preparation with fingerprints/decisions/issues,
   protected pair commit with crash-recovery marker, backup verification and GUI `apply_update`,
   manual backup/restore services with manifest/version checks, deferred retention, safe
-  diff previews, legacy-state handling and confirmed recovery completion, and verified
+  diff previews, legacy-state handling and confirmed recovery completion, verified
   snapshot-bound backups with safe pair restore, separate state deduplication, guarded cleanup
-  and explicit legacy ownership reset; F1 (A32 D1/D6) keeps the last restorable copy under
+  and explicit legacy ownership reset, and quantization bit-width filters with TOML global/model
+  overrides and CLI flags in core plus `update`/`list-providers`, safe exclusion diagnostics,
+  old-cache/TOML compatibility and V2 protection when quantization metadata is missing; F1
+  (A32 D1/D6) keeps the last restorable copy under
   `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable;
   F2 (A32 D2/D4/D5) rejects impossible manual ownership, hides unverified preview ids and manifest
   reasons; F3 (A32 D3/D7) protects the settings TOML path from service-file collisions and reports

@@ -215,8 +215,19 @@ def effective_settings(
         updates["exclude_providers"] = list(base.exclude_providers) + list(
             overrides.exclude_providers
         )
-    # min_quantization_bits, allow_unknown_quantization and exact endpoint tag
-    # lists are added to Filters by S09/S10; keep the DTO fields ready meanwhile.
+    filters = base.filters
+    filters_changed = False
+    if overrides.min_quantization_bits is not None:
+        filters = replace(filters, min_quantization_bits=overrides.min_quantization_bits)
+        filters_changed = True
+    if overrides.allow_unknown_quantization is not None:
+        filters = replace(
+            filters,
+            allow_unknown_quantization=overrides.allow_unknown_quantization,
+        )
+        filters_changed = True
+    if filters_changed:
+        updates["filters"] = filters
     if not updates:
         return base
     return replace(base, **updates)

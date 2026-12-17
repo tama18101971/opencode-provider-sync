@@ -8,6 +8,24 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Quantization bit-width filters in the shared core and CLI (S09): `quantization_bits(raw)`
+  recognizes only exact whitelisted labels after trim/casefold (`fp32`; `fp16`/`bf16`;
+  `fp8`/`mxfp8`/`int8`/`q8`; `fp6`/`int6`/`q6`; `fp4`/`mxfp4`/`nvfp4`/`int4`/`q4`;
+  `int3`/`q3`; `int2`/`q2`), with no guessing from digits, tags, names or versions and mixed
+  formats left unknown. `filters.min_quantization_bits` (default 0, any integer >= 0) and
+  `filters.allow_unknown_quantization` (default false) work globally and in per-model overrides;
+  explicit `0`/`false` cancel inherited values. Exact `filters.quantizations` matching is unchanged
+  and independent, both exclusion reasons accumulate, known low formats are never rescued by
+  allowing unknown, and unknown/mixed formats are excluded only while a positive minimum is active.
+  CLI `--min-quantization-bits N`, `--allow-unknown-quantization` and
+  `--no-allow-unknown-quantization` are accepted by `update` and `list-providers` (root or after
+  the subcommand, CLI overriding TOML global and per-model overrides) and explicitly rejected by
+  other commands. Exclusion diagnostics include safe `quant_exact`, `quant_low(actual,minimum)`
+  and `quant_unknown(minimum)` codes in the core DTO, `--explain`, JSON
+  `excluded_providers.reasons` and the provider list, preserving raw values; missing quantization
+  metadata remains protected by V2 when a minimum bit width is active, old cache/TOML behavior is
+  preserved, and local filters do not change Auto routing semantics. `examples/config.toml` and
+  READMEs document the new fields and flags.
 - Manual backup and restore services (`recovery.py`): `list_copies`/`CopyRow` with per-copy
   integrity, ownership-state presence and safe issues (foreign shared-directory manifests stay
   hidden; unreadable manifests yield only a depersonalized warning), `create_copy`/`CopyResult`

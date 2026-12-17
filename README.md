@@ -169,6 +169,9 @@ current OpenRouter metadata; cannot be combined with `--offline`); both `list-pr
 `update` support `--explain` for detailed endpoint decision diagnostics without cluttering the
 default output. `list-providers --cache-prices` adds cache read/write tariffs (including a
 separate 1-hour write column when published) to the table and extended provider JSON fields.
+`update` and `list-providers` also accept `--min-quantization-bits N` (0 disables the minimum) and
+`--allow-unknown-quantization` / `--no-allow-unknown-quantization`. Explicit CLI values override
+TOML global settings and per-model overrides; these flags are rejected by other commands.
 
 ### Examples
 
@@ -302,6 +305,8 @@ require_tools = false
 require_reasoning = false
 require_parameters = []
 quantizations = []
+min_quantization_bits = 0        # 0 = disabled; exact whitelisted labels only
+allow_unknown_quantization = false
 include_unavailable = false
 include_providers = []
 
@@ -371,7 +376,17 @@ All filtering uses only fields returned by the public OpenRouter API; nothing is
   `include_reasoning` / `reasoning_effort`);
 - context length (`context_length`);
 - required supported parameters (`require_parameters`);
-- quantization (`quantizations`, e.g. `fp8`, `fp16`, `int4`; `unknown` is the API's own value);
+- quantization: exact `quantizations` (e.g. `fp8`, `fp16`, `int4`; `unknown` is the API's own
+  value) and independent minimum bit width `min_quantization_bits` (0 = disabled). Only exact
+  whitelisted labels are recognized after trimming and case folding: `fp32`; `fp16`/`bf16`;
+  `fp8`/`mxfp8`/`int8`/`q8`; `fp6`/`int6`/`q6`; `fp4`/`mxfp4`/`nvfp4`/`int4`/`q4`;
+  `int3`/`q3`; `int2`/`q2`. No bit width is guessed from digits, provider names, tags or model
+  names; mixed/unknown formats stay unknown. With `min_quantization_bits > 0`, unknown formats are
+  excluded unless `allow_unknown_quantization = true`, while known formats below the minimum stay
+  excluded. FP8 and INT8 are equal only in bit width, not quality; exact matching remains
+  unchanged. Both filters apply independently and accumulate their exclusion reasons; any
+  non-negative integer minimum is accepted (values above 32 warn about an empty result). Local
+  filters never constrain the Auto variant's OpenRouter-side routing;
 - endpoint availability: by default `status != 0` endpoints are skipped; set
   `include_unavailable = true` to include them.
 - Data-retention/ZDR policy is **not** present in the public endpoints response, so no such
@@ -522,13 +537,14 @@ favorites exceed `max_providers`, the model update fails without changing config
 
 `[model_overrides."<config-key-or-api-model-id>"]` supports overriding `max_providers`,
 `max_variants`, `sort`, `include_providers` (top-level or under `.filters`),
-`exclude_providers`, `preferred_providers`, `always_include_providers`, `.filters`, `.cost`,
-`.routing` and `.reasoning`. Unspecified fields inherit global settings. Explicit lists
-**replace** the global list; an explicit empty list `[]` clears it (for example
-`exclude_providers = []` or `always_include_providers = []`). `reasoning.efforts = []` is rejected
-because matrix mode needs at least one effort. Unknown keys and wrong types are rejected when
-settings are loaded. If both the config key and API model id map to conflicting override entries,
-an error is reported.
+`exclude_providers`, `preferred_providers`, `always_include_providers`, `.filters` (including
+`min_quantization_bits = 0` and `allow_unknown_quantization = false`, which explicitly cancel
+inherited limits), `.cost`, `.routing` and `.reasoning`. Unspecified fields inherit global
+settings. Explicit lists **replace** the global list; an explicit empty list `[]` clears it (for
+example `exclude_providers = []` or `always_include_providers = []`). `reasoning.efforts = []` is
+rejected because matrix mode needs at least one effort. Unknown keys and wrong types are rejected
+when settings are loaded. If both the config key and API model id map to conflicting override
+entries, an error is reported.
 
 ### Deterministic pipeline
 
