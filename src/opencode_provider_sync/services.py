@@ -260,6 +260,7 @@ def make_client(
     refresh: bool = False,
     logger: logging.Logger | None = None,
     client_factory: Callable[..., Any] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> OpenRouterClient:
     """Build the shared OpenRouter client with cache/offline/refresh policy."""
     if offline and refresh:
@@ -271,18 +272,16 @@ def make_client(
         logger=logger,
     )
     factory: Callable[..., Any] = client_factory or OpenRouterClient
-    return cast(
-        OpenRouterClient,
-        factory(
-            settings,
-            cache,
-            offline=offline,
-            no_cache=no_cache or not settings.cache.enabled,
-            dry_run=dry_run,
-            refresh=refresh,
-            logger=logger,
-        ),
-    )
+    kwargs: dict[str, Any] = {
+        "offline": offline,
+        "no_cache": no_cache or not settings.cache.enabled,
+        "dry_run": dry_run,
+        "refresh": refresh,
+        "logger": logger,
+    }
+    if cancelled is not None:
+        kwargs["cancelled"] = cancelled
+    return cast(OpenRouterClient, factory(settings, cache, **kwargs))
 
 
 def catalog(client: Client, *, allow_stale: bool) -> FetchResult[list[ModelInfo]]:

@@ -26,7 +26,7 @@ import pytest  # noqa: E402
 # to exclude tests/gui (or the relative --ignore path resolves after the test
 # profile changes cwd), never collect Qt tests without PySide6/pytest-qt.
 if importlib.util.find_spec("PySide6") is None or importlib.util.find_spec("pytestqt") is None:
-    collect_ignore = ["test_gui_shell.py"]
+    collect_ignore = ["test_gui_shell.py", "test_gui_jobs.py"]
 
 
 @pytest.fixture

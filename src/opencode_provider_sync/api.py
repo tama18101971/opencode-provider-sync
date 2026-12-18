@@ -18,6 +18,7 @@ import json
 import logging
 import random
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -37,6 +38,7 @@ from .errors import (
     ModelNotFoundError,
     NetworkError,
     OfflineCacheMiss,
+    OperationCancelled,
     StaleCacheError,
 )
 from .providers import ModelInfo, ModelReasoning, ProviderEndpoint
@@ -97,6 +99,27 @@ class _TimeoutNetworkError(NetworkError):
 
 class _InvalidResponseError(IncompleteResponseError):
     """Malformed response body (JSON/encoding/content type), not a structural list issue."""
+
+
+def _cancel_event_from(cancelled: Callable[[], bool] | None) -> threading.Event | None:
+    """Return the threading.Event behind a cancellation callback when available."""
+    if cancelled is None:
+        return None
+    if isinstance(cancelled, threading.Event):
+        return cancelled
+    owner = getattr(cancelled, "__self__", None)
+    if isinstance(owner, threading.Event) and getattr(cancelled, "__name__", "") == "is_set":
+        return owner
+    for candidate in (cancelled, owner):
+        if candidate is None:
+            continue
+        event = getattr(candidate, "event", None)
+        if isinstance(event, threading.Event):
+            return event
+        cancel_event = getattr(candidate, "cancel_event", None)
+        if isinstance(cancel_event, threading.Event):
+            return cancel_event
+    return None
 
 
 def failure_reason_code(error: BaseException) -> str:
@@ -916,6 +939,8 @@ class OpenRouterClient:
         now: Callable[[], float] = time.time,
         logger: logging.Logger | None = None,
         opener: Any | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         if offline and refresh:
             raise ApiError("Offline mode cannot be combined with refresh")
@@ -925,13 +950,75 @@ class OpenRouterClient:
         self.dry_run = dry_run
         self.refresh = refresh
         self._sleep = sleep
+        self._use_event_wait = sleep is time.sleep
         self._now = now
         self._log = logger or logging.getLogger(__name__)
         self._opener = opener if opener is not None else build_default_opener()
         self._cache = None if no_cache else cache
+        self._cancelled = cancelled
+        self._cancel_event = cancel_event
+
+    def _set_cancellation(
+        self,
+        cancelled: Callable[[], bool] | None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Attach an additional cancellation source without replacing an existing one."""
+        previous = self._cancelled
+
+        def combined() -> bool:
+            if previous is not None and previous():
+                return True
+            return cancelled is not None and cancelled()
+
+        self._cancelled = (
+            combined
+            if previous is not None and cancelled is not None
+            else (cancelled if cancelled is not None else previous)
+        )
+        if cancel_event is not None:
+            self._cancel_event = cancel_event
+
+    def _is_cancelled(self) -> bool:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return True
+        return bool(self._cancelled is not None and self._cancelled())
+
+    def _check_cancelled(self) -> None:
+        if self._is_cancelled():
+            raise OperationCancelled("Operation cancelled")
+
+    def _wait_retry(self, delay: float) -> None:
+        self._check_cancelled()
+        event = self._cancel_event or _cancel_event_from(self._cancelled)
+        if not self._use_event_wait:
+            # Keep custom sleep seams (tests) compatible; the cancellation flag is
+            # checked immediately before and after the injected wait.
+            self._sleep(delay)
+            self._check_cancelled()
+            return
+        if event is not None:
+            if event.wait(max(0.0, delay)):
+                raise OperationCancelled("Operation cancelled")
+            return
+        if self._cancelled is not None:
+            remaining = max(0.0, delay)
+            if remaining <= 0:
+                return
+            # Default sleep without an Event: poll so a callable cancellation flag
+            # can still interrupt a long backoff interval.
+            while remaining > 0:
+                self._check_cancelled()
+                step = min(remaining, 0.05)
+                self._sleep(step)
+                remaining -= step
+                self._check_cancelled()
+            return
+        self._sleep(delay)
 
     # ---------------------------------------------------------------- public
     def get_models(self, *, allow_stale: bool = True) -> FetchResult[list[ModelInfo]]:
+        self._check_cancelled()
         key = "models"
         entry = self._cache_lookup(key)
 
@@ -962,11 +1049,13 @@ class OpenRouterClient:
                 )
         try:
             raw = self._request_json(models_url(), max_bytes=MAX_MODELS_BYTES)
+            self._check_cancelled()
             normalized = normalize_models_payload(raw)
             loaded = _Loaded(
                 models_from_normalized(normalized),
                 metadata_issues_from_normalized(normalized),
             )
+            self._check_cancelled()
             self._cache_store(key, normalized)
             return FetchResult(
                 loaded.data,
@@ -983,6 +1072,7 @@ class OpenRouterClient:
     def get_endpoints(
         self, model_id: str, *, allow_stale: bool = False
     ) -> FetchResult[list[ProviderEndpoint]]:
+        self._check_cancelled()
         validate_model_id(model_id)
         key = f"endpoints:{model_id}"
         entry = self._cache_lookup(key)
@@ -1016,11 +1106,13 @@ class OpenRouterClient:
                 )
         try:
             raw = self._request_json(endpoints_url(model_id), max_bytes=MAX_ENDPOINTS_BYTES)
+            self._check_cancelled()
             normalized = normalize_endpoints_payload(raw, model_id)
             loaded = _Loaded(
                 endpoints_from_normalized(normalized),
                 metadata_issues_from_normalized(normalized),
             )
+            self._check_cancelled()
             self._cache_store(key, normalized)
             return FetchResult(
                 loaded.data,
@@ -1104,8 +1196,10 @@ class OpenRouterClient:
         attempts = network.retries + 1
         last_error: ApiError | None = None
         for attempt in range(attempts):
+            self._check_cancelled()
             try:
                 response = self._http_get(url, max_bytes=max_bytes)
+                self._check_cancelled()
                 try:
                     text = response.body.decode("utf-8-sig")
                     data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
@@ -1119,19 +1213,21 @@ class OpenRouterClient:
             except _RetryableHttpError as exc:
                 last_error = exc.error
                 if attempt < attempts - 1:
+                    self._check_cancelled()
                     delay = self._retry_delay(attempt, retry_after=exc.retry_after)
                     self._log.debug(
                         "OpenRouter HTTP %s; retrying in %.2fs", exc.error.status, delay
                     )
-                    self._sleep(delay)
+                    self._wait_retry(delay)
                     continue
                 raise exc.error from exc
             except NetworkError as exc:
                 last_error = exc
                 if attempt < attempts - 1:
+                    self._check_cancelled()
                     delay = self._retry_delay(attempt, retry_after=None)
                     self._log.debug("OpenRouter network error (%s); retrying in %.2fs", exc, delay)
-                    self._sleep(delay)
+                    self._wait_retry(delay)
                     continue
                 raise
         if last_error is not None:  # pragma: no cover - loop always returns or raises

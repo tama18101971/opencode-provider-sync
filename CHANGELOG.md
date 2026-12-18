@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Background GUI operations, progress and safe cancellation (S12): `gui/jobs.py` adds a
+  thread-safe `CancelToken` backed by `threading.Event`, a `JobWorker(QObject)` running inside one
+  `QThread`, and a `JobManager` allowing at most one active long operation with a single latest
+  pending request. `MainWindow.start_job(kind, generation, work)` routes progress/completed/failed/
+  finished through queued Qt signals so results and widget updates stay on the GUI thread; exactly
+  one terminal result is emitted, unexpected worker exceptions become a safe status without a
+  traceback, stale generations are ignored, and worker/QThread references are retained until both
+  finish before cleanup. The common status row now shows running/phase/completed/cancelled/failed
+  text via `tr` (both ru/en catalogues), progress bar updates and cancel availability that is
+  disabled once the irreversible `commit` phase begins. Closing a window requests cancellation only
+  for phases that allow it, defers close without blocking the event loop, drops pending work, and
+  closes after the thread finishes; a commit that already started still completes as applied. Core
+  cancellation (`api.py`, `services.py`, `sync.py`) adds checks before requests, between preparation
+  stages, per model, before each retry attempt and immediately before commit; retry backoff waits
+  interruptibly via `Event.wait` while preserving injected sleep seams; `_fetch_all_endpoints`
+  keeps `network.max_concurrency`, bounds pending futures, stops submitting after cancellation and
+  cancels unstarted futures while waiting for current I/O within existing timeouts. Cancelled
+  preparation and pre-commit work leave config/state/backups untouched; rollback and commit safety
+  guarantees are unchanged. No new dependencies; version remains 0.2.0.
 - Optional desktop GUI entry point and Qt shell (S11): separate `gui` (`PySide6`, `tomlkit`) and
   `gui-test` (`pytest-qt`) extras keep the CLI free of Qt; `pyproject.toml` declares the
   `opencode-provider-sync-gui = "opencode_provider_sync.gui_entry:main"` GUI script. The lazy

@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -496,14 +496,46 @@ def _fetch_all_endpoints(
     by_api_id: dict[str, _FetchOutcome] = {}
     total = len(unique_api_ids)
     completed = 0
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openrouter") as executor:
-        futures = [executor.submit(fetch_one, api_id) for api_id in unique_api_ids]
-        for future in futures:
-            api_id, outcome = future.result()
-            by_api_id[api_id] = outcome
-            completed += 1
-            if on_done is not None:
-                on_done(api_id, completed, total)
+    next_index = 0
+    pending: dict[Future[tuple[str, _FetchOutcome]], str] = {}
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="openrouter")
+
+    def submit_next() -> bool:
+        nonlocal next_index
+        if next_index >= total:
+            return False
+        if cancelled is not None and cancelled():
+            raise OperationCancelled("Update cancelled")
+        api_id = unique_api_ids[next_index]
+        next_index += 1
+        pending[executor.submit(fetch_one, api_id)] = api_id
+        return True
+
+    try:
+        for _ in range(workers):
+            submit_next()
+        while pending:
+            check_cancel()
+            done, _not_done = wait(list(pending), timeout=0.05, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            for future in done:
+                pending.pop(future, None)
+                api_id, outcome = future.result()
+                by_api_id[api_id] = outcome
+                completed += 1
+                if on_done is not None:
+                    on_done(api_id, completed, total)
+            check_cancel()
+            while len(pending) < workers and next_index < total:
+                submit_next()
+    except BaseException:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
     return {key: by_api_id[api_id] for key, api_id in selected.items()}
 
 
@@ -1961,6 +1993,7 @@ def _prepare_update_impl(
     _emit_progress(progress, "read", 0, 1)
 
     settings, settings_version = _resolve_update_settings(request)
+    _check_cancelled(cancelled)
     settings_path = _effective_settings_path(request.settings_path, settings_version)
     validate_target_path(
         target,
@@ -1973,6 +2006,7 @@ def _prepare_update_impl(
 
     doc = _load_doc_from_snapshot(target, target_snapshot)
     original_text = doc.text
+    _check_cancelled(cancelled)
     store = StateStore(paths, target)
     try:
         state_snapshot = take_snapshot(store.path)
@@ -1983,6 +2017,7 @@ def _prepare_update_impl(
         state_snapshot.data if state_snapshot.exists else None,
         exists=state_snapshot.exists,
     )
+    _check_cancelled(cancelled)
     _emit_progress(progress, "read", 1, 1)
 
     preview_log = _PreviewLogCollector()
@@ -1997,6 +2032,7 @@ def _prepare_update_impl(
             refresh=options.refresh,
             logger=preview_logger if not allow_cache_write else None,
             client_factory=OpenRouterClient,
+            cancelled=cancelled,
         )
     else:
         _validate_client_policy(client, settings, options)
@@ -2006,7 +2042,12 @@ def _prepare_update_impl(
             # Never write cache entries or external logs while preparing a read-only
             # plan, even if the caller passed an applying client with a connected logger.
             api_client = _prepare_read_only_client(client, preview_logger)
+        if cancelled is not None:
+            attach_cancellation = getattr(api_client, "_set_cancellation", None)
+            if callable(attach_cancellation):
+                attach_cancellation(cancelled)
 
+    _check_cancelled(cancelled)
     allow_stale = options.allow_stale_cache or settings.cache.allow_stale_updates
     selection_warnings: list[str] = []
     catalog_state: dict[str, Any] = {"attempted": False, "result": None, "error": None}
@@ -2021,6 +2062,7 @@ def _prepare_update_impl(
             except ToolError as exc:
                 catalog_state["error"] = exc
                 raise
+            _check_cancelled(cancelled)
             catalog_state["result"] = catalog_result
             _emit_progress(progress, "catalog", 1, 1)
             return cast(FetchResult[Any], catalog_result)
@@ -2037,6 +2079,7 @@ def _prepare_update_impl(
         warnings=selection_warnings,
         get_catalog=get_catalog,
     )
+    _check_cancelled(cancelled)
 
     effective_settings: dict[str, Settings] = {}
     needs_model_metadata = False
@@ -2157,6 +2200,7 @@ def _prepare_update_impl(
             raise PlanChanged("Settings file changed while the update plan was being prepared")
         if _version_for_path(store.path) != state_version:
             raise PlanChanged("Ownership state changed while the update plan was being prepared")
+        _check_cancelled(cancelled)
         _emit_progress(progress, "check", 1, 1)
         _emit_progress(progress, "done", 1, 1)
         return PreparedUpdate(
@@ -2180,6 +2224,7 @@ def _prepare_update_impl(
             _no_models_selected=True,
         )
 
+    _check_cancelled(cancelled)
     unique_api_ids = list(dict.fromkeys(selected.values()))
     endpoints_total = len(unique_api_ids)
     first_key_by_api = {api_id: key for key, api_id in selected.items()}
@@ -2202,6 +2247,7 @@ def _prepare_update_impl(
         cancelled=cancelled,
         on_done=on_endpoint_done,
     )
+    _check_cancelled(cancelled)
 
     plans: list[_ModelPlan] = []
     total_models = len(selected)
@@ -2259,6 +2305,7 @@ def _prepare_update_impl(
                 metadata_reason_code=model_metadata_reason,
                 model_metadata_issues=model_issues_by_id.get(api_id, ()),
             )
+        _check_cancelled(cancelled)
         plans.append(plan)
         _emit_progress(progress, "plan", index, total_models, model_key=model_key)
 
@@ -2267,6 +2314,7 @@ def _prepare_update_impl(
             cache_key = f"endpoints:{plan.cache_source}"
             cache_sources[cache_key] = cache_sources.get(cache_key, 0) + 1
 
+    _check_cancelled(cancelled)
     # Compute the new document in memory, one model at a time so offsets stay valid.
     work_doc = doc if doc.exists else ConfigDocument.for_new_file(target)
     expected_data = copy.deepcopy(doc.data) if doc.exists else {"$schema": SCHEMA_URL}
@@ -2275,6 +2323,7 @@ def _prepare_update_impl(
     config_changed = False
 
     for plan in plans:
+        _check_cancelled(cancelled)
         if plan.status in ("failed", "empty", "conflict"):
             if plan.model_key in state.models:
                 new_models[plan.model_key] = state.models[plan.model_key]
@@ -2317,6 +2366,7 @@ def _prepare_update_impl(
                 ),
             )
 
+    _check_cancelled(cancelled)
     processed_keys = {plan.model_key for plan in plans}
     for key, record in state.models.items():
         if key not in processed_keys:
@@ -2501,6 +2551,7 @@ def _prepare_update_impl(
         raise PlanChanged("Settings file changed while the update plan was being prepared")
     if _version_for_path(store.path) != state_version:
         raise PlanChanged("Ownership state changed while the update plan was being prepared")
+    _check_cancelled(cancelled)
     _emit_progress(progress, "check", 1, 1)
     _emit_progress(progress, "done", 1, 1)
 
@@ -2983,6 +3034,12 @@ def apply_update(
             issues=candidate.preview.issues,
             counts=candidate.preview.counts,
         )
+    if cancelled is not None and cancelled():
+        return CommitResult(
+            status="cancelled",
+            exit_code=130,
+            counts=candidate.preview.counts,
+        )
     settings = candidate._settings
     target = Path(candidate.preview.target)
     validate_target_path(
@@ -2992,6 +3049,22 @@ def apply_update(
         settings_path=_effective_settings_path(request.settings_path, candidate._settings_version),
     )
     commit: CommitResult | None = None
+    notification_issues: list[Issue] = []
+
+    def notify_commit(completed: int, stage: str) -> None:
+        if progress is None:
+            return
+        try:
+            progress(Progress(phase="commit", completed=completed, total=1))
+        except Exception as exc:
+            notification_issues.append(
+                _issue(
+                    "notification_error",
+                    "warning",
+                    f"Progress notification failed {stage}: {safe_display_text(str(exc))}",
+                )
+            )
+
     try:
         lock = FileLock(
             request.paths.lock_file_for_target(target),
@@ -3024,18 +3097,17 @@ def apply_update(
                     _error=exc,
                 )
             if cancelled is not None and cancelled():
-                raise OperationCancelled("Update cancelled")
-            _emit_progress(progress, "commit", 0, 1)
+                return CommitResult(
+                    status="cancelled",
+                    exit_code=130,
+                    counts=candidate.preview.counts,
+                )
+            # Irreversible commit phase: cancellation is forbidden from this point on.
+            notify_commit(0, "before commit")
             commit = _commit_prepared_update(
                 candidate,
                 paths=request.paths,
             )
-    except OperationCancelled:
-        return CommitResult(
-            status="cancelled",
-            exit_code=130,
-            counts=candidate.preview.counts,
-        )
     except LockError as exc:
         return CommitResult(
             status="failed",
@@ -3051,19 +3123,11 @@ def apply_update(
             issues=(_issue("commit_failed", "error", "Update commit did not produce a result"),),
             counts=preview.counts,
         )
-    try:
-        _emit_progress(progress, "commit", 1, 1)
-    except Exception as exc:
+    notify_commit(1, "after commit")
+    if notification_issues:
         commit = replace(
             commit,
-            issues=tuple(commit.issues)
-            + (
-                _issue(
-                    "notification_error",
-                    "warning",
-                    f"Progress notification failed after commit: {safe_display_text(str(exc))}",
-                ),
-            ),
+            issues=tuple(commit.issues) + tuple(notification_issues),
         )
     if commit.status == "applied" and commit.counts is not None:
         failures = int(getattr(commit.counts, "failures", 0))

@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S11 and control-point A tasks R1–R6 completed per
+- GUI 0.3.0 implementation in progress: S01–S12 and control-point A tasks R1–R6 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -23,7 +23,10 @@
   conflict/missing-tag diagnostics including empty responses, unchanged provider patterns and
   V2/user-variant guarantees, optional lazy GUI entry point with `gui`/`gui-test` extras,
   clear missing-extra diagnostics, six-page Qt shell, single Session, ru/en startup `tr`
-  catalogues and offscreen no-write/no-stderr checks; BF1 fixes (B1) merge repeated endpoint-tag
+  catalogues and offscreen no-write/no-stderr checks, one-worker QThread background jobs with
+  queued progress/completed/failed/finished signals, progress/status/cancel widgets, thread-safe
+  Event cancellation with interruptible retry backoff, bounded endpoint-fetch futures window,
+  non-cancellable commit boundary and deferred non-blocking window close; BF1 fixes (B1) merge repeated endpoint-tag
   CLI flags across root and
   subcommand positions and (B2) expose structured `min_providers_not_met` shortfall diagnostics in
   preview decisions/issues and CLI output without changing selection or V2 safety; F1
