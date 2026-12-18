@@ -1,6 +1,70 @@
 # Задания для DeepSeek V4.1 Flash · OpenCode Provider Sync 0.3.0
 
-Каждый блок — самостоятельный запрос для новой сессии OpenCode в этом репозитории. Передавать один блок целиком. Все пути относительно корня, имена модулей без каталога и gui/ относятся к src/opencode_provider_sync/. Карточка плана обязательна. Передача возможна после утверждения плана владельцем. Решения В1 и В2 утверждены, их обязательные сценарии приведены в [§8.1 плана](GUI_IMPLEMENTATION_PLAN.md#decision-tests).
+Карточки S01–S28 служат источником заданий. Статус смотри в [журнале](GUI_PROGRESS.md),
+зависимости и критерии — в [утверждённом плане](GUI_IMPLEMENTATION_PLAN.md).
+Решения В1 и В2 утверждены, обязательны [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests).
+Пути отсчитываются от корня проекта. Модули без каталога и `gui/` относятся к `src/opencode_provider_sync/`.
+
+## Передача через Skill Orchestrator
+
+Codex проверяет HEAD, Git status, staged/unstaged diff, новые файлы, [правила проекта](../AGENTS.md)
+и предыдущую приёмку. Начатый этап сначала сверяет с отчётом и файлами. После S13 предусмотрена
+ручная проверка обзора в изолированном профиле без записи. После S17, S24, S27 и S28 остановиться
+для независимых проверок C, D, E и F соответственно. При открытом P0 зависимые этапы заблокированы.
+
+Один вызов — одна карточка, один исполнитель, одна приёмка. Запускать только по явной команде.
+Пример входа для `init` после приёмки S13 и проверки модели через `check`:
+
+```json
+{
+  "command": "$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 effort=high iterations=3 -- Выполни только S14 по docs/GUI_TASKS.md",
+  "task_type": "implementation",
+  "stages": [{
+    "tasks": [
+      "Применяй раздел «Правила исполнителя» из docs/GUI_TASKS.md. Прочти только карточку S14 из этого файла и указанные в ней материалы. Реализуй S14 и тесты в пределах scope. Черновик не пишет TOML на диск.",
+      "Проверь T1–T2 и остальные сценарии S14. Выполни в G python -m pytest -q tests/gui/test_draft.py tests/test_cli_contracts.py tests/test_settings.py tests/test_overrides.py, затем K и G по §9 с уточнениями из правил исполнителя. Обнови журнал и применимые документы. Отчитайся и остановись до S15."
+    ],
+    "scope": [
+      "src/opencode_provider_sync/gui/draft.py", "tests/gui/test_draft.py",
+      "src/opencode_provider_sync/settings.py", "src/opencode_provider_sync/gui/window.py",
+      "docs/GUI_PROGRESS.md", "CHANGELOG.md", "PROGRESS.md"
+    ]
+  }]
+}
+```
+
+Для нового запуска используй исходную команду пользователя. В `tasks` передай правила ниже,
+только текущую карточку, критерии и команды. В `scope` перечисли создаваемые и изменяемые
+файлы карточки и применимые документы §9. Разверни сокращения и маски в точные пути с `/`.
+При изменении публичного CLI/TOML включи обе README и `examples/config.toml`.
+Не расширяй область до всего проекта. Разрешение на запись не ограничивает чтение.
+Перед запуском проверь весь состав копии, включая новые файлы и разрешённые каталоги инструментов.
+Внешняя копия исключает Git, AGENTS.md и .venv. На S28 проверку и возможную правку AGENTS.md
+разбери отдельно с владельцем, без обхода изоляции.
+
+Для одного этапа `init` возвращает ID, отдельный Markdown-план не создаётся.
+Сохрани ID для `status`, `run`, `diff`, `fix` и `accept`. Не передавай этот файл как `plan=`.
+Codex сверяет отчёт с diff, новыми файлами и свидетельствами запуска тестов, закрывает
+недоступные проверки в изоляции до приёмки и после переноса проверяет Git diff и status.
+Записывай фактические метрики и ограничения. Коммит, push и публикация требуют отдельного разрешения.
+
+### Правила исполнителя
+
+- Работай только в копии над одной указанной карточкой. Git и AGENTS.md проверяет Codex.
+  Не запускай других агентов, не меняй служебные данные кроме отметок штатного чек-листа,
+  чужие правки, спецификацию, план и исторические аудиты. Без Git-операций, публикации и прошивки.
+- Python 3.10+, типизация, pathlib, Ruff 100, только согласованные зависимости. Сохрани MIT,
+  совместимость CLI и версию 0.2.0 до S28. Не применяй eval/exec и регулярные выражения для JSONC.
+  Неизвестное владение считай пользовательским. Ошибки, пустые или неполные ответы и устаревший
+  кеш не должны приводить к автоматическому удалению вариантов.
+- Только временный профиль до импорта приложения, mock API и Scheduler. Не читай ключи,
+  не обращайся к сети, реальным конфигам, состоянию и задачам ОС. Все проверки безопасности покрой тестами.
+- Выполни целевые тесты и §9 в доступных изолированных окружениях. Убедись, что импортируется
+  именно текущая копия из `src`. В G используй Qt offscreen и два отдельных запуска
+  `python -m mypy src` и `python -m mypy src/opencode_provider_sync/gui`. Блок B только по карточке.
+  Не устанавливай зависимости самостоятельно. Недоступные проверки отметь skipped с причиной.
+  При ошибках или нехватке разрешённых файлов сообщи о блокировке. В отчёте укажи изменения,
+  команды, passed/failed/skipped/deselected, доказательства приёмки и риски. Не начинай следующую карточку.
 
 <a id="s01"></a>
 ## S01 · Контракты CLI и изоляция
@@ -187,7 +251,7 @@
 <a id="s14"></a>
 ## S14 · Черновик и сохраняющий формат TOML
 
-Выполни только S14 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §4, 4.1](GUI_SPEC.md), [карточку S14](GUI_IMPLEMENTATION_PLAN.md#s14), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S11, S06. Согласовано В1. Проверь git status и решения В1/В2 до правок.
+Выполни только S14 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §4, 4.1](GUI_SPEC.md), [карточку S14](GUI_IMPLEMENTATION_PLAN.md#s14), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S11, S06. Согласовано В1. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`settings.py`](../src/opencode_provider_sync/settings.py), [`examples/config.toml`](../examples/config.toml), [`tests/test_settings.py`](../tests/test_settings.py), [`tests/test_overrides.py`](../tests/test_overrides.py).
 - Создай `gui/draft.py`, `tests/gui/test_draft.py`. Меняй только [`settings.py`](../src/opencode_provider_sync/settings.py), `gui/window.py` и общие документы по §9.
@@ -201,7 +265,7 @@
 <a id="s15"></a>
 ## S15 · Защищённое сохранение TOML
 
-Выполни только S15 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §4, 5, 9](GUI_SPEC.md), [карточку S15](GUI_IMPLEMENTATION_PLAN.md#s15), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S14, S02. Работает черновик. Проверь git status и решения В1/В2 до правок.
+Выполни только S15 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §4, 5, 9](GUI_SPEC.md), [карточку S15](GUI_IMPLEMENTATION_PLAN.md#s15), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S14, S02. Работает черновик. Проверь решения В1/В2 до правок.
 
 - Исходные места — `gui/draft.py`, [`transaction.py`](../src/opencode_provider_sync/transaction.py), [`state.py`](../src/opencode_provider_sync/state.py), [`paths.py`](../src/opencode_provider_sync/paths.py), `tests/test_write_races.py`.
 - Создай `tests/gui/test_draft_save.py`. Меняй только `gui/draft.py`, `gui/window.py` и общие документы по §9.
@@ -215,7 +279,7 @@
 <a id="s16"></a>
 ## S16 · Визуальная форма и наследование
 
-Выполни только S16 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.2, 4](GUI_SPEC.md), [карточку S16](GUI_IMPLEMENTATION_PLAN.md#s16), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S13, S15. Готовы валидация и запись. Проверь git status и решения В1/В2 до правок.
+Выполни только S16 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3.2, 4](GUI_SPEC.md), [карточку S16](GUI_IMPLEMENTATION_PLAN.md#s16), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S13, S15. Готовы валидация и запись. Проверь решения В1/В2 до правок.
 
 - Исходные места — `gui/draft.py`, [`settings.py`](../src/opencode_provider_sync/settings.py), [`examples/config.toml`](../examples/config.toml), `gui/window.py`.
 - Создай `gui/controls.py`, `gui/settings_page.py`, `tests/gui/test_gui_settings.py`. Меняй только `gui/window.py`, `gui/overview.py` и общие документы по §9.
@@ -229,7 +293,7 @@
 <a id="s17"></a>
 ## S17 · Минимальный текстовый режим
 
-Выполни только S17 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §4.1, 9](GUI_SPEC.md), [карточку S17](GUI_IMPLEMENTATION_PLAN.md#s17), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S16. Есть общая форма. Проверь git status и решения В1/В2 до правок.
+Выполни только S17 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §4.1, 9](GUI_SPEC.md), [карточку S17](GUI_IMPLEMENTATION_PLAN.md#s17), [контракт §5](GUI_IMPLEMENTATION_PLAN.md#toml), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S16. Есть общая форма. Проверь решения В1/В2 до правок.
 
 - Исходные места — `gui/settings_page.py`, `gui/draft.py`, [`settings.py:946–972`](../src/opencode_provider_sync/settings.py#L946).
 - Создай `gui/editor.py`, `tests/gui/test_gui_editor.py`. Меняй только `gui/settings_page.py`, `gui/window.py` и общие документы по §9.
@@ -243,7 +307,7 @@
 <a id="s18"></a>
 ## S18 · Настроенные модели и каталог
 
-Выполни только S18 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.2, 5](GUI_SPEC.md), [карточку S18](GUI_IMPLEMENTATION_PLAN.md#s18), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S17, S05. Контроль C. Проверь git status и решения В1/В2 до правок.
+Выполни только S18 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3.2, 5](GUI_SPEC.md), [карточку S18](GUI_IMPLEMENTATION_PLAN.md#s18), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S17, S05. Контроль C. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`config.py:255–315,533–550`](../src/opencode_provider_sync/config.py#L255), [`sync.py:224–301`](../src/opencode_provider_sync/sync.py#L224), `gui/controls.py`, `services.py`.
 - Создай `gui/tables.py`, `gui/models.py`, `tests/gui/test_gui_models.py`. Меняй только `gui/window.py`, `gui/settings_page.py` и общие документы по §9.
@@ -257,7 +321,7 @@
 <a id="s19"></a>
 ## S19 · Таблица endpoint и расчёт вариантов
 
-Выполни только S19 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.3–3.5](GUI_SPEC.md), [карточку S19](GUI_IMPLEMENTATION_PLAN.md#s19), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S18, S09, S10. Есть ModelRef и общие контролы. Проверь git status и решения В1/В2 до правок.
+Выполни только S19 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3.3–3.5](GUI_SPEC.md), [карточку S19](GUI_IMPLEMENTATION_PLAN.md#s19), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S18, S09, S10. Есть ModelRef и общие контролы. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`selection.py`](../src/opencode_provider_sync/selection.py), [`providers.py`](../src/opencode_provider_sync/providers.py), [`variants.py`](../src/opencode_provider_sync/variants.py), `gui/tables.py`, `gui/models.py`, [`tests/test_reasoning.py`](../tests/test_reasoning.py).
 - Создай `tests/gui/test_gui_providers.py`. Меняй только `gui/tables.py`, `gui/models.py`, `gui/controls.py`, [`providers.py`](../src/opencode_provider_sync/providers.py), [`selection.py`](../src/opencode_provider_sync/selection.py) и общие документы по §9.
@@ -271,7 +335,7 @@
 <a id="s20"></a>
 ## S20 · Экран безопасной синхронизации
 
-Выполни только S20 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.2, 5, 6, 9](GUI_SPEC.md), [карточку S20](GUI_IMPLEMENTATION_PLAN.md#s20), [контракт §3](GUI_IMPLEMENTATION_PLAN.md#commit), [В2](GUI_IMPLEMENTATION_PLAN.md#v2), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S19, S07. Проверены stale и отмена. Проверь git status и решения В1/В2 до правок.
+Выполни только S20 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3.2, 5, 6, 9](GUI_SPEC.md), [карточку S20](GUI_IMPLEMENTATION_PLAN.md#s20), [контракт §3](GUI_IMPLEMENTATION_PLAN.md#commit), [В2](GUI_IMPLEMENTATION_PLAN.md#v2), [В1](GUI_IMPLEMENTATION_PLAN.md#v1), [сценарии §8.1](GUI_IMPLEMENTATION_PLAN.md#decision-tests), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S19, S07. Проверены stale и отмена. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`sync.py`](../src/opencode_provider_sync/sync.py), `gui/window.py`, `gui/jobs.py`, `gui/models.py`, `tests/test_update_commit.py`.
 - Создай `gui/sync_page.py`, `tests/gui/test_gui_sync.py`. Меняй только `gui/window.py`, `gui/models.py`, `gui/overview.py` и общие документы по §9.
@@ -285,7 +349,7 @@
 <a id="s21"></a>
 ## S21 · Экран резервных копий
 
-Выполни только S21 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §5, 6](GUI_SPEC.md), [карточку S21](GUI_IMPLEMENTATION_PLAN.md#s21), [контракт §3](GUI_IMPLEMENTATION_PLAN.md#commit), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S20, S08. Есть проверенный recovery. Проверь git status и решения В1/В2 до правок.
+Выполни только S21 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §5, 6](GUI_SPEC.md), [карточку S21](GUI_IMPLEMENTATION_PLAN.md#s21), [контракт §3](GUI_IMPLEMENTATION_PLAN.md#commit), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S20, S08. Есть проверенный recovery. Проверь решения В1/В2 до правок.
 
 - Исходные места — `recovery.py`, [`backup.py`](../src/opencode_provider_sync/backup.py), `gui/sync_page.py`, `tests/test_recovery.py`.
 - Создай `gui/backups.py`, `tests/gui/test_gui_backups.py`. Меняй только `gui/window.py`, `gui/overview.py` и общие документы по §9.
@@ -299,7 +363,7 @@
 <a id="s22"></a>
 ## S22 · Журнал и последний успех
 
-Выполни только S22 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.1, 5, 6](GUI_SPEC.md), [карточку S22](GUI_IMPLEMENTATION_PLAN.md#s22), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S20, S04. Есть CommitResult. Проверь git status и решения В1/В2 до правок.
+Выполни только S22 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3.1, 5, 6](GUI_SPEC.md), [карточку S22](GUI_IMPLEMENTATION_PLAN.md#s22), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S20, S04. Есть CommitResult. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`logging_utils.py`](../src/opencode_provider_sync/logging_utils.py), [`cli.py:780–931`](../src/opencode_provider_sync/cli.py#L780), `gui/overview.py`, [`tests/test_scheduled_log.py`](../tests/test_scheduled_log.py).
 - Создай `gui/journal.py`, `tests/gui/test_gui_journal.py`, `tests/test_log_concurrency.py`. Меняй только [`logging_utils.py`](../src/opencode_provider_sync/logging_utils.py), `gui/sync_page.py`, `gui/window.py`, `gui/overview.py`, [`cli.py`](../src/opencode_provider_sync/cli.py) и общие документы по §9.
@@ -313,7 +377,7 @@
 <a id="s23"></a>
 ## S23 · Идентичность задач и команда запуска
 
-Выполни только S23 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §2, 6, 7](GUI_SPEC.md), [карточку S23](GUI_IMPLEMENTATION_PLAN.md#s23), [контракт §7](GUI_IMPLEMENTATION_PLAN.md#build), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S05, S11. Подготовлены фейки трёх платформ. Проверь git status и решения В1/В2 до правок.
+Выполни только S23 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §2, 6, 7](GUI_SPEC.md), [карточку S23](GUI_IMPLEMENTATION_PLAN.md#s23), [контракт §7](GUI_IMPLEMENTATION_PLAN.md#build), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S05, S11. Подготовлены фейки трёх платформ. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), [`cli.py:1241–1289`](../src/opencode_provider_sync/cli.py#L1241), [`scripts/install.ps1`](../scripts/install.ps1), [`tests/test_scheduler.py`](../tests/test_scheduler.py).
 - Создай `tests/test_schedule_identity.py`. Меняй только [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), [`cli.py`](../src/opencode_provider_sync/cli.py), [`tests/test_scheduler.py`](../tests/test_scheduler.py), `settings.py`, `examples/config.toml` и общие документы по §9.
@@ -327,7 +391,7 @@
 <a id="s24"></a>
 ## S24 · Диалог расписания
 
-Выполни только S24 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3.1, 6, 7](GUI_SPEC.md), [карточку S24](GUI_IMPLEMENTATION_PLAN.md#s24), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S22, S23. Контракт проверки принадлежности готов. Проверь git status и решения В1/В2 до правок.
+Выполни только S24 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3.1, 6, 7](GUI_SPEC.md), [карточку S24](GUI_IMPLEMENTATION_PLAN.md#s24), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S22, S23. Контракт проверки принадлежности готов. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), `gui/overview.py`, `gui/settings_page.py`, `tests/test_schedule_identity.py`.
 - Создай `gui/schedule.py`, `tests/gui/test_gui_schedule.py`. Меняй только `gui/overview.py`, `gui/window.py`, `gui/settings_page.py`, `gui/controls.py` и общие документы по §9.
@@ -341,7 +405,7 @@
 <a id="s25"></a>
 ## S25 · Локализация, темы и доступность
 
-Выполни только S25 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §3, 4.1, 9](GUI_SPEC.md), [карточку S25](GUI_IMPLEMENTATION_PLAN.md#s25), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S24, S21. Контроль D. Проверь git status и решения В1/В2 до правок.
+Выполни только S25 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §3, 4.1, 9](GUI_SPEC.md), [карточку S25](GUI_IMPLEMENTATION_PLAN.md#s25), [контракт §6](GUI_IMPLEMENTATION_PLAN.md#ui), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S24, S21. Контроль D. Проверь решения В1/В2 до правок.
 
 - Исходные места — `gui/i18n.py`, `gui/window.py`, `все страницы gui/`, [`pyproject.toml`](../pyproject.toml), [`MANIFEST.in`](../MANIFEST.in).
 - Создай `gui/resources/ru.json`, `gui/resources/en.json`, `gui/resources/app.ico`, `tests/gui/test_gui_i18n.py`. Меняй только `gui/i18n.py`, `gui/app.py`, `gui/window.py`, `gui/*.py` с надписями, [`pyproject.toml`](../pyproject.toml), [`MANIFEST.in`](../MANIFEST.in) и общие документы по §9.
@@ -355,7 +419,7 @@
 <a id="s26"></a>
 ## S26 · Сборка Windows и проверка состава
 
-Выполни только S26 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §7, 9](GUI_SPEC.md), [карточку S26](GUI_IMPLEMENTATION_PLAN.md#s26), [контракт §7](GUI_IMPLEMENTATION_PLAN.md#build), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S25, S23. Есть отдельная Windows x64 среда сборки. Проверь git status и решения В1/В2 до правок.
+Выполни только S26 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §7, 9](GUI_SPEC.md), [карточку S26](GUI_IMPLEMENTATION_PLAN.md#s26), [контракт §7](GUI_IMPLEMENTATION_PLAN.md#build), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S25, S23. Есть отдельная Windows x64 среда сборки. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`pyproject.toml`](../pyproject.toml), [`MANIFEST.in`](../MANIFEST.in), [`LICENSE`](../LICENSE), `gui_entry.py`, [`scheduler.py`](../src/opencode_provider_sync/scheduler.py), [`tests/test_examples.py`](../tests/test_examples.py).
 - Создай `packaging/windows/gui_main.py`, `packaging/windows/cli_main.py`, `packaging/windows/provider_sync.spec`, `packaging/windows/NOTICES.md`, `packaging/windows/constraints.txt`, `tests/test_frozen.py`. Меняй только [`pyproject.toml`](../pyproject.toml), [`MANIFEST.in`](../MANIFEST.in) и общие документы по §9.
@@ -369,7 +433,7 @@
 <a id="s27"></a>
 ## S27 · CI и проверка на чистых системах
 
-Выполни только S27 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §7, 9](GUI_SPEC.md), [карточку S27](GUI_IMPLEMENTATION_PLAN.md#s27), [контракт §8](GUI_IMPLEMENTATION_PLAN.md#test), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S26. Есть Windows VM без Python и доступные тестовые ОС либо критерий остаётся открытым. Проверь git status и решения В1/В2 до правок.
+Выполни только S27 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §7, 9](GUI_SPEC.md), [карточку S27](GUI_IMPLEMENTATION_PLAN.md#s27), [контракт §8](GUI_IMPLEMENTATION_PLAN.md#test), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S26. Есть Windows VM без Python и доступные тестовые ОС либо критерий остаётся открытым. Проверь решения В1/В2 до правок.
 
 - Исходные места — [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), [`requirements-audit.txt`](../requirements-audit.txt), `packaging/windows/`, `tests/gui/`.
 - Создай `docs/tests/GUI_030_SMOKE.md`. Меняй только [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), `packaging/windows/constraints.txt` при уточнении версий и общие документы по §9.
@@ -383,10 +447,10 @@
 <a id="s28"></a>
 ## S28 · Приёмка версии и документация
 
-Выполни только S28 в opencode-provider-sync. Прочти [AGENTS](../AGENTS.md), [GUI_SPEC §1–10](GUI_SPEC.md), [карточку S28](GUI_IMPLEMENTATION_PLAN.md#s28), [контракт §8](GUI_IMPLEMENTATION_PLAN.md#test), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S27. Пройден контроль E, закрыты обязательные проверки. Проверь git status и решения В1/В2 до правок.
+Выполни только S28 в opencode-provider-sync. Прочти [правила исполнителя](#правила-исполнителя), [GUI_SPEC §1–10](GUI_SPEC.md), [карточку S28](GUI_IMPLEMENTATION_PLAN.md#s28), [контракт §8](GUI_IMPLEMENTATION_PLAN.md#test), [проверки §8–9](GUI_IMPLEMENTATION_PLAN.md#test) и [журнал](GUI_PROGRESS.md). Зависимости — S27. Пройден контроль E, закрыты обязательные проверки. Проверь решения В1/В2 до правок.
 
-- Исходные места — `GUI_SPEC.md`, `GUI_ARCHITECTURE_AUDIT.md`, `GUI_PROGRESS.md`, [`README.md`](../README.md), [`README.ru.md`](../README.ru.md), [`SECURITY.md`](../SECURITY.md), [`AGENTS.md`](../AGENTS.md), `examples/`, [`tests/test_examples.py`](../tests/test_examples.py).
-- Создай `docs/GUI_ACCEPTANCE.md`. Меняй только [`pyproject.toml`](../pyproject.toml), [`__init__.py`](../src/opencode_provider_sync/__init__.py), [`README.md`](../README.md), [`README.ru.md`](../README.ru.md), [`SECURITY.md`](../SECURITY.md), [`CHANGELOG.md`](../CHANGELOG.md), [`PROGRESS.md`](../PROGRESS.md), [`AGENTS.md`](../AGENTS.md), [`examples/config.toml`](../examples/config.toml) и общие документы по §9.
+- Исходные места — `GUI_SPEC.md`, `GUI_ARCHITECTURE_AUDIT.md`, `GUI_PROGRESS.md`, [`README.md`](../README.md), [`README.ru.md`](../README.ru.md), [`SECURITY.md`](../SECURITY.md), `examples/`, [`tests/test_examples.py`](../tests/test_examples.py).
+- Создай `docs/GUI_ACCEPTANCE.md`. Меняй только [`pyproject.toml`](../pyproject.toml), [`__init__.py`](../src/opencode_provider_sync/__init__.py), [`README.md`](../README.md), [`README.ru.md`](../README.ru.md), [`SECURITY.md`](../SECURITY.md), [`CHANGELOG.md`](../CHANGELOG.md), [`PROGRESS.md`](../PROGRESS.md), [`examples/config.toml`](../examples/config.toml) и общие документы по §9.
 - Сверить каждый критерий §9 с протоколами, обновить инструкции GUI/CLI, миграцию и расписание, версии 0.3.0 в двух местах, повторить сборку и smoke финальных байтов.
 - Соблюдай контракт «Результат только кандидат. При пробеле вернуть соответствующий этап на проверку». Без публикации, тегов, установки задач или самостоятельного исправления спорного требования.
 - Проверь сценарии — проверка версии и примеров, старого пакета без extra, нового wheel и ZIP, вся приёмка §8. Основной риск — разъезд документации, версии и проверенного архива.

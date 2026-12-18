@@ -23,6 +23,63 @@ REASONING_MODES = ("disabled", "fixed", "matrix")
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 UNSUPPORTED_POLICIES = ("skip", "error", "include_unknown")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+class UnknownSettingError(SettingsError):
+    """One or more unsupported TOML keys together with exact path segments."""
+
+    code = "unknown_setting"
+
+    def __init__(self, message: str, *, paths: tuple[tuple[str, ...], ...]) -> None:
+        super().__init__(message)
+        self.paths: tuple[tuple[str, ...], ...] = paths
+        self.path: tuple[str, ...] = paths[0] if paths else ()
+
+    @property
+    def unknown_paths(self) -> tuple[tuple[str, ...], ...]:
+        return self.paths
+
+
+def _escape_basic_key(value: str) -> str:
+    escaped: list[str] = []
+    for char in value:
+        code = ord(char)
+        if char == "\\":
+            escaped.append("\\\\")
+        elif char == '"':
+            escaped.append('\\"')
+        elif char == "\b":
+            escaped.append("\\b")
+        elif char == "\t":
+            escaped.append("\\t")
+        elif char == "\n":
+            escaped.append("\\n")
+        elif char == "\f":
+            escaped.append("\\f")
+        elif char == "\r":
+            escaped.append("\\r")
+        elif code < 0x20 or code == 0x7F:
+            escaped.append(f"\\u{code:04X}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
+def format_toml_path(path: tuple[str, ...]) -> str:
+    """Render a key path using bare keys where possible and quoted TOML keys otherwise."""
+
+    parts: list[str] = []
+    for segment in path:
+        if _BARE_KEY_RE.fullmatch(segment):
+            parts.append(segment)
+        else:
+            parts.append(f'"{_escape_basic_key(segment)}"')
+    return ".".join(parts)
+
+
+def _section_label(path: tuple[str, ...]) -> str:
+    return "root" if not path else ".".join(path)
 
 
 @dataclass(frozen=True)
@@ -468,9 +525,10 @@ def validate_reasoning_settings(reasoning: ReasoningSettings) -> None:
 
 
 def _parse_reasoning_section(
-    data: Mapping[str, Any], section: str = "reasoning"
+    data: Mapping[str, Any], path: tuple[str, ...] = ("reasoning",)
 ) -> ReasoningSettings:
-    _check_unknown(data, {"mode", "default_effort", "efforts", "unsupported_policy"}, section)
+    section = _section_label(path)
+    _check_unknown(data, {"mode", "default_effort", "efforts", "unsupported_policy"}, path)
     mode = _expect_str(data.get("mode", "disabled"), f"{section}.mode").strip().casefold()
     if mode not in REASONING_MODES:
         raise SettingsError(f"{section}.mode must be one of: {', '.join(REASONING_MODES)}")
@@ -499,8 +557,9 @@ def _parse_reasoning_section(
     return result
 
 
-def _parse_reasoning_override(data: Mapping[str, Any], prefix: str) -> ReasoningOverride:
-    _check_unknown(data, {"mode", "default_effort", "efforts", "unsupported_policy"}, prefix)
+def _parse_reasoning_override(data: Mapping[str, Any], path: tuple[str, ...]) -> ReasoningOverride:
+    prefix = _section_label(path)
+    _check_unknown(data, {"mode", "default_effort", "efforts", "unsupported_policy"}, path)
     mode: str | None = None
     if "mode" in data:
         mode = _expect_str(data["mode"], f"{prefix}.mode").strip().casefold()
@@ -531,7 +590,8 @@ def _parse_reasoning_override(data: Mapping[str, Any], prefix: str) -> Reasoning
     )
 
 
-def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOverride:
+def _parse_filters_override(data: Mapping[str, Any], path: tuple[str, ...]) -> FiltersOverride:
+    prefix = _section_label(path)
     _check_unknown(
         data,
         {
@@ -549,7 +609,7 @@ def _parse_filters_override(data: Mapping[str, Any], prefix: str) -> FiltersOver
             "include_endpoint_tags",
             "exclude_endpoint_tags",
         },
-        prefix,
+        path,
     )
     min_context = (
         _expect_int(data["min_context"], f"{prefix}.min_context", minimum=0)
@@ -659,9 +719,10 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
         if any(ch in key for ch in "\r\n\t"):
             raise SettingsError("model_overrides keys must be single-line model ids")
         prefix = f"model_overrides.{key}"
+        override_path = ("model_overrides", raw_key)
         if not isinstance(raw_value, dict):
             raise SettingsError(f"{prefix} must be a TOML table")
-        _check_unknown(raw_value, allowed, prefix)
+        _check_unknown(raw_value, allowed, override_path)
 
         sort: str | None = None
         if "sort" in raw_value:
@@ -690,7 +751,7 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
         filters_data = raw_value.get("filters", {})
         if not isinstance(filters_data, dict):
             raise SettingsError(f"{prefix}.filters must be a TOML table")
-        filters_override = _parse_filters_override(filters_data, f"{prefix}.filters")
+        filters_override = _parse_filters_override(filters_data, override_path + ("filters",))
         if include_root is not None:
             if filters_override.include_providers is not None:
                 raise SettingsError(
@@ -704,7 +765,7 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
         _check_unknown(
             cost_data,
             {"input_tokens", "output_tokens", "cache_read_percent", "cache_write_percent"},
-            f"{prefix}.cost",
+            override_path + ("cost",),
         )
         cost_override = CostOverride(
             input_tokens=(
@@ -737,7 +798,9 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
         if not isinstance(routing_data, dict):
             raise SettingsError(f"{prefix}.routing must be a TOML table")
         _check_unknown(
-            routing_data, {"allow_fallbacks", "include_auto_variant"}, f"{prefix}.routing"
+            routing_data,
+            {"allow_fallbacks", "include_auto_variant"},
+            override_path + ("routing",),
         )
         routing_override = RoutingOverride(
             allow_fallbacks=(
@@ -758,7 +821,9 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
         reasoning_data = raw_value.get("reasoning", {})
         if not isinstance(reasoning_data, dict):
             raise SettingsError(f"{prefix}.reasoning must be a TOML table")
-        reasoning_override = _parse_reasoning_override(reasoning_data, f"{prefix}.reasoning")
+        reasoning_override = _parse_reasoning_override(
+            reasoning_data, override_path + ("reasoning",)
+        )
 
         result[key] = ModelOverride(
             max_providers=max_providers,
@@ -790,10 +855,12 @@ def _parse_model_overrides(raw: Any) -> dict[str, ModelOverride]:
     return result
 
 
-def _check_unknown(mapping: Mapping[str, Any], allowed: set[str], section: str) -> None:
+def _check_unknown(mapping: Mapping[str, Any], allowed: set[str], path: tuple[str, ...]) -> None:
     unknown = sorted(set(mapping) - allowed)
     if unknown:
-        raise SettingsError(f"Unknown setting(s) in [{section}]: {', '.join(unknown)}")
+        section = _section_label(path)
+        message = f"Unknown setting(s) in [{section}]: {', '.join(unknown)}"
+        raise UnknownSettingError(message, paths=tuple(path + (key,) for key in unknown))
 
 
 def _expect_table(data: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -828,7 +895,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
         "logging",
         "schedule",
     }
-    _check_unknown(data, top_allowed, "root")
+    _check_unknown(data, top_allowed, ())
 
     config_path_raw = data.get("config_path", "")
     config_path_str = _expect_str(config_path_raw, "config_path").strip()
@@ -869,7 +936,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
             "include_endpoint_tags",
             "exclude_endpoint_tags",
         },
-        "filters",
+        ("filters",),
     )
     min_context_raw = f.get("min_context")
     min_context = (
@@ -924,7 +991,9 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
 
     c = _expect_table(data, "cost")
     _check_unknown(
-        c, {"input_tokens", "output_tokens", "cache_read_percent", "cache_write_percent"}, "cost"
+        c,
+        {"input_tokens", "output_tokens", "cache_read_percent", "cache_write_percent"},
+        ("cost",),
     )
     cost = CostSettings(
         input_tokens=_expect_int(c.get("input_tokens", 10000), "cost.input_tokens", minimum=0),
@@ -939,7 +1008,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     validate_cost_settings(cost, "cost")
 
     r = _expect_table(data, "routing")
-    _check_unknown(r, {"allow_fallbacks", "include_auto_variant"}, "routing")
+    _check_unknown(r, {"allow_fallbacks", "include_auto_variant"}, ("routing",))
     routing = RoutingSettings(
         allow_fallbacks=_expect_bool(r.get("allow_fallbacks", False), "routing.allow_fallbacks"),
         include_auto_variant=_expect_bool(
@@ -947,7 +1016,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
         ),
     )
 
-    reasoning = _parse_reasoning_section(_expect_table(data, "reasoning"), "reasoning")
+    reasoning = _parse_reasoning_section(_expect_table(data, "reasoning"), ("reasoning",))
     model_overrides = _parse_model_overrides(data.get("model_overrides", {}))
     for override_key, override in model_overrides.items():
         merged_cost = CostSettings(
@@ -967,7 +1036,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
         validate_cost_settings(merged_cost, f"model_overrides.{override_key}.cost")
 
     ca = _expect_table(data, "cache")
-    _check_unknown(ca, {"enabled", "ttl_hours", "allow_stale_updates"}, "cache")
+    _check_unknown(ca, {"enabled", "ttl_hours", "allow_stale_updates"}, ("cache",))
     ttl_hours = _expect_number(ca.get("ttl_hours", 6.0), "cache.ttl_hours", minimum=0.0)
     cache = CacheSettings(
         enabled=_expect_bool(ca.get("enabled", True), "cache.enabled"),
@@ -987,7 +1056,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
             "backoff_max_seconds",
             "max_concurrency",
         },
-        "network",
+        ("network",),
     )
     backoff_base = _expect_number(
         n.get("backoff_base_seconds", 1.0), "network.backoff_base_seconds", minimum=0.0
@@ -1010,7 +1079,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     )
 
     b = _expect_table(data, "backups")
-    _check_unknown(b, {"keep", "dir"}, "backups")
+    _check_unknown(b, {"keep", "dir"}, ("backups",))
     backup_dir_raw = b.get("dir")
     backup_dir = None
     if backup_dir_raw is not None:
@@ -1024,7 +1093,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     _check_unknown(
         lg,
         {"level", "file", "scheduled_max_bytes", "scheduled_backup_count"},
-        "logging",
+        ("logging",),
     )
     level = _expect_str(lg.get("level", "INFO"), "logging.level").upper()
     if level not in LOG_LEVELS:
@@ -1051,7 +1120,7 @@ def parse_settings(data: Mapping[str, Any], *, base_dir: Path | None = None) -> 
     )
 
     sc = _expect_table(data, "schedule")
-    _check_unknown(sc, {"time", "task_name"}, "schedule")
+    _check_unknown(sc, {"time", "task_name"}, ("schedule",))
     schedule_time = _expect_str(sc.get("time", "08:00"), "schedule.time").strip()
     if not _TIME_RE.match(schedule_time):
         raise SettingsError("schedule.time must be in HH:MM 24-hour format")

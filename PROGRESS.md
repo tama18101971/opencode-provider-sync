@@ -5,7 +5,8 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S13 and control-point A tasks R1–R6 completed per
+- GUI 0.3.0 implementation in progress: S01–S13 and control-point A tasks R1–R6 completed, S14
+  implemented and awaiting independent verification per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -39,7 +40,8 @@
   `keep=1`, marks emergency copies non-restorable and makes recovery instructions executable;
   F2 (A32 D2/D4/D5) rejects impossible manual ownership, hides unverified preview ids and manifest
   reasons; F3 (A32 D3/D7) protects the settings TOML path from service-file collisions and reports
-  last-target save failures as safe warnings on applied results).
+  last-target save failures as safe warnings on applied results; S14 shared format-preserving TOML
+  draft and exact V1 unknown-setting diagnostics implemented and awaiting independent verification).
 - Version: `0.2.0` (target public release; release commit is pushed and published as `v0.2.0`;
   see `docs/V0.2.0_RELEASE_REPORT.md` for actual publication results).
 - v0.2.0 adds combined provider+reasoning variants (`[reasoning]` disabled/fixed/matrix),
@@ -142,6 +144,50 @@
 - [x] Final manual Windows smoke test (20/20 checks): D1 fixed, E1/E2 exercised, E3–E5 confirmed
       in real Task Scheduler, missed-run recovery and dry-run verified; recorded in
       `docs/tests/2026-12-16-windows-scheduler-hardening.md`.
+
+### GUI 0.3.0 - S14 shared TOML draft and format preservation
+- [x] Added Qt-free `gui/draft.py` with one shared `SettingsDraft` (`path`, `original_snapshot`,
+  `bom`, `newline`, `original_text`, `text`, `document`, `settings`, `issues`, `dirty`, `revision`)
+  and `open_draft`/`edit_text`/`edit_value`/`validate_draft`; no disk writes, `None` deletes only
+  the local key, no-op preserves bytes/AST/revision, invalid/broken buffers remain editable but are
+  never patched by the form, and semantic validation delegates to `settings.parse_settings_bytes`.
+  `edit_value` mutates real TOMLKit document nodes/containers only, with no custom parser, scanner
+  or fallback; missing TOMLKit keeps text intact with diagnostic `tomlkit_unavailable` and blocks
+  patches.
+- [x] Preserved comments/trivia, ordering, inline/dotted forms, quote style, array element layout
+  and comments, exact numeric text, BOM/CRLF/mixed endings and final newline; parser disagreement
+  between TOMLKit and tomllib/tomli blocks the document. Added `UnknownSettingError` with
+  `unknown_setting` code and exact tuple path segments from `_check_unknown`, rendered with
+  `format_toml_path` while keeping existing CLI messages; `Session.draft` added in `window.py`.
+- [x] Tests: expanded `tests/gui/test_draft.py` to 28 tests covering T1–T2, format preservation,
+  dotted alias IDs, arrays, unknown root/filter/override fields, broken text, parser mismatch,
+  missing TOMLKit without fallback and a TOMLKit AST mutation proof for `edit_value`.
+- [x] Checks (18.12.2026, provided GUI venv, `PYTHONPATH` only current `src`, UTF-8, Qt
+  offscreen): targeted
+  `python -m pytest -q -p no:cacheprovider tests/gui/test_draft.py tests/test_cli_contracts.py tests/test_settings.py tests/test_overrides.py`
+  — **129 passed** (all 28 `test_draft.py` tests ran with TOMLKit 0.15.3, no skips). `ruff check
+  --no-cache src tests` and `ruff format --check --no-cache src tests` — passed (77 files
+  formatted). `mypy --cache-dir <temp> src` — 30 source files, 0 issues; separate GUI check —
+  7 files, 0 issues. K with absolute `tests/gui` ignore — **960 passed, 2 failed, 3 deselected**;
+  G including 74 GUI tests — **1034 passed, 2 failed, 3 deselected**. Both failures are
+  environment-only (`test_isolation.py::test_environment_is_cleared_before_import_in_child`,
+  package absent in child with test-only `PYTHONPATH`, and `test_scripts.py::test_shell_installers_syntax`,
+  Git Bash sandbox `NtCreateDirectoryObject 0xC0000022`). `python -m compileall -q src tests` and
+  CLI `--version` (`0.2.0`) passed. Second acceptance correction fixed inline-table separator
+  trivia on insertion/deletion, comment-delayed array comma normalization, Ruff I001/E402/UP012
+  and formatting in `draft.py`/`test_draft.py`. Build/B was not run because S14 requires K+G and
+  would create out-of-scope artifacts; Git checks skipped because Git is absent. Version remains
+  0.2.0; S14 awaits independent acceptance. See `docs/GUI_PROGRESS.md` for commands and residual
+  TOMLKit-internal trivia risks.
+- [x] Third targeted S14 correction (18.12.2026, explicitly authorized): per-import
+  `# type: ignore[import-not-found, unused-ignore]` annotations on optional `tomlkit.container` and
+  `tomlkit.items` imports in `gui/draft.py` keep CLI `mypy src` green without the GUI extra and both
+  GUI mypy runs green against real TOMLKit; no runtime dependency, global `ignore_missing_imports`,
+  `pyproject.toml`, AST, validator, or test changes. Re-ran targeted draft/CLI/settings/overrides
+  tests (129 passed), Ruff check/format (77 files), K mypy (30 files), G mypy `src` (30 files) and
+  separate `gui` (7 files). Sandbox full runs K 960 passed / G 1034 passed, 3 deselected each, with
+  the same two sandbox-only `test_isolation`/`test_scripts` failures; independent host run remains
+  K 962 passed / G 1036 passed. S14 remains awaiting independent acceptance.
 
 ### GUI 0.3.0 - S11 optional entry point and Qt shell
 - [x] Added optional `gui` (`PySide6`, `tomlkit`) and `gui-test` (`pytest-qt`) extras, kept CLI

@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Format-preserving TOML draft and V1 diagnostics (S14): `gui/draft.py` adds a shared,
+  Qt-free `SettingsDraft` that keeps the original snapshot, BOM, newline style, source/current
+  text, revision, dirty state, optional parsed document, validated `Settings` or `None`, and
+  structured issues. `open_draft`, `edit_text`, `edit_value` and `validate_draft` never write
+  files; text edits keep broken buffers and revision. Form edits mutate real TOMLKit document
+  nodes and containers without a custom parser or fallback, preserving comments/trivia, ordering,
+  inline/dotted forms, inline-table separator trivia after key insertion/deletion, quote styles,
+  array element layout and comments including comment-delayed commas, exact numeric text, BOM, CRLF
+  and the final newline. `None` deletes only the local key, and a no-op leaves draft bytes and revision
+  untouched. Semantic validation is delegated exclusively to the shared
+  `settings.parse_settings_bytes`; `UnknownSettingError` now carries code `unknown_setting` and
+  exact tuple path segments from `_check_unknown`, rendered with `format_toml_path` for root,
+  filter and dotted model-override IDs without changing existing CLI messages. Parser disagreement
+  between TOMLKit and tomllib/tomli blocks the document; missing TOMLKit leaves text intact with an
+  explicit diagnostic and no fallback parser. Optional `tomlkit.container`/`tomlkit.items` imports use
+  targeted `# type: ignore[import-not-found, unused-ignore]` comments so CLI `mypy src` stays clean
+  without the GUI extra while GUI mypy still validates against real TOMLKit; no runtime dependency or
+  global `ignore_missing_imports` was added. New `tests/gui/test_draft.py` covers T1-T2 plus
+  BOM/CRLF, mixed endings, inline/dotted/inline-table forms, dotted alias IDs, commented and
+  delayed-comma arrays, unknown root/filter/override keys, broken text, no-op identity,
+  revision/dirty/undo, exact price comparison, multiline strings, parser mismatch, missing TOMLKit
+  and an AST-mutation proof for `edit_value`. No new dependencies; version remains 0.2.0.
 - Read-only GUI overview and safe target discovery (S13): `gui/overview.py` adds the start page
   with working actions to choose an OpenCode configuration file, choose the tool TOML file and run
   the check again (synchronization and schedule buttons remain absent). It displays the selected

@@ -1,3 +1,8 @@
+<!-- codex-orchestrator:begin -->
+## Локальный Skill orchestrator
+
+Если текущее задание начинается с отдельной команды `$orchestrator`, в том числе в новой сессии, прочитай `.agents/skills/orchestrator/SKILL.md` относительно корня проекта и выполни его инструкции. Цитата, пример и просьба изменить сам Skill не активируют режим. Без явной команды работай в обычном режиме. Если файл Skill недоступен, сообщи об этом и остановись до запуска исполнителя.
+<!-- codex-orchestrator:end -->
 # AGENTS.md — guide for AI agents and contributors
 
 ## Project

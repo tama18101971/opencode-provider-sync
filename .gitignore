@@ -25,6 +25,12 @@ secrets/
 *.secret
 
 # Tool state, backups, cache and logs
+/.codex-orchestrator/
+/.codex-orchestrator.lock/
+# Local exports excluded from Git and Orchestrator snapshots
+/providers.json
+/providers_today.json
+/docs/V0.2.0_RELEASE_REPORT.md
 .openprovidersync/
 state/
 backups/

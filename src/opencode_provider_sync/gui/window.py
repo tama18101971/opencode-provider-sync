@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from ..providers import ModelInfo, ProviderEndpoint
     from ..services import ModelRef
     from ..sync import CancelFn, PreparedUpdate, ProgressFn
+    from .draft import SettingsDraft
 
 
 @dataclass
@@ -45,7 +46,7 @@ class Session:
     paths: AppPaths
     settings_path: Path | None = None
     settings_explicit: bool = False
-    draft: Any = None
+    draft: SettingsDraft | None = None
     selected_target: Path | None = None
     selected_source: str | None = None
     selected_model: ModelRef | None = None

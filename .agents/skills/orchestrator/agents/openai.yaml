@@ -1,0 +1,6 @@
+interface:
+  display_name: "Оркестратор"
+  short_description: "Исполнитель Codex или OpenRouter, план и проверка этапов"
+
+policy:
+  allow_implicit_invocation: false
