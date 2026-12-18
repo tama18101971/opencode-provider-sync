@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S10 and control-point A tasks R1–R6 completed per
+- GUI 0.3.0 implementation in progress: S01–S11 and control-point A tasks R1–R6 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -18,10 +18,13 @@
   snapshot-bound backups with safe pair restore, separate state deduplication, guarded cleanup
   and explicit legacy ownership reset, and quantization bit-width filters with TOML global/model
   overrides and CLI flags in core plus `update`/`list-providers`, safe exclusion diagnostics,
-  old-cache/TOML compatibility and V2 protection when quantization metadata is missing, and exact
+  old-cache/TOML compatibility and V2 protection when quantization metadata is missing, exact
   endpoint tag allow/deny lists with global/model/CLI precedence, repeatable CLI flags, visible
   conflict/missing-tag diagnostics including empty responses, unchanged provider patterns and
-  V2/user-variant guarantees; BF1 fixes (B1) merge repeated endpoint-tag CLI flags across root and
+  V2/user-variant guarantees, optional lazy GUI entry point with `gui`/`gui-test` extras,
+  clear missing-extra diagnostics, six-page Qt shell, single Session, ru/en startup `tr`
+  catalogues and offscreen no-write/no-stderr checks; BF1 fixes (B1) merge repeated endpoint-tag
+  CLI flags across root and
   subcommand positions and (B2) expose structured `min_providers_not_met` shortfall diagnostics in
   preview decisions/issues and CLI output without changing selection or V2 safety; F1
   (A32 D1/D6) keeps the last restorable copy under
@@ -131,6 +134,32 @@
 - [x] Final manual Windows smoke test (20/20 checks): D1 fixed, E1/E2 exercised, E3–E5 confirmed
       in real Task Scheduler, missed-run recovery and dry-run verified; recorded in
       `docs/tests/2026-12-16-windows-scheduler-hardening.md`.
+
+### GUI 0.3.0 - S11 optional entry point and Qt shell
+- [x] Added optional `gui` (`PySide6`, `tomlkit`) and `gui-test` (`pytest-qt`) extras, kept CLI
+  dependencies unchanged (tomli only on Python 3.10), and declared the separate
+  `opencode-provider-sync-gui = "opencode_provider_sync.gui_entry:main"` GUI script. Lazy
+  `gui_entry.main() -> int` imports `tomlkit`/Qt only when started, prints install instructions and
+  returns non-zero when PySide6/TOMLKit is missing, uses a Windows native message when stderr is
+  absent, and does not mask unrelated import errors.
+- [x] Added `gui/window.py` shell: `QMainWindow` with six-item `QListWidget` navigation, six-page
+  `QStackedWidget`, common target/status/progress/cancel row with future actions hidden, one
+  per-window `Session`, and `gui/i18n.py` built-in Russian/English `tr(key, **params)` catalogues
+  with matching placeholders. `gui/app.py` bootstraps `QApplication`/`MainWindow` without creating
+  preferences or user files; first launch and close perform no network, scheduler or sync work.
+- [x] Tests: new `tests/test_gui_entry.py`, `tests/gui/conftest.py`,
+  `tests/gui/test_gui_shell.py` cover lazy CLI isolation, missing-extra diagnostics including
+  stderr-less Windows, unmasked import errors, six-page navigation in ru/en, hidden unavailable
+  actions, independent sessions, offscreen create/show/close and real entry-point subprocess with
+  zero profile file changes and empty stderr. CI adds a GUI matrix (3 OS on 3.12, Windows on
+  3.10/3.13) running offscreen pytest-qt, full CLI+GUI mypy checks and GUI dependency audit while
+  keeping the Qt-free CLI matrix. Docs updated; version remains 0.2.0.
+- [x] Checks: K (no Qt, separate `.venv`) — 949 passed, 3 deselected; G (separate venv with GUI
+  extras) — 957 passed, 3 deselected; targeted
+  `python -m pytest -q tests/test_gui_entry.py tests/gui/test_gui_shell.py` — 21 passed;
+  ruff format/check clean; mypy `src` (27 files) and
+  `src/opencode_provider_sync/gui` (4 files) clean; `opencode-provider-sync --version` 0.2.0.
+  See `docs/GUI_PROGRESS.md` for details.
 
 ### GUI 0.3.0 - S05 services and client configuration
 - [x] Added `services.py` DTOs and functions (`inspect_target`, `configured_models`,

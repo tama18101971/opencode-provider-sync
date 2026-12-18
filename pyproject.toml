@@ -39,9 +39,19 @@ dev = [
     "mypy>=1.10",
     "build>=1.2",
 ]
+gui = [
+    "PySide6>=6.7",
+    "tomlkit>=0.13",
+]
+gui-test = [
+    "pytest-qt>=4.4",
+]
 
 [project.scripts]
 opencode-provider-sync = "opencode_provider_sync.cli:main"
+
+[project.gui-scripts]
+opencode-provider-sync-gui = "opencode_provider_sync.gui_entry:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -81,4 +91,11 @@ warn_unused_configs = true
 # tomli is only installed on Python 3.10; on newer interpreters mypy still checks
 # the 3.10 fallback branch, so allow it to be missing regardless of the local venv.
 module = "tomli"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# The Qt/TOMLKit GUI dependencies are optional. In the CLI profile mypy still
+# checks the GUI modules but resolves these imports to Any; the GUI profile
+# installs the packages and type-checks against their real stubs.
+module = ["PySide6.*", "tomlkit"]
 ignore_missing_imports = true

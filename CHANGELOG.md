@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Optional desktop GUI entry point and Qt shell (S11): separate `gui` (`PySide6`, `tomlkit`) and
+  `gui-test` (`pytest-qt`) extras keep the CLI free of Qt; `pyproject.toml` declares the
+  `opencode-provider-sync-gui = "opencode_provider_sync.gui_entry:main"` GUI script. The lazy
+  entry point has `main() -> int`, never imports Qt at CLI time, and reports a clear install hint
+  with a non-zero exit code when the GUI extra is missing (using a native OS message when running
+  without stderr on Windows while leaving unrelated import errors unmasked). The initial
+  `QMainWindow` shell contains `QListWidget` navigation over six pages (overview, models and
+  providers, synchronization, settings, backups, journal), a `QStackedWidget`, a common
+  target/status/progress/cancel row, one per-window `Session`, and `tr(key, **params)` with
+  built-in Russian and English startup catalogues whose placeholders are verified equal. The
+  first launch and closing the window create no TOML, cache, backups, logs or preference files,
+  perform no network/scheduler/sync work, and leave the CLI and existing core untouched. CI adds a
+  GUI matrix (3 OS on Python 3.12, Windows on 3.10/3.13) with offscreen pytest-qt, full CLI+GUI
+  mypy checks and a GUI dependency audit while the CLI matrix stays Qt-free; both READMEs document
+  the optional GUI installation and development commands.
 - Exact endpoint tag lists in the shared core and CLI (S10): `filters.include_endpoint_tags` and
   `filters.exclude_endpoint_tags` work globally and in per-model overrides. Values are trimmed and
   compared to the normalized `endpoint.tag` strictly as strings, including case; provider display

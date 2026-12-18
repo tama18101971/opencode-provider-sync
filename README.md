@@ -123,6 +123,24 @@ python -m pip install opencode_provider_sync-0.2.0-py3-none-any.whl
 opencode-provider-sync --version
 ```
 
+### Desktop GUI (optional)
+
+The desktop GUI is an optional extra for the 0.3.0 development line; the CLI does not depend on
+Qt or TOMLKit. From a checkout install it with:
+
+```bash
+python -m pip install ".[gui]"
+# or from an installed package: pip install "opencode-provider-sync[gui]"
+opencode-provider-sync-gui
+```
+
+The separate `opencode-provider-sync-gui` entry point is installed even without the extra. If
+PySide6 or TOMLKit is missing it prints installation instructions (or shows a native Windows
+error dialog when no stderr is attached) and exits with a non-zero code. The current shell provides
+the six-section navigation window, common target/status/progress/cancel row and built-in Russian
+and English startup labels; page functionality arrives in later 0.3.0 stages. The first launch and
+closing the window do not write configuration, preferences, cache, backups or logs.
+
 ## Quick start
 
 ```powershell
@@ -926,6 +944,17 @@ Optional live public-API test (GET only, no key, no user config):
 ```powershell
 $env:OPENCODE_PROVIDER_SYNC_RUN_INTEGRATION='1'
 .\.venv\Scripts\pytest.exe tests\test_integration_openrouter.py -q
+```
+
+CLI checks run without GUI extras and ignore `tests/gui`; the full GUI checks use a separate
+environment with `.[dev,gui,gui-test]`:
+
+```powershell
+python -m venv .venv-gui
+.\.venv-gui\Scripts\python.exe -m pip install -e ".[dev,gui,gui-test]"
+$env:QT_QPA_PLATFORM = "offscreen"
+$env:PYTEST_QT_API = "pyside6"
+.\.venv-gui\Scripts\python.exe -m pytest -q -m "not integration"
 ```
 
 Tests use mocked API responses and isolated temporary homes; they never modify a real OpenCode

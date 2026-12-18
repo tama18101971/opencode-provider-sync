@@ -124,6 +124,25 @@ python -m pip install opencode_provider_sync-0.2.0-py3-none-any.whl
 opencode-provider-sync --version
 ```
 
+### Настольный GUI (опционально)
+
+Настольный GUI — опциональный extra для ветки разработки 0.3.0; CLI не зависит от Qt и TOMLKit.
+Установка из клона репозитория:
+
+```bash
+python -m pip install ".[gui]"
+# или из установленного пакета: pip install "opencode-provider-sync[gui]"
+opencode-provider-sync-gui
+```
+
+Отдельная точка входа `opencode-provider-sync-gui` устанавливается и без extra. Если PySide6 или
+TOMLKit отсутствует, она выводит инструкцию по установке (или показывает штатное диалоговое
+сообщение Windows, когда stderr недоступен) и завершается с ненулевым кодом. Текущая оболочка
+содержит окно с навигацией из шести разделов, общую строку цели/статуса/прогресса/отмены и
+встроенные стартовые подписи русского и английского языков; функциональность страниц появится на
+последующих этапах 0.3.0. Первый запуск и закрытие окна не записывают конфигурацию, предпочтения,
+кеш, резервные копии или журналы.
+
 ## Быстрый старт
 
 ```powershell
@@ -814,6 +833,17 @@ python -m venv .venv
 ```powershell
 $env:OPENCODE_PROVIDER_SYNC_RUN_INTEGRATION='1'
 .\.venv\Scripts\pytest.exe tests\test_integration_openrouter.py -q
+```
+
+CLI-проверки выполняются без GUI-extras и исключают `tests/gui`; полные GUI-проверки используют
+отдельное окружение с `.[dev,gui,gui-test]`:
+
+```powershell
+python -m venv .venv-gui
+.\.venv-gui\Scripts\python.exe -m pip install -e ".[dev,gui,gui-test]"
+$env:QT_QPA_PLATFORM = "offscreen"
+$env:PYTEST_QT_API = "pyside6"
+.\.venv-gui\Scripts\python.exe -m pytest -q -m "not integration"
 ```
 
 Тесты используют mock-ответы API и изолированные временные домашние каталоги; они никогда не
