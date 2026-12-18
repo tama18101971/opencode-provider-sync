@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt, Signal, Slot
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QShowEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -23,8 +23,9 @@ from PySide6.QtWidgets import (
 
 from ..errors import OperationCancelled
 from ..paths import AppPaths
-from .i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, tr
+from .i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, tr, tr_phase
 from .jobs import JobManager
+from .overview import OverviewPage
 
 if TYPE_CHECKING:
     from ..api import FetchResult
@@ -43,6 +44,7 @@ class Session:
 
     paths: AppPaths
     settings_path: Path | None = None
+    settings_explicit: bool = False
     draft: Any = None
     selected_target: Path | None = None
     selected_source: str | None = None
@@ -53,6 +55,7 @@ class Session:
     active_job: Any = None
     last_prepared_update: PreparedUpdate | None = None
     language: str = DEFAULT_LANGUAGE
+    auto_discover: bool = True
 
     def __post_init__(self) -> None:
         if self.settings_path is None:
@@ -106,8 +109,14 @@ class MainWindow(QMainWindow):
         self.navigation.setObjectName("navigation")
         self.stack = QStackedWidget(central)
         self.stack.setObjectName("pages")
+        self.overview: OverviewPage | None = None
         for key in self.PAGE_KEYS:
             self.navigation.addItem("")
+            if key == "overview":
+                overview_page = OverviewPage(self.session, self)
+                self.overview = overview_page
+                self.stack.addWidget(overview_page)
+                continue
             page = QWidget(self.stack)
             page.setObjectName(f"page_{key}")
             page_layout = QVBoxLayout(page)
@@ -116,8 +125,8 @@ class MainWindow(QMainWindow):
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setWordWrap(True)
             page_layout.addWidget(label)
-            self.stack.addWidget(page)
             self._page_labels[key] = label
+            self.stack.addWidget(page)
         self.navigation.currentRowChanged.connect(self.stack.setCurrentIndex)
         body.addWidget(self.navigation)
         body.addWidget(self.stack, 1)
@@ -150,17 +159,24 @@ class MainWindow(QMainWindow):
             item = self.navigation.item(row)
             if item is not None:
                 item.setText(section)
-            self._page_labels[key].setText(
-                tr("page.placeholder", language=language, section=section)
-            )
+            placeholder = self._page_labels.get(key)
+            if placeholder is not None:
+                placeholder.setText(tr("page.placeholder", language=language, section=section))
+        self.update_target_label()
+        self._apply_status()
+        self.progress_bar.setAccessibleName(tr("progress.accessible", language=language))
+        self.cancel_button.setText(tr("action.cancel", language=language))
+        if self.overview is not None:
+            self.overview.retranslate()
+
+    def update_target_label(self) -> None:
+        """Refresh the common target row from the single session selection."""
+        language = self.session.language
         target = self.session.selected_target
         if target is None:
             self.target_label.setText(tr("target.none", language=language))
         else:
             self.target_label.setText(tr("target.selected", language=language, target=str(target)))
-        self._apply_status()
-        self.progress_bar.setAccessibleName(tr("progress.accessible", language=language))
-        self.cancel_button.setText(tr("action.cancel", language=language))
 
     def _set_status(self, key: str, **params: object) -> None:
         self._status_key = key
@@ -224,7 +240,8 @@ class MainWindow(QMainWindow):
             self.cancel_button.setEnabled(self.jobs.can_cancel)
         kind = self._current_job_kind or ""
         if isinstance(phase, str) and phase:
-            self._set_status("status.running_phase", kind=kind, phase=phase)
+            phase_text = tr_phase(phase, language=self.session.language)
+            self._set_status("status.running_phase", kind=kind, phase=phase_text)
         else:
             self._set_status("status.running", kind=kind)
         self.job_progress.emit(item)
@@ -270,6 +287,11 @@ class MainWindow(QMainWindow):
         if self._closing:
             self._closing = False
             self.close()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self.overview is not None:
+            self.overview.ensure_initial_inspection()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.jobs.has_active_job:

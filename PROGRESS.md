@@ -5,7 +5,7 @@
 ## Current status
 
 - Stage: **9 (pre-release scheduler hardening and release preparation) — completed**.
-- GUI 0.3.0 implementation in progress: S01–S12 and control-point A tasks R1–R6 completed per
+- GUI 0.3.0 implementation in progress: S01–S13 and control-point A tasks R1–R6 completed per
   `docs/GUI_PROGRESS.md`
   (CLI contracts/isolation, ownership validation plus safe rollback/retry checks, ownership-gated
   safe diff/preview/output redaction, metadata
@@ -26,7 +26,12 @@
   catalogues and offscreen no-write/no-stderr checks, one-worker QThread background jobs with
   queued progress/completed/failed/finished signals, progress/status/cancel widgets, thread-safe
   Event cancellation with interruptible retry backoff, bounded endpoint-fetch futures window,
-  non-cancellable commit boundary and deferred non-blocking window close; BF1 fixes (B1) merge repeated endpoint-tag
+  non-cancellable commit boundary and deferred non-blocking window close, read-only overview page
+  with safe first-show target discovery, unique-target auto selection, mandatory explicit choice for
+  multiple targets (including saved), manual OpenCode/TOML path selection through `cli_config`,
+  system/inline exclusion, JSONC/TOML/config/legacy/v2/ownership/cache/schedule display, localized
+  source labels and background check progress/cancel/stale-generation protection without any file
+  writes; BF1 fixes (B1) merge repeated endpoint-tag
   CLI flags across root and
   subcommand positions and (B2) expose structured `min_providers_not_met` shortfall diagnostics in
   preview decisions/issues and CLI output without changing selection or V2 safety; F1

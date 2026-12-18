@@ -73,6 +73,13 @@ def test_shell_has_six_navigation_pages_in_both_languages(
                 page = window.stack.widget(row)
                 assert page is not None
                 assert page.objectName() == f"page_{key}"
+                if key == "overview":
+                    assert page is window.overview
+                    placeholder = page.findChild(
+                        type(window.target_label), "page_overview_placeholder"
+                    )
+                    assert placeholder is None
+                    continue
                 placeholder = page.findChild(type(window.target_label))
                 assert placeholder is not None
                 assert labels[row] in placeholder.text()
@@ -108,7 +115,15 @@ def test_common_status_row_and_unavailable_actions_are_hidden(window: MainWindow
     assert window.status_label.text() == "Готово"
     assert window.navigation.currentRow() == 0
     assert window.stack.currentIndex() == 0
-    assert all(not button.isVisible() for button in window.findChildren(QPushButton))
+    overview = window.overview
+    assert overview is not None
+    working_buttons = {
+        overview.choose_target_button,
+        overview.choose_settings_button,
+        overview.refresh_button,
+    }
+    visible_buttons = {button for button in window.findChildren(QPushButton) if button.isVisible()}
+    assert visible_buttons == working_buttons
 
 
 def test_session_shows_selected_target_and_defaults_settings_path(
@@ -154,7 +169,7 @@ def test_window_show_and_close_offscreen_writes_nothing(
     window = MainWindow(session)
     qtbot.addWidget(window)
     window.show()
-    qtbot.wait(10)
+    qtbot.waitUntil(lambda: not window.jobs.is_busy, timeout=5000)
     assert window.isVisible()
     assert window.stack.count() == 6
     window.close()
@@ -174,9 +189,15 @@ def test_app_main_creates_and_closes_window_offscreen_without_writes(
     observed: list[MainWindow] = []
 
     def close_windows() -> None:
-        observed.extend(
+        windows = [
             widget for widget in QApplication.topLevelWidgets() if isinstance(widget, MainWindow)
-        )
+        ]
+        if any(widget.jobs.is_busy for widget in windows):
+            QTimer.singleShot(10, close_windows)
+            return
+        for widget in windows:
+            if widget not in observed:
+                observed.append(widget)
         for widget in observed:
             widget.close()
         QApplication.quit()
@@ -203,9 +224,17 @@ def test_gui_entry_script_does_not_create_profile_files(
         "import os, sys\n"
         "from PySide6.QtCore import QTimer\n"
         "from PySide6.QtWidgets import QApplication\n"
+        "from opencode_provider_sync.scheduler import ScheduleResult, Scheduler\n"
         "from opencode_provider_sync import gui_entry\n"
+        "Scheduler.status = lambda self, *, task_name: ScheduleResult(\n"
+        "    True, 'test', 'status', 'mocked', installed=False\n"
+        ")\n"
         "def stop():\n"
-        "    for widget in QApplication.topLevelWidgets():\n"
+        "    windows = list(QApplication.topLevelWidgets())\n"
+        "    if any(getattr(w, 'jobs', None) is not None and w.jobs.is_busy for w in windows):\n"
+        "        QTimer.singleShot(10, stop)\n"
+        "        return\n"
+        "    for widget in windows:\n"
         "        widget.close()\n"
         "    QApplication.quit()\n"
         "QTimer.singleShot(0, stop)\n"

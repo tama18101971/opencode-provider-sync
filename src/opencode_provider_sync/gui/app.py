@@ -12,13 +12,19 @@ from ..paths import AppPaths
 from .window import MainWindow, Session
 
 
-def create_session(paths: AppPaths | None = None, *, language: str = "ru") -> Session:
+def create_session(
+    paths: AppPaths | None = None,
+    *,
+    language: str = "ru",
+    auto_discover: bool = True,
+) -> Session:
     """Create the single session for one GUI window without touching files."""
     resolved = AppPaths.resolve() if paths is None else paths
     return Session(
         paths=resolved,
         settings_path=resolved.settings_file,
         language=language,
+        auto_discover=auto_discover,
     )
 
 

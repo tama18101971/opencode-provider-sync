@@ -136,10 +136,13 @@ opencode-provider-sync-gui
 
 The separate `opencode-provider-sync-gui` entry point is installed even without the extra. If
 PySide6 or TOMLKit is missing it prints installation instructions (or shows a native Windows
-error dialog when no stderr is attached) and exits with a non-zero code. The current shell provides
-the six-section navigation window, common target/status/progress/cancel row and built-in Russian
-and English startup labels; page functionality arrives in later 0.3.0 stages. The first launch and
-closing the window do not write configuration, preferences, cache, backups or logs.
+error dialog when no stderr is attached) and exits with a non-zero code. The shell provides the
+six-section navigation window, common target/status/progress/cancel row and built-in Russian and
+English startup labels. The overview page performs read-only target discovery and inspection
+(global configuration, JSONC/TOML checks, legacy/v2 counts, ownership, cache and schedule status)
+with explicit choice for multiple targets; the remaining pages arrive in later 0.3.0 stages. The
+first launch and closing the window do not write configuration, preferences, cache, backups or
+logs.
 
 ## Quick start
 

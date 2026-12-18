@@ -26,19 +26,43 @@ import pytest  # noqa: E402
 # to exclude tests/gui (or the relative --ignore path resolves after the test
 # profile changes cwd), never collect Qt tests without PySide6/pytest-qt.
 if importlib.util.find_spec("PySide6") is None or importlib.util.find_spec("pytestqt") is None:
-    collect_ignore = ["test_gui_shell.py", "test_gui_jobs.py"]
+    collect_ignore = [
+        "test_gui_shell.py",
+        "test_gui_jobs.py",
+        "test_gui_overview.py",
+    ]
+
+
+@pytest.fixture(autouse=True)
+def fake_scheduler_status(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Never invoke a real scheduler command from GUI tests."""
+    from opencode_provider_sync.scheduler import Scheduler, ScheduleResult
+
+    def status(self: Any, *, task_name: str) -> ScheduleResult:
+        return ScheduleResult(
+            True,
+            "test",
+            "status",
+            f"Scheduled task {task_name!r}: not installed",
+            installed=False,
+        )
+
+    monkeypatch.setattr(Scheduler, "status", status)
+    yield
 
 
 @pytest.fixture
 def gui_session(isolated_env: Any) -> Any:
     # Import Qt lazily so the CLI test environment can load this conftest
-    # without PySide6 installed.
+    # without PySide6 installed. S12 job tests opt out of the S13 first-show
+    # overview check; S13 tests exercise it explicitly.
     from opencode_provider_sync.gui.window import Session
 
     return Session(
         paths=isolated_env.paths,
         settings_path=isolated_env.paths.settings_file,
         language="ru",
+        auto_discover=False,
     )
 
 

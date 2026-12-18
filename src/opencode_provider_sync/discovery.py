@@ -55,6 +55,7 @@ class DiscoveryResult:
     notes: list[str] = field(default_factory=list)
     saved_target: str | None = None
     default_new_path: Path | None = None
+    system_paths: tuple[Path, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -208,8 +209,8 @@ def discover_configs(
 
     # System configuration (read-only for this tool).
     system_dir = _system_config_dir(env, platform)
-    for name in CONFIG_FILENAMES:
-        p = system_dir / name
+    system_paths = tuple((system_dir / name).absolute() for name in CONFIG_FILENAMES)
+    for p in system_paths:
         if p.is_file():
             raw_candidates.append(
                 ConfigCandidate(
@@ -276,6 +277,7 @@ def discover_configs(
         notes=notes,
         saved_target=saved_target,
         default_new_path=default_new_path.absolute(),
+        system_paths=system_paths,
     )
 
 

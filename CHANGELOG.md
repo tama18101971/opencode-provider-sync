@@ -8,6 +8,31 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Read-only GUI overview and safe target discovery (S13): `gui/overview.py` adds the start page
+  with working actions to choose an OpenCode configuration file, choose the tool TOML file and run
+  the check again (synchronization and schedule buttons remain absent). It displays the selected
+  configuration path, localized target source, TOML path and validation result, JSONC check result,
+  legacy/v2 information, model and variant counters, ownership state and confirmed record count,
+  `state.updated_at` explicitly labelled as the state modification time (not a successful sync
+  timestamp; history is deferred to S22), cache enabled state and `ApiCache.stats` freshness
+  counters, scheduler status from `Scheduler.status`, and warnings/errors. Unknown or unreadable
+  TOML, JSONC, state, cache or schedule data is shown as unknown or as an error without automatic
+  recovery. All core reads use typed services (`discover_configs`, `choose_write_target`,
+  `inspect_target`, `load_settings`, `Scheduler.status`) without CLI subprocesses, update/network
+  actions or file writes. On first show the check runs through the existing S12 `JobManager` with
+  progress phases, cancellation between stages, recheck, target/TOML changes during a check,
+  generation-based stale-result rejection and explicit loading/empty/error/cancelled states.
+  Discovery disables project-config scanning for the GUI and never treats the working directory as
+  a project or user configuration directory; system and inline configurations are not writable
+  targets. Multiple targets (including a saved target or an existing saved target outside the
+  discovered set) always open a selection dialog with the CLI proposal, a manual file button and
+  safe cancel; an explicit GUI path is passed to core as `cli_config` and shown with a localized
+  manual-source label. Missing configurations only propose the default new global path without
+  creating files; target and TOML choices live only in `Session`. All new strings are in the ru/en
+  `tr` catalogues, `tr_phase` localizes known progress phases without changing core phases, and
+  the S11/S12 shell tests isolate their fixtures from the first-show check while an autouse GUI test
+  fixture replaces `Scheduler.status`. First launch, check, cancellation and close leave the
+  temporary profile unchanged; no new dependencies and version remains 0.2.0.
 - Background GUI operations, progress and safe cancellation (S12): `gui/jobs.py` adds a
   thread-safe `CancelToken` backed by `threading.Event`, a `JobWorker(QObject)` running inside one
   `QThread`, and a `JobManager` allowing at most one active long operation with a single latest
